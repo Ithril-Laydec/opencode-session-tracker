@@ -1,0 +1,12 @@
+{
+  "compilerOptions": {
+    "strict": true,
+    "skipLibCheck": true,
+    "types": ["bun"],
+    "moduleResolution": "bundler",
+    "module": "esnext",
+    "target": "esnext",
+    "noEmit": true
+  },
+  "include": ["plugin.ts", "plugin.test.ts", "bin/**/*.ts"]
+}

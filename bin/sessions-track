@@ -1,0 +1,701 @@
+#!/usr/bin/env bun
+
+import { Database } from "bun:sqlite"
+import { hostname } from "os"
+import {
+  getDb,
+  querySessions,
+  updateSessionStatus,
+  findSessionsByIdPrefix,
+  loadOpenSessions,
+  swapPriority,
+  updateSessionDirectory,
+  DB_PATH,
+} from "./lib/db"
+import {
+  filterRows,
+  buildVisualLines,
+  calcSeparators,
+  clampCursor,
+  nextStatus,
+  updateSearchQuery,
+  exitSearchMode,
+  calculateScrollOffset,
+  compressPath,
+  sortByStatusGroup,
+  findNextSessionLine,
+  findPrevSessionLine,
+  formatLaunchLine,
+} from "./lib/core"
+import {
+  C,
+  ansi,
+  formatRow,
+  statusBadge,
+  separatorLine,
+  scrollIndicatorAbove,
+  scrollIndicatorBelow,
+  renderHeader,
+  renderKeybindings,
+  renderSearchInput,
+  renderFooterCount,
+  renderConfirmation,
+  formatDetailLine,
+  formatDetailEmpty,
+  renderPriorityModeHeader,
+  formatPriorityRow,
+} from "./lib/ui"
+import { fetchSessionDetails, detailCache } from "./lib/details"
+import type { Session, ViewState, DetailLine } from "./lib/types"
+
+// ══════════════════════════════════════════════════════════
+// ── NON-INTERACTIVE MODE ─────────────────────────────────
+// ══════════════════════════════════════════════════════════
+function listSessions(db: Database, filterProject?: string | null) {
+  const rows = querySessions(db, filterProject)
+  const showProject = true
+
+  if (rows.length === 0) {
+    console.log(`${C.dim}No tracked sessions found.${C.reset}`)
+    if (filterProject) {
+      console.log(`${C.dim}Try without --current/--project to see all sessions.${C.reset}`)
+    }
+    return
+  }
+
+  console.log(`\n${renderHeader(filterProject)}\n`)
+
+  const { stashIndex, closedIndex } = calcSeparators(rows)
+
+  for (let i = 0; i < rows.length; i++) {
+    if (i === stashIndex || i === closedIndex) {
+      console.log(separatorLine())
+    }
+    console.log(formatRow(rows[i], false, showProject))
+  }
+
+  console.log()
+}
+
+function setStatus(db: Database, sessionIdPrefix: string, newStatus: string) {
+  if (!["open", "closed", "reopen", "stash"].includes(newStatus)) {
+    console.error(
+      `${C.yellow}Invalid status: ${newStatus}. Use: open, closed, reopen, stash${C.reset}`,
+    )
+    process.exit(1)
+  }
+
+  const rows = findSessionsByIdPrefix(db, sessionIdPrefix)
+
+  if (rows.length === 0) {
+    console.error(`${C.yellow}No session found matching: ${sessionIdPrefix}${C.reset}`)
+    process.exit(1)
+  }
+
+  if (rows.length > 1) {
+    console.error(`${C.yellow}Multiple sessions match "${sessionIdPrefix}":${C.reset}`)
+    for (const row of rows) {
+      console.error(`  ${row.session_id.substring(0, 16)}  ${row.title}`)
+    }
+    console.error(`${C.dim}Be more specific.${C.reset}`)
+    process.exit(1)
+  }
+
+  const session = rows[0]
+  updateSessionStatus(db, session.session_id, newStatus as any)
+
+  const badge = statusBadge(newStatus)
+  console.log(
+    `${badge} ${session.title || "(untitled)"} ${C.dim}${session.session_id.substring(0, 16)}${C.reset}`,
+  )
+}
+
+// ══════════════════════════════════════════════════════════
+// ── INTERACTIVE MODE ─────────────────────────────────────
+// ══════════════════════════════════════════════════════════
+async function interactiveMode(db: Database, filterProject?: string | null) {
+  let state: ViewState = {
+    cursor: 0,
+    searchMode: false,
+    searchQuery: "",
+    currentFilter: filterProject ?? null,
+    renderScrollOffset: 0,
+    detailMode: false,
+    priorityMode: false,
+  }
+
+  let rows = querySessions(db, state.currentFilter)
+  let priorityRows: Session[] = []
+  let separatorCache: { stashIndex: number; closedIndex: number } | null = null
+
+  if (rows.length === 0) {
+    console.log(`${C.dim}No tracked sessions found.${C.reset}`)
+    if (state.currentFilter) {
+      console.log(`${C.dim}Try without --current/--project to see all sessions.${C.reset}`)
+    }
+    return
+  }
+
+  function reload() {
+    rows = querySessions(db, state.currentFilter)
+    state = exitSearchMode(state)
+    state.cursor = clampCursor(state.cursor, rows.length - 1)
+    state.renderScrollOffset = 0
+    state.detailMode = false
+    state.priorityMode = false
+    separatorCache = null
+  }
+
+  function enterPriorityMode() {
+    priorityRows = loadOpenSessions(db)
+    state.priorityMode = true
+    state.cursor = 0
+    state.renderScrollOffset = 0
+    state.searchMode = false
+    state.searchQuery = ""
+  }
+
+  function exitPriorityMode() {
+    state.priorityMode = false
+    state.cursor = 0
+    state.renderScrollOffset = 0
+  }
+
+  function renderPriorityMode() {
+    const termRows = process.stdout.rows || 24
+    const headerLines = 4 // header + keybindings + priority header + blank
+    const footerLines = 1
+    const maxVisible = termRows - headerLines - footerLines
+
+    const cursorIdx = clampCursor(state.cursor, priorityRows.length - 1)
+    state.cursor = cursorIdx
+
+    let scrollOffset = calculateScrollOffset(cursorIdx, state.renderScrollOffset, maxVisible)
+    state.renderScrollOffset = scrollOffset
+
+    const aboveCount = scrollOffset
+    const belowCount = Math.max(0, priorityRows.length - scrollOffset - maxVisible)
+    const visibleSlice = priorityRows.slice(scrollOffset, scrollOffset + maxVisible)
+
+    let output = ansi.clearScreen
+    output += renderHeader(state.currentFilter) + "\n"
+    output += renderKeybindings() + "\n"
+    output += renderPriorityModeHeader() + "\n"
+    output += "\n"
+
+    if (aboveCount > 0) {
+      output += scrollIndicatorAbove(aboveCount) + "\n"
+    }
+
+    for (let i = 0; i < visibleSlice.length; i++) {
+      const absIdx = scrollOffset + i
+      const selected = absIdx === cursorIdx
+      output += formatPriorityRow(visibleSlice[i], selected, absIdx) + "\n"
+    }
+
+    if (belowCount > 0) {
+      output += scrollIndicatorBelow(belowCount) + "\n"
+    }
+
+    if (priorityRows.length === 0) {
+      output += `${C.dim}  No open sessions with terminal active.${C.reset}\n`
+    }
+
+    process.stdout.write(output)
+  }
+
+  function render() {
+    if (state.priorityMode) {
+      renderPriorityMode()
+      return
+    }
+
+    const filteredRows = filterRows(rows, state.searchQuery)
+    const showProject = true
+    const showSeparators = !state.searchMode || !state.searchQuery
+
+    const termRows = process.stdout.rows || 24
+    const headerLines = state.searchMode ? 4 : 3
+    const footerLines = 2
+    const baseMaxVisible = termRows - headerLines - footerLines
+
+    // Cache separators on first render; reuse until reload
+    if (showSeparators && !separatorCache) {
+      separatorCache = calcSeparators(filteredRows)
+    }
+
+    const visualLines = buildVisualLines(
+      filteredRows,
+      showSeparators,
+      showSeparators ? separatorCache : null,
+      state.detailMode,
+      detailCache,
+    )
+    const cursorVisualIdx = visualLines.findIndex(
+      (l) => l.type === "session" && l.rowIndex === state.cursor,
+    )
+
+    // Calculate scroll with indicators
+    let indicators = 0
+    let scrollOffset = state.renderScrollOffset
+    let maxVisible = baseMaxVisible
+
+    for (let pass = 0; pass < 3; pass++) {
+      maxVisible = baseMaxVisible - indicators
+      scrollOffset = calculateScrollOffset(cursorVisualIdx, scrollOffset, maxVisible)
+      const newIndicators =
+        (scrollOffset > 0 ? 1 : 0) +
+        (visualLines.length - scrollOffset > maxVisible ? 1 : 0)
+      if (newIndicators === indicators) break
+      indicators = newIndicators
+    }
+
+    state.renderScrollOffset = scrollOffset
+
+    const aboveCount = scrollOffset
+    const belowCount = Math.max(0, visualLines.length - scrollOffset - maxVisible)
+    const visibleSlice = visualLines.slice(scrollOffset, scrollOffset + maxVisible)
+
+    let output = ansi.clearScreen
+    output += renderHeader(state.currentFilter) + "\n"
+    output += renderKeybindings() + "\n"
+    if (state.searchMode) {
+      output += renderSearchInput(state.searchQuery) + "\n"
+    }
+    output += "\n"
+
+    if (aboveCount > 0) {
+      output += scrollIndicatorAbove(aboveCount) + "\n"
+    }
+
+    for (const line of visibleSlice) {
+      switch (line.type) {
+        case "separator":
+          output += separatorLine() + "\n"
+          break
+        case "session": {
+          const selected = line.rowIndex === state.cursor
+          output += formatRow(filteredRows[line.rowIndex], selected, showProject) + "\n"
+          break
+        }
+        case "detail": {
+          const parentSelected = line.sessionRowIndex === state.cursor
+          output += formatDetailLine(line.detail, parentSelected) + "\n"
+          break
+        }
+        case "detail-empty": {
+          const parentSelected = line.sessionRowIndex === state.cursor
+          output += formatDetailEmpty(parentSelected) + "\n"
+          break
+        }
+      }
+    }
+
+    if (belowCount > 0) {
+      output += scrollIndicatorBelow(belowCount) + "\n"
+    }
+
+    output +=
+      "\n" +
+      renderFooterCount(
+        rows.length,
+        filteredRows.length,
+        state.searchMode && state.searchQuery !== "",
+      )
+
+    process.stdout.write(output)
+  }
+
+  // Enter alternate screen buffer + raw mode
+  process.stdout.write("\x1b[?1049h")
+  process.stdin.setRawMode(true)
+  process.stdin.resume()
+  process.stdout.write(ansi.hideCursor)
+
+  render()
+
+  const cleanup = () => {
+    process.stdout.write(ansi.showCursor)
+    process.stdout.write("\x1b[?1049l")
+    process.stdin.setRawMode(false)
+    process.stdin.pause()
+  }
+
+  process.on("SIGINT", () => {
+    cleanup()
+    process.exit(0)
+  })
+  process.on("SIGTERM", () => {
+    cleanup()
+    process.exit(0)
+  })
+
+  let pending: { sessionId: string; cwd: string; profile: string } | null = null
+  let launchInfo: { sessionId: string; cwd: string; profile: string } | null = null
+
+  for await (const chunk of process.stdin) {
+    const key = Buffer.from(chunk).toString()
+
+    // If waiting for confirmation
+    if (pending) {
+      if (key === "y" || key === "Y" || key === "\r" || key === "\n") {
+        launchInfo = { ...pending }
+        pending = null
+        break
+      }
+      pending = null
+      render()
+      continue
+    }
+
+    // Search mode handling
+    if (state.searchMode) {
+      if (key === "\x1b") {
+        state = exitSearchMode(state)
+        render()
+        continue
+      }
+      if (key === "\x7f" || key === "\b") {
+        if (state.searchQuery.length > 0) {
+          const newQuery = state.searchQuery.slice(0, -1)
+          const filteredRows = filterRows(rows, newQuery)
+          state = updateSearchQuery(state, newQuery, filteredRows.length)
+          render()
+        }
+        continue
+      }
+      if (key.length === 1 && key >= " " && key <= "~") {
+        const newQuery = state.searchQuery + key
+        const filteredRows = filterRows(rows, newQuery)
+        state = updateSearchQuery(state, newQuery, filteredRows.length)
+        render()
+        continue
+      }
+    }
+
+    // p = toggle priority mode
+    if (key === "p") {
+      if (state.priorityMode) {
+        exitPriorityMode()
+      } else {
+        enterPriorityMode()
+      }
+      render()
+      continue
+    }
+
+    // Priority mode: Alt+j/k reorder, j/k navigate, Escape exit
+    if (state.priorityMode) {
+      // Escape = exit priority mode
+      if (key === "\x1b") {
+        exitPriorityMode()
+        render()
+        continue
+      }
+
+      // Alt+j or Alt+↓ = decrease priority (move down in list)
+      if (key === "\x1bj" || key === "\x1b\x1b[B") {
+        const a = priorityRows[state.cursor]
+        const prioA = a.priority ?? 0
+        if (prioA > 0) {
+          db.run("UPDATE session_status SET priority = ? WHERE session_id = ?", [prioA - 1, a.session_id])
+        } else {
+          // At floor (0): bump the one below so it stays above
+          const cur = state.cursor
+          if (cur < priorityRows.length - 1) {
+            const b = priorityRows[cur + 1]
+            const prioB = b.priority ?? 0
+            db.run("UPDATE session_status SET priority = ? WHERE session_id = ?", [prioB + 1, b.session_id])
+          }
+        }
+        const sid = a.session_id
+        priorityRows = loadOpenSessions(db)
+        state.cursor = priorityRows.findIndex((r) => r.session_id === sid)
+        if (state.cursor < 0) state.cursor = 0
+        render()
+        continue
+      }
+
+      // Alt+k or Alt+↑ = increase priority (move up in list)
+      if (key === "\x1bk" || key === "\x1b\x1b[A") {
+        const a = priorityRows[state.cursor]
+        const prioA = a.priority ?? 0
+        db.run("UPDATE session_status SET priority = ? WHERE session_id = ?", [prioA + 1, a.session_id])
+        const sid = a.session_id
+        priorityRows = loadOpenSessions(db)
+        state.cursor = priorityRows.findIndex((r) => r.session_id === sid)
+        if (state.cursor < 0) state.cursor = 0
+        render()
+        continue
+      }
+
+      // j/↓ = navigate down
+      if (key === "\x1b[B" || key === "j") {
+        state.cursor = clampCursor(state.cursor + 1, priorityRows.length - 1)
+        render()
+        continue
+      }
+
+      // k/↑ = navigate up
+      if (key === "\x1b[A" || key === "k") {
+        state.cursor = clampCursor(state.cursor - 1, priorityRows.length - 1)
+        render()
+        continue
+      }
+
+      // g/Home = jump to first
+      if (key === "g" || key === "\x1b[H") {
+        state.cursor = 0
+        render()
+        continue
+      }
+
+      // G/End = jump to last
+      if (key === "G" || key === "\x1b[F") {
+        state.cursor = priorityRows.length - 1
+        render()
+        continue
+      }
+
+      // r = refresh priority list
+      if (key === "r") {
+        priorityRows = loadOpenSessions(db)
+        state.cursor = clampCursor(state.cursor, priorityRows.length - 1)
+        render()
+        continue
+      }
+
+      // q / Ctrl+C = quit (still works in priority mode)
+      if (key === "\x03" || key === "q" || key === "Q") {
+        cleanup()
+        db.close()
+        process.exit(0)
+      }
+
+      // Absorb all other keys in priority mode (no status toggle, no open, etc.)
+      continue
+    }
+
+    // / = activate search mode
+    if (key === "/" && !state.searchMode) {
+      state.searchMode = true
+      state.searchQuery = ""
+      render()
+      continue
+    }
+
+    // Ctrl+C or q = quit
+    if (key === "\x03" || key === "q" || key === "Q") {
+      cleanup()
+      db.close()
+      process.exit(0)
+    }
+
+    // Navigation
+    const filteredRows = filterRows(rows, state.searchQuery)
+
+    if (key === "\x1b[A" || key === "k") {
+      const visualLines = buildVisualLines(
+        filteredRows,
+        !state.searchMode || !state.searchQuery,
+        separatorCache,
+        state.detailMode,
+        detailCache,
+      )
+      const prev = findPrevSessionLine(visualLines, state.cursor)
+      if (prev !== state.cursor) state.cursor = prev
+      render()
+      continue
+    }
+
+    if (key === "\x1b[B" || key === "j") {
+      const visualLines = buildVisualLines(
+        filteredRows,
+        !state.searchMode || !state.searchQuery,
+        separatorCache,
+        state.detailMode,
+        detailCache,
+      )
+      const next = findNextSessionLine(visualLines, state.cursor, filteredRows.length - 1)
+      if (next !== state.cursor) state.cursor = next
+      render()
+      continue
+    }
+
+    if (key === "g" || key === "\x1b[H") {
+      state.cursor = 0
+      render()
+      continue
+    }
+
+    if (key === "G" || key === "\x1b[F") {
+      state.cursor = filteredRows.length - 1
+      render()
+      continue
+    }
+
+    // Tab = toggle status (in-place mutation, no re-sort until reload)
+    if (key === "\t") {
+      const row = filteredRows[state.cursor]
+      const newSt = nextStatus(row.status)
+      updateSessionStatus(db, row.session_id, newSt as any)
+      row.status = newSt as any
+      render()
+      continue
+    }
+
+    // Enter / o = open session
+    if (key === "\r" || key === "\n" || key === "o") {
+      const row = filteredRows[state.cursor]
+      const title = row.title || "(untitled)"
+      const openHere = key === "o"
+      const cwd = openHere ? process.cwd() : row.project
+
+      const termRows = process.stdout.rows || 24
+      process.stdout.write(ansi.moveTo(termRows, 1))
+      process.stdout.write(ansi.clearLine)
+      process.stdout.write(renderConfirmation(title, cwd, openHere))
+
+      pending = { sessionId: row.session_id, cwd, profile: row.profile ?? "personal" }
+      continue
+    }
+
+    // e = toggle detail mode (expand/collapse ALL visible sessions)
+    if (key === "e") {
+      state.detailMode = !state.detailMode
+      if (state.detailMode) {
+        // Fetch details for all visible sessions not yet cached
+        const uncached = filteredRows
+          .filter((r) => !detailCache.has(r.session_id))
+          .map((r) => r.session_id)
+        if (uncached.length > 0) {
+          await Promise.all(
+            uncached.map((id) =>
+              fetchSessionDetails(id).catch(() => {
+                detailCache.set(id, [])
+              }),
+            ),
+          )
+        }
+      }
+      render()
+      continue
+    }
+
+    // a = toggle all/current project
+    if (key === "a") {
+      state.currentFilter = state.currentFilter ? null : process.cwd()
+      reload()
+      render()
+      continue
+    }
+
+    // r = refresh
+    if (key === "r") {
+      reload()
+      render()
+      continue
+    }
+  }
+
+  // After exiting the for-await loop, write launch info for the shell wrapper
+  if (launchInfo) {
+    updateSessionDirectory(db, launchInfo.sessionId, launchInfo.cwd)
+    cleanup()
+    db.close()
+    const launchFile = launchFileArg || process.env.__ST_LAUNCH_FILE
+    if (launchFile) {
+      // Write launch info for the shell wrapper to exec opencode
+      const { writeFileSync } = await import("fs")
+      writeFileSync(launchFile, formatLaunchLine(launchInfo))
+    } else {
+      // No wrapper — print instructions
+      console.log(`\nOC_PROFILE=${launchInfo.profile} opencode --session "${launchInfo.sessionId}"  # in ${launchInfo.cwd}`)
+    }
+    process.exit(0)
+  }
+}
+
+// ══════════════════════════════════════════════════════════
+// ── MAIN ─────────────────────────────────────────────────
+// ══════════════════════════════════════════════════════════
+const args = process.argv.slice(2)
+const command = args.find(
+  (a) => !a.startsWith("-") && !args[args.indexOf(a) - 1]?.match(/^(--project|-p|--launch-file)$/),
+)
+const flags = args.filter((a) => a.startsWith("-"))
+const isCurrent = flags.includes("--current") || flags.includes("-c")
+const projectIdx = args.findIndex((a) => a === "--project" || a === "-p")
+const projectFlag = projectIdx !== -1 ? args[projectIdx + 1] : null
+const launchFileIdx = args.findIndex((a) => a === "--launch-file")
+const launchFileArg = launchFileIdx !== -1 ? args[launchFileIdx + 1] : null
+const filterProject = isCurrent ? process.cwd() : projectFlag
+
+if (flags.includes("--help") || flags.includes("-h")) {
+  console.log(`
+${C.bold}sessions-track${C.reset} - Track OpenCode session states
+
+${C.bold}Usage:${C.reset}
+  st                                Interactive mode (all projects)
+  st --current                      Interactive mode (current project only)
+  st --project <path>               Interactive mode (specific project)
+  st close <id>                     Close a session
+  st open <id>                      Open a session
+  st reopen <id>                    Reopen a session
+  st stash <id>                     Stash a session
+  st --list                         Non-interactive list (all projects)
+  st --list --current               Non-interactive list (current project)
+  st --list --project <path>        Non-interactive list (specific project)
+
+${C.bold}Interactive keys:${C.reset}
+  ↑/k  ↓/j    Navigate
+  Tab          Toggle status (open→stash→closed→reopen→...)
+  Enter        Open session in its project directory
+  o            Open session in current directory
+  e            Toggle detail mode (show/hide all session details)
+  a            Toggle all / current project
+  /            Search (ESC to exit)
+  r            Refresh
+  g/G          Jump to first/last
+  q            Quit
+
+${C.bold}Options:${C.reset}
+  --current, -c       Filter by current project
+  --project, -p <path> Filter by specific project path
+  --list, -l          Non-interactive list mode
+  --help, -h          Show this help
+`)
+  process.exit(0)
+}
+
+const db = getDb()
+if (!db) {
+  console.error(`${C.dim}No session tracker database found at ${DB_PATH}${C.reset}`)
+  console.error(
+    `${C.dim}Start using OpenCode with the session-tracker plugin to begin tracking.${C.reset}`,
+  )
+  process.exit(1)
+}
+
+const nonInteractive = flags.includes("--list") || flags.includes("-l")
+
+if (command && ["close", "closed", "open", "reopen", "stash"].includes(command)) {
+  const status = command === "close" ? "closed" : command
+  const sessionId = args.find((a) => a !== command && !a.startsWith("-"))
+  if (!sessionId) {
+    console.error(`${C.yellow}Usage: st ${command} <session-id>${C.reset}`)
+    process.exit(1)
+  }
+  setStatus(db, sessionId, status)
+  db.close()
+} else if (command) {
+  console.error(`${C.yellow}Unknown command: ${command}${C.reset}`)
+  console.error(`${C.dim}Run st --help for usage.${C.reset}`)
+  db.close()
+  process.exit(1)
+} else if (nonInteractive) {
+  listSessions(db, filterProject)
+  db.close()
+} else {
+  await interactiveMode(db, filterProject)
+}

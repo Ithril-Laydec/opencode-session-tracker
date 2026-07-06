@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# Shell wrapper for sessions-track that launches opencode after Bun exits.
+# Restores terminal state when opencode exits (banner is printed by opencode itself).
+
+set -euo pipefail
+
+LAUNCH_FILE=$(mktemp "${TMPDIR:-/tmp}/st-launch.XXXXXX")
+trap 'rm -f "$LAUNCH_FILE"' EXIT
+
+# Pass launch file as arg; redirect /dev/tty so Bun gets a real TTY
+sessions-track --launch-file "$LAUNCH_FILE" "$@" < /dev/tty
+
+if [ -s "$LAUNCH_FILE" ]; then
+  IFS=$'\t' read -r SESSION_ID CWD PROFILE < "$LAUNCH_FILE"
+  rm -f "$LAUNCH_FILE"
+  cd "$CWD"
+  # OSC 7: tell terminal the cwd
+  printf '\033]7;file://%s%s\a' "$(hostname)" "$CWD"
+
+  # Ignore signals so we survive opencode's death and restore the terminal
+  trap '' INT TERM
+  set +e
+  LAUNCHER="${SESSIONS_TRACK_LAUNCHER:-}"
+  [ -z "$LAUNCHER" ] && command -v op >/dev/null 2>&1 && LAUNCHER=op
+  [ -z "$LAUNCHER" ] && LAUNCHER=opencode
+  OC_PROFILE="${PROFILE:-personal}" "$LAUNCHER" --session "$SESSION_ID"
+  rc=$?
+  set -e
+  trap - INT TERM
+
+  # Restore terminal from TUI state (alternate screen + raw mode)
+  # opencode already prints its own exit banner (logo + session + continue command)
+  # so we only need to ensure the terminal is sane.
+  printf '\033[?1049l'  # exit alternate screen buffer
+  printf '\033[?25h'    # show cursor
+  stty sane 2>/dev/null # restore cooked mode, echo, etc.
+
+  exit $rc
+fi
