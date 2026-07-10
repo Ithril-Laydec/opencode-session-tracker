@@ -268,6 +268,27 @@ export function compressPath(path: string): string {
 }
 
 /**
+ * Resolve the project filter from CLI flags.
+ *
+ * Precedence (highest to lowest):
+ *   1. showAll (--all / -a)  → null  (no filter; show everything)
+ *   2. projectFlag (--project / -p <path>) → that path
+ *   3. default / isCurrent (--current / -c) → cwd
+ *
+ * --all always wins. --current is redundant with the default but kept for compatibility.
+ */
+export function resolveFilterProject(opts: {
+  showAll: boolean
+  projectFlag: string | null
+  isCurrent: boolean
+  cwd: string
+}): string | null {
+  if (opts.showAll) return null
+  if (opts.projectFlag) return opts.projectFlag
+  return opts.cwd
+}
+
+/**
  * Format the launch-file line written by sessions-track for the st wrapper.
  * Format: "<sessionId>\t<cwd>\t<profile>\n"
  * The third field allows bin/st to reopen the session with the correct OC_PROFILE.

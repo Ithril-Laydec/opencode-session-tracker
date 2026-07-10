@@ -98,8 +98,8 @@ OpenCode will run `bun install` at startup.
 ### Interactive CLI
 
 ```bash
-st                      # All projects (default)
-st --current            # Current project only
+st                      # Current directory only (default)
+st --all                # All projects
 st --project ~/work     # Specific project
 ```
 
@@ -108,7 +108,7 @@ st --project ~/work     # Specific project
 - `Tab` — Cycle state (open→stash→closed→reopen→open)
 - `Enter` — Open session in its project directory (press Enter or y to confirm)
 - `o` — Open session in current directory (press Enter or y to confirm)
-- `a` — Toggle all/current project view
+- `a` — Toggle between current directory and all projects
 - `/` — Search (by title or project, case-insensitive, ESC to exit)
 - `r` — Refresh
 - `g/G` — Go to top/bottom
@@ -119,8 +119,8 @@ When the session list is longer than the terminal, the view automatically scroll
 ### Non-interactive CLI
 
 ```bash
-st --list                   # List all projects (default)
-st --list --current         # List current project
+st --list                   # List current directory only (default)
+st --list --all             # List all projects
 st --list --project ~/work  # List specific project
 st close ses_abc            # Close session (partial ID match)
 st open ses_abc             # Open session
@@ -166,7 +166,7 @@ This three-tier layout provides quick visual scanning: active work at top, pause
 
 **Alternate screen buffer:** The interactive CLI uses alternate screen buffer (like vim/nvim), so when you quit, your terminal remains clean without leftover session lists.
 
-**Default all-projects view:** The CLI shows all projects by default rather than filtering to the current directory. This design choice prioritizes session discovery over locality: you're more likely to want to resume any pending session than specifically sessions in your current directory. Use `--current` when you know you want to work on something local.
+**Default current-directory view:** The CLI filters to the current directory by default rather than showing all projects. This design choice prioritizes locality: when working inside a project you almost always want that project's sessions, and the directory context keeps the list short and relevant. Use `--all` (or press `a` in interactive mode) to browse sessions across every project. `--current`/`-c` is kept as a no-op alias of the default for backward compatibility.
 
 When showing multiple projects, the project path appears inline (compressed as `~/`) with the current directory highlighted in cyan for quick visual scanning.
 

@@ -26,6 +26,7 @@ import {
   findNextSessionLine,
   findPrevSessionLine,
   formatLaunchLine,
+  resolveFilterProject,
 } from "./lib/core"
 import {
   C,
@@ -58,7 +59,7 @@ function listSessions(db: Database, filterProject?: string | null) {
   if (rows.length === 0) {
     console.log(`${C.dim}No tracked sessions found.${C.reset}`)
     if (filterProject) {
-      console.log(`${C.dim}Try without --current/--project to see all sessions.${C.reset}`)
+      console.log(`${C.dim}Try --all / -a to see sessions from all projects.${C.reset}`)
     }
     return
   }
@@ -131,7 +132,7 @@ async function interactiveMode(db: Database, filterProject?: string | null) {
   if (rows.length === 0) {
     console.log(`${C.dim}No tracked sessions found.${C.reset}`)
     if (state.currentFilter) {
-      console.log(`${C.dim}Try without --current/--project to see all sessions.${C.reset}`)
+      console.log(`${C.dim}Try --all / -a to see sessions from all projects, or press 'a' in interactive mode.${C.reset}`)
     }
     return
   }
@@ -624,27 +625,30 @@ const command = args.find(
   (a) => !a.startsWith("-") && !args[args.indexOf(a) - 1]?.match(/^(--project|-p|--launch-file)$/),
 )
 const flags = args.filter((a) => a.startsWith("-"))
+const showAll = flags.includes("--all") || flags.includes("-a")
 const isCurrent = flags.includes("--current") || flags.includes("-c")
 const projectIdx = args.findIndex((a) => a === "--project" || a === "-p")
 const projectFlag = projectIdx !== -1 ? args[projectIdx + 1] : null
 const launchFileIdx = args.findIndex((a) => a === "--launch-file")
 const launchFileArg = launchFileIdx !== -1 ? args[launchFileIdx + 1] : null
-const filterProject = isCurrent ? process.cwd() : projectFlag
+const filterProject = resolveFilterProject({ showAll, projectFlag, isCurrent, cwd: process.cwd() })
 
 if (flags.includes("--help") || flags.includes("-h")) {
   console.log(`
 ${C.bold}sessions-track${C.reset} - Track OpenCode session states
 
 ${C.bold}Usage:${C.reset}
-  st                                Interactive mode (all projects)
-  st --current                      Interactive mode (current project only)
+  st                                Interactive mode (current directory, default)
+  st --all                          Interactive mode (all projects)
+  st --current                      Interactive mode (current directory, same as default)
   st --project <path>               Interactive mode (specific project)
   st close <id>                     Close a session
   st open <id>                      Open a session
   st reopen <id>                    Reopen a session
   st stash <id>                     Stash a session
-  st --list                         Non-interactive list (all projects)
-  st --list --current               Non-interactive list (current project)
+  st --list                         Non-interactive list (current directory, default)
+  st --list --all                   Non-interactive list (all projects)
+  st --list --current               Non-interactive list (current directory)
   st --list --project <path>        Non-interactive list (specific project)
 
 ${C.bold}Interactive keys:${C.reset}
@@ -660,7 +664,8 @@ ${C.bold}Interactive keys:${C.reset}
   q            Quit
 
 ${C.bold}Options:${C.reset}
-  --current, -c       Filter by current project
+  --all, -a           Show sessions from all projects (overrides default cwd filter)
+  --current, -c       Filter by current directory (same as default, kept for compatibility)
   --project, -p <path> Filter by specific project path
   --list, -l          Non-interactive list mode
   --help, -h          Show this help

@@ -14,6 +14,7 @@ import {
   findNextSessionLine,
   findPrevSessionLine,
   formatLaunchLine,
+  resolveFilterProject,
 } from "./core"
 import type { Session, ViewState, DetailLine } from "./types"
 
@@ -573,6 +574,41 @@ describe("formatLaunchLine", () => {
   test("works with any arbitrary profile string", () => {
     expect(formatLaunchLine({ sessionId: "ses_1", cwd: "/tmp", profile: "custom-profile" }))
       .toBe("ses_1\t/tmp\tcustom-profile\n")
+  })
+})
+
+// ── resolveFilterProject ─────────────────────────────────────
+describe("resolveFilterProject", () => {
+  const cwd = "/home/user/myproject"
+
+  test("returns cwd by default (no flags)", () => {
+    expect(resolveFilterProject({ showAll: false, projectFlag: null, isCurrent: false, cwd }))
+      .toBe(cwd)
+  })
+
+  test("returns null when --all is set", () => {
+    expect(resolveFilterProject({ showAll: true, projectFlag: null, isCurrent: false, cwd }))
+      .toBeNull()
+  })
+
+  test("returns projectFlag when --project is set", () => {
+    expect(resolveFilterProject({ showAll: false, projectFlag: "/other/path", isCurrent: false, cwd }))
+      .toBe("/other/path")
+  })
+
+  test("returns cwd when --current is set (same as default)", () => {
+    expect(resolveFilterProject({ showAll: false, projectFlag: null, isCurrent: true, cwd }))
+      .toBe(cwd)
+  })
+
+  test("--all takes precedence over --project when both are set", () => {
+    expect(resolveFilterProject({ showAll: true, projectFlag: "/other/path", isCurrent: false, cwd }))
+      .toBeNull()
+  })
+
+  test("--all takes precedence over --current when both are set", () => {
+    expect(resolveFilterProject({ showAll: true, projectFlag: null, isCurrent: true, cwd }))
+      .toBeNull()
   })
 })
 

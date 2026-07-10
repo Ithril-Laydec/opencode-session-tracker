@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **TypeScript types**: Full type safety with explicit types throughout
 
 ### Changed
+- **Default filter is now the current directory**: The CLI shows only the current directory's sessions by default (interactive and `--list`). Use the new `--all`/`-a` flag to show all projects; press `a` in interactive mode to toggle. `--current`/`-c` is kept as a backward-compatible alias of the default.
 - **Refactored CLI**: Separated business logic, UI, and database concerns into modules
 - **Improved separator calculation**: Separators now recalculate correctly after search
 - **Better state management**: Introduced `ViewState` type for cleaner state handling
