@@ -23,6 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Better state management**: Introduced `ViewState` type for cleaner state handling
 
 ### Fixed
+- **Question tool waiting state**: Sessions where the agent uses OpenCode's native `question` tool now surface as waiting-for-user (same as permission prompts — waiting state with priority) instead of staying busy. Hooks the `question.asked` / `question.v2.asked` events and routes them through the same fact-writer as `permission.asked`.
 - **Search filter bug**: Fixed issue where clearing search query didn't show results
 - **Separator indexing**: Fixed separators appearing at wrong positions in filtered views
 

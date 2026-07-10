@@ -67,6 +67,79 @@ export function applyIdleNudge(
 }
 
 /**
+ * Routes "fact" events — those needing only `db` + `touchPolybarTrigger` — into
+ * the appropriate fact-writer. Pure: no client, no async.
+ * Returns `true` if the event was handled (so the caller can early-return).
+ *
+ * Extracted for testability. The plugin closure calls this after peeling off the
+ * client-coupled `session.status` idle cost-update branch.
+ *
+ * Handled events:
+ *   session.status (busy)  → recordBusy + touch
+ *   permission.asked       → recordPermission + touch
+ *   question.asked         → recordPermission + touch  (native `question` tool)
+ *   question.v2.asked      → recordPermission + touch  (v2 variant)
+ *   session.idle           → applyIdleNudge (writes idle fact + schedules nudge)
+ *   message.updated (user) → recordUserInput + touch
+ */
+export function routeFactEvent(
+  db: Database,
+  event: any,
+  touch: () => void,
+  appendLog: (msg: string) => void = () => {},
+): boolean {
+  // ── session.status busy (idle handled in closure: needs client) ──────────
+  if (event.type === "session.status" && event.properties?.status?.type === "busy") {
+    const sid = event.properties.sessionID
+    appendLog(`BUSY: sid=${sid}`)
+    recordBusy(db, sid)
+    touch()
+    return true
+  }
+
+  // ── permission.asked ────────────────────────────────────────────────────
+  if (event.type === "permission.asked") {
+    const sid = event.properties.sessionID
+    appendLog(`  → PERMISSION: sid=${sid}`)
+    recordPermission(db, sid)
+    touch()
+    return true
+  }
+
+  // ── question.asked / question.v2.asked ──────────────────────────────────
+  // OpenCode's native `question` tool fires these instead of `permission.asked`.
+  // Treat identically: session needs a human answer → yellow/priority in polybar.
+  if (event.type === "question.asked" || event.type === "question.v2.asked") {
+    const sid = event.properties.sessionID
+    appendLog(`  → QUESTION: sid=${sid}`)
+    recordPermission(db, sid)
+    touch()
+    return true
+  }
+
+  // ── session.idle ────────────────────────────────────────────────────────
+  // applyIdleNudge: writes last_idle_at + touches polybar + schedules 3.1 s nudge.
+  if (event.type === "session.idle") {
+    const sid = event.properties.sessionID
+    appendLog(`  → IDLE(event): sid=${sid}`)
+    applyIdleNudge(db, sid, touch)
+    return true
+  }
+
+  // ── message.updated (user) ──────────────────────────────────────────────
+  // No dedup: opencode re-emits are rare; recordUserInput is idempotent.
+  if (event.type === "message.updated" && event.properties?.info?.role === "user") {
+    const sid = event.properties.info.sessionID
+    appendLog(`  → USER MSG: sid=${sid}`)
+    recordUserInput(db, sid)
+    touch()
+    return true
+  }
+
+  return false
+}
+
+/**
  * Phase 09: lightweight backfill of parent_id for pre-existing child sessions.
  * Replaces rebuildChildMaps. No in-memory maps, no DB flags.
  * Uses UPDATE … WHERE parent_id IS NULL so it never overwrites an established relationship.
@@ -513,7 +586,7 @@ export const SessionTracker: Plugin = async ({ directory, client }) => {
         }
         appendLog(`EVENT: ${event.type} | props: ${JSON.stringify(event.properties).slice(0, 200)}`)
 
-        // ── session.status ──────────────────────────────────────────────────────
+        // ── session.status idle: needs client (cost update) — handle before routeFactEvent ──
         if (event.type === "session.status") {
           const t = event.properties?.status?.type
           const sid = event.properties.sessionID
@@ -524,39 +597,11 @@ export const SessionTracker: Plugin = async ({ directory, client }) => {
             })
             return
           }
-          if (t === "busy") {
-            appendLog(`BUSY: sid=${sid}`)
-            recordBusy(db, sid)
-            touchPolybarTrigger()
-          }
-          return
+          // busy falls through to routeFactEvent below
         }
 
-        // ── permission.asked ────────────────────────────────────────────────────
-        if (event.type === "permission.asked") {
-          const sid = event.properties.sessionID
-          appendLog(`  → PERMISSION: sid=${sid}`)
-          recordPermission(db, sid)
-          touchPolybarTrigger()
-        }
-
-        // ── session.idle ────────────────────────────────────────────────────────
-        // applyIdleNudge: writes last_idle_at + touches polybar + fire-and-forget 3.1s nudge.
-        // Applies to ALL sessions (top-level and children) — children need last_idle_at for the view.
-        if (event.type === "session.idle") {
-          const sid = event.properties.sessionID
-          appendLog(`  → IDLE(event): sid=${sid}`)
-          applyIdleNudge(db, sid, touchPolybarTrigger)
-        }
-
-        // ── message.updated (user) ──────────────────────────────────────────────
-        // No dedup: opencode re-emits are rare; recordUserInput is idempotent (just sets timestamp).
-        if (event.type === "message.updated" && event.properties?.info?.role === "user") {
-          const sid = event.properties.info.sessionID
-          appendLog(`  → USER MSG: sid=${sid}`)
-          recordUserInput(db, sid)
-          touchPolybarTrigger()
-        }
+        // Dispatch fact events (pure: db + polybar touch only). Early-return if handled.
+        if (routeFactEvent(db, event, touchPolybarTrigger, appendLog)) return
 
         // ── session events shared by top-level and children ─────────────────────
         const session = event.properties?.info

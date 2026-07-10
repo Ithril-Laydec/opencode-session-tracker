@@ -7,7 +7,7 @@
 
 import { describe, test, expect, beforeEach } from "bun:test"
 import { Database } from "bun:sqlite"
-import { applyIdleNudge, backfillParentIds, runMigrations, captureContext, findWorkspaceAncestor, cleanupOnExit, resolveProfile } from "./plugin"
+import { applyIdleNudge, backfillParentIds, runMigrations, captureContext, findWorkspaceAncestor, cleanupOnExit, resolveProfile, routeFactEvent } from "./plugin"
 import { applySchema } from "./bin/lib/schema"
 import {
   recordBusy,
@@ -89,6 +89,28 @@ describe("Phase 06 — writer wiring (events → session_state view)", () => {
     expect(getViewState(db, "s1")).toBe("permission")
   })
 
+  // ── question.asked / question.v2.asked → routeFactEvent ──────
+  // Real dispatch tests: exercise the event-routing wiring, not just the writer.
+  // "A stopped conversation waiting for us has priority over idle." (D1)
+
+  test("question.asked → routeFactEvent → view=permission + polybar touched", () => {
+    db.run("UPDATE session_status SET last_busy_at='2020-01-01 00:00:00' WHERE session_id='s1'")
+    let touched = 0
+    const handled = routeFactEvent(db, { type: "question.asked", properties: { sessionID: "s1" } }, () => { touched++ })
+    expect(handled).toBe(true)
+    expect(touched).toBe(1)
+    expect(getViewState(db, "s1")).toBe("permission")
+  })
+
+  test("question.v2.asked → routeFactEvent → view=permission + polybar touched", () => {
+    db.run("UPDATE session_status SET last_busy_at='2020-01-01 00:00:00' WHERE session_id='s1'")
+    let touched = 0
+    const handled = routeFactEvent(db, { type: "question.v2.asked", properties: { sessionID: "s1" } }, () => { touched++ })
+    expect(handled).toBe(true)
+    expect(touched).toBe(1)
+    expect(getViewState(db, "s1")).toBe("permission")
+  })
+
   // ── message.updated(user) ────────────────────────────────────
 
   test("message.updated(user) → recordUserInput → last_user_input_at set", () => {
@@ -166,6 +188,88 @@ describe("Phase 06 — writer wiring (events → session_state view)", () => {
     expect(touchCalls.length).toBe(1)
     expect(scheduled.length).toBe(1)
     expect(scheduled[0][1]).toBe(3100)
+  })
+})
+
+// ── routeFactEvent: event-dispatch coverage ───────────────────
+
+describe("routeFactEvent — fact-event dispatch wiring", () => {
+  let db: Database
+
+  beforeEach(() => {
+    db = freshViewDb()
+    insertRow(db, "s1")
+  })
+
+  test("permission.asked → view=permission + polybar touched", () => {
+    db.run("UPDATE session_status SET last_busy_at='2020-01-01 00:00:00' WHERE session_id='s1'")
+    let touched = 0
+    const handled = routeFactEvent(
+      db,
+      { type: "permission.asked", properties: { sessionID: "s1" } },
+      () => { touched++ },
+    )
+    expect(handled).toBe(true)
+    expect(touched).toBe(1)
+    expect(getViewState(db, "s1")).toBe("permission")
+  })
+
+  test("session.status busy → view=busy + polybar touched", () => {
+    let touched = 0
+    const handled = routeFactEvent(
+      db,
+      { type: "session.status", properties: { sessionID: "s1", status: { type: "busy" } } },
+      () => { touched++ },
+    )
+    expect(handled).toBe(true)
+    expect(touched).toBe(1)
+    expect(getViewState(db, "s1")).toBe("busy")
+  })
+
+  test("session.idle (outside grace) → view=idle + polybar touched immediately", () => {
+    recordBusy(db, "s1")  // sets last_busy_at = now
+    let touched = 0
+    const handled = routeFactEvent(
+      db,
+      { type: "session.idle", properties: { sessionID: "s1" } },
+      () => { touched++ },
+    )
+    expect(handled).toBe(true)
+    expect(touched).toBe(1)  // applyIdleNudge calls touch() once immediately
+    // backdate both timestamps to be outside the grace window → view resolves to idle
+    db.run(
+      `UPDATE session_status SET
+         last_busy_at = '2020-01-01 00:00:10',
+         last_idle_at = '2020-01-01 00:00:20'
+       WHERE session_id = 's1'`,
+    )
+    expect(getViewState(db, "s1")).toBe("idle")
+  })
+
+  test("message.updated(user) → last_user_input_at set + polybar touched", () => {
+    let touched = 0
+    const handled = routeFactEvent(
+      db,
+      { type: "message.updated", properties: { info: { role: "user", sessionID: "s1" } } },
+      () => { touched++ },
+    )
+    expect(handled).toBe(true)
+    expect(touched).toBe(1)
+    const row = db
+      .query("SELECT last_user_input_at FROM session_status WHERE session_id='s1'")
+      .get() as { last_user_input_at: string | null }
+    expect(row.last_user_input_at).not.toBeNull()
+  })
+
+  test("unknown event type → returns false + polybar NOT touched", () => {
+    let touched = 0
+    const handled = routeFactEvent(
+      db,
+      { type: "some.unknown.event", properties: { sessionID: "s1" } },
+      () => { touched++ },
+    )
+    expect(handled).toBe(false)
+    expect(touched).toBe(0)
   })
 })
 
