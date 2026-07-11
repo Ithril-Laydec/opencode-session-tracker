@@ -81,6 +81,42 @@ describe("Phase 06 — writer wiring (events → session_state view)", () => {
     expect(getViewState(db, "s1")).toBe("idle")
   })
 
+  // ── Regression: stopped conversation stays red ───────────────
+  // Sequence in a paused chat: user sends message → agent busy → agent finishes
+  // (idle). The final idle used to arrive only via session.status(idle), which did
+  // NOT record last_idle_at. So last_user_input_at stayed the newest fact, the view
+  // had no matching CASE branch → self_state=NULL, and polybar failed-open to RED.
+
+  test("user input newest after busy/idle → view NULL (reproduces the bug)", () => {
+    db.run(
+      `UPDATE session_status SET
+         last_busy_at       = '2020-01-01 00:00:10',
+         last_idle_at       = '2020-01-01 00:00:10',
+         last_user_input_at = '2020-01-01 00:00:11'
+       WHERE session_id = 's1'`,
+    )
+    expect(getViewState(db, "s1")).toBeNull()
+  })
+
+  test("applyIdleNudge on stopped chat records idle as newest fact → view=idle (the fix)", () => {
+    // Stopped conversation where the user's input was the last recorded fact.
+    db.run(
+      `UPDATE session_status SET
+         last_busy_at       = '2020-01-01 00:00:10',
+         last_idle_at       = '2020-01-01 00:00:10',
+         last_user_input_at = '2020-01-01 00:00:11'
+       WHERE session_id = 's1'`,
+    )
+    let touched = 0
+    // What session.status(idle) now calls: writes last_idle_at=now + touches polybar.
+    applyIdleNudge(db, "s1", () => { touched++ }, () => {})
+    expect(touched).toBe(1) // immediate polybar repaint requested
+    // The idle fact is now the newest. Push it past the 3s grace window to assert
+    // the resolved color deterministically (mirrors the session.idle out-of-grace test).
+    db.run("UPDATE session_status SET last_idle_at='2020-01-02 00:00:00' WHERE session_id='s1'")
+    expect(getViewState(db, "s1")).toBe("idle")
+  })
+
   // ── permission.asked ─────────────────────────────────────────
 
   test("permission.asked → recordPermission → view=permission", () => {

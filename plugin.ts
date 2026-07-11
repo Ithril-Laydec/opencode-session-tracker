@@ -591,7 +591,14 @@ export const SessionTracker: Plugin = async ({ directory, client }) => {
           const t = event.properties?.status?.type
           const sid = event.properties.sessionID
           if (t === "idle") {
-            appendLog(`  → IDLE(status): cost update for ${sid}`)
+            appendLog(`  → IDLE(status): record idle fact + cost update for ${sid}`)
+            // Record the idle fact here too — `session.idle` is unreliable and may not
+            // fire. Without this, a session that finished after the user's last input
+            // keeps last_user_input_at as the newest fact, the view resolves to NULL,
+            // and polybar fails-open to red. applyIdleNudge (not bare recordIdle) is
+            // required: it re-touches polybar past the view's 3s grace window so the
+            // slot actually repaints green instead of staying red until the next event.
+            applyIdleNudge(db, sid, touchPolybarTrigger)
             updateSessionCost(client, db, sid).catch((e) => {
               appendLog(`ERROR: updateSessionCost failed for ${sid}: ${e}`)
             })
