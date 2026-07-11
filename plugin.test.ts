@@ -736,7 +736,7 @@ describe("captureContext — workspace_i3 from session window (not focused)", ()
     const resolveX11: (pid: number) => number | null = (_pid) => 100
 
     try {
-      await captureContext(db, session, undefined, () => mockTree_window100inWS13, resolveX11)
+      await captureContext(db, session, () => mockTree_window100inWS13, resolveX11)
     } finally {
       process.env.KITTY_PID = origPid
     }
@@ -761,7 +761,7 @@ describe("captureContext — workspace_i3 from session window (not focused)", ()
     const resolveX11: (pid: number) => number | null = (_pid) => 100
 
     try {
-      await captureContext(db, session, undefined, () => mockTree_noWindow100, resolveX11)
+      await captureContext(db, session, () => mockTree_noWindow100, resolveX11)
     } finally {
       process.env.KITTY_PID = origPid
     }
@@ -787,7 +787,7 @@ describe("captureContext — workspace_i3 from session window (not focused)", ()
     const resolveX11: (pid: number) => number | null = (_pid) => 100
 
     try {
-      await captureContext(db, session, undefined, () => mockTree_window100inWS13, resolveX11)
+      await captureContext(db, session, () => mockTree_window100inWS13, resolveX11)
     } finally {
       process.env.KITTY_PID = origPid
       if (origProfile === undefined) delete process.env.OC_PROFILE
@@ -813,7 +813,7 @@ describe("captureContext — workspace_i3 from session window (not focused)", ()
     const resolveX11: (pid: number) => number | null = (_pid) => 100
 
     try {
-      await captureContext(db, session, undefined, () => mockTree_window100inWS13, resolveX11)
+      await captureContext(db, session, () => mockTree_window100inWS13, resolveX11)
     } finally {
       process.env.KITTY_PID = origPid
       if (origProfile !== undefined) process.env.OC_PROFILE = origProfile
@@ -836,7 +836,7 @@ describe("captureContext — workspace_i3 from session window (not focused)", ()
 
     try {
       // No _resolveX11WindowId needed: kittyPid=null → skip entire i3 search
-      await captureContext(db, session, undefined, () => mockTree_window100inWS13)
+      await captureContext(db, session, () => mockTree_window100inWS13)
     } finally {
       process.env.KITTY_PID = origPid
     }

@@ -436,11 +436,8 @@ before the plugin knew about the parent relationship.
 #### Debugging derived state
 
 ```bash
-# Recent busy/idle events from the plugin debug log
-sqlite3 ~/.local/share/opencode/session-tracker.db \
-  "SELECT ts, substr(msg,1,120) FROM _debug_log
-   WHERE msg LIKE '%IDLE%' OR msg LIKE '%BUSY%'
-   ORDER BY id DESC LIMIT 20"
+# Optional plugin diagnostics (only when OpenCode was started with OC_SESSION_DEBUG=1)
+tail -n 20 /tmp/session-diag.log
 
 # Current derived state for open/reopen sessions (read the VIEW, not the table)
 sqlite3 ~/.local/share/opencode/session-tracker.db \

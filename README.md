@@ -37,6 +37,10 @@ Without them the tracker works perfectly — sessions are tracked with `open`, `
 scripts. All optional calls are wrapped in try/catch; missing tools degrade silently without
 errors or crashes.
 
+**Opt-in diagnostics:** Set `OC_SESSION_DEBUG=1` before starting OpenCode to append plugin
+diagnostics to `/tmp/session-diag.log`. Diagnostics are disabled by default and are not stored
+in the session database.
+
 **Launcher autodetection (`bin/st`):** The `st` wrapper detects whether `op` (a custom
 OpenCode launcher) is available in your PATH. If it is, `op` is used to reopen sessions;
 otherwise it falls back to `opencode`. You can override this explicitly:

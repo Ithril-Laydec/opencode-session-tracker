@@ -34,8 +34,6 @@ function oldSchemaDb(): Database {
       has_active_children  INTEGER DEFAULT 0
     )
   `)
-  // Also create _debug_log as the old plugin did
-  db.run("CREATE TABLE IF NOT EXISTS _debug_log(id INTEGER PRIMARY KEY, ts TEXT, msg TEXT, created_at TEXT DEFAULT (datetime('now')))")
   return db
 }
 
@@ -139,12 +137,12 @@ describe("Phase 04 — runMigrations", () => {
     expect(cols.map((c) => c.name)).toContain("profile")
   })
 
-  test("_debug_log table still exists after migration", () => {
-    const db = oldSchemaDb()
+  test("does not create a _debug_log table", () => {
+    const db = new Database(":memory:")
     runMigrations(db)
     const tableRow = db
       .query("SELECT name FROM sqlite_master WHERE type='table' AND name='_debug_log'")
       .get() as { name: string } | null
-    expect(tableRow?.name).toBe("_debug_log")
+    expect(tableRow).toBeNull()
   })
 })

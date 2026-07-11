@@ -86,12 +86,10 @@ export function routeFactEvent(
   db: Database,
   event: any,
   touch: () => void,
-  appendLog: (msg: string) => void = () => {},
 ): boolean {
   // ── session.status busy (idle handled in closure: needs client) ──────────
   if (event.type === "session.status" && event.properties?.status?.type === "busy") {
     const sid = event.properties.sessionID
-    appendLog(`BUSY: sid=${sid}`)
     recordBusy(db, sid)
     touch()
     return true
@@ -100,7 +98,6 @@ export function routeFactEvent(
   // ── permission.asked ────────────────────────────────────────────────────
   if (event.type === "permission.asked") {
     const sid = event.properties.sessionID
-    appendLog(`  → PERMISSION: sid=${sid}`)
     recordPermission(db, sid)
     touch()
     return true
@@ -111,7 +108,6 @@ export function routeFactEvent(
   // Treat identically: session needs a human answer → yellow/priority in polybar.
   if (event.type === "question.asked" || event.type === "question.v2.asked") {
     const sid = event.properties.sessionID
-    appendLog(`  → QUESTION: sid=${sid}`)
     recordPermission(db, sid)
     touch()
     return true
@@ -121,7 +117,6 @@ export function routeFactEvent(
   // applyIdleNudge: writes last_idle_at + touches polybar + schedules 3.1 s nudge.
   if (event.type === "session.idle") {
     const sid = event.properties.sessionID
-    appendLog(`  → IDLE(event): sid=${sid}`)
     applyIdleNudge(db, sid, touch)
     return true
   }
@@ -130,7 +125,6 @@ export function routeFactEvent(
   // No dedup: opencode re-emits are rare; recordUserInput is idempotent.
   if (event.type === "message.updated" && event.properties?.info?.role === "user") {
     const sid = event.properties.info.sessionID
-    appendLog(`  → USER MSG: sid=${sid}`)
     recordUserInput(db, sid)
     touch()
     return true
@@ -149,27 +143,14 @@ export async function backfillParentIds(client: any, db: Database): Promise<void
   try {
     const result = await client.session.list()
     const sessions: any[] = result?.data ?? []
-    let count = 0
     for (const s of sessions) {
       if (!s.parentID || !s.id) continue
-      const r = db.run(
+      db.run(
         `UPDATE session_status SET parent_id = ? WHERE session_id = ? AND parent_id IS NULL`,
         [s.parentID, s.id],
       )
-      if (r.changes > 0) count++
     }
-    db.run("INSERT INTO _debug_log(ts, msg) VALUES(?, ?)", [
-      new Date().toISOString(),
-      `BACKFILL_PARENT_IDS: updated ${count} rows`,
-    ])
-  } catch (e) {
-    try {
-      db.run("INSERT INTO _debug_log(ts, msg) VALUES(?, ?)", [
-        new Date().toISOString(),
-        `BACKFILL_PARENT_IDS_ERROR: ${e}`,
-      ])
-    } catch {}
-  }
+  } catch {}
 }
 
 let _debug = process.env.OC_SESSION_DEBUG === '1'
@@ -194,8 +175,7 @@ const DB_PATH = join(DB_DIR, "session-tracker.db")
  *   2. ALTERs for missing columns  (idempotent PRAGMA loop)
  *   3. INDEXES_SQL
  *   4. trigger propagate_priority_to_cwd
- *   5. _debug_log table
- *   6. DROP+CREATE VIEW            (VIEW_SQL — after columns guaranteed)
+ *   5. DROP+CREATE VIEW            (VIEW_SQL — after columns guaranteed)
  *
  * Non-destructive: never drops columns or rows.
  * Exported for testing in isolation.
@@ -267,10 +247,7 @@ export function runMigrations(db: Database): void {
     END
   `)
 
-  // 5. Debug log table
-  db.run("CREATE TABLE IF NOT EXISTS _debug_log(id INTEGER PRIMARY KEY, ts TEXT, msg TEXT, created_at TEXT DEFAULT (datetime('now')))")
-
-  // 6. One-shot cleanup: mark legacy child rows that arrived before parent_id column existed.
+  // 5. One-shot cleanup: mark legacy child rows that arrived before parent_id column existed.
   //    Signature of orphaned children: parent_id IS NULL AND title = '' AND project = ''.
   //    Idempotent — rows already marked 'orphaned' are unchanged; rows with real data untouched.
   db.run(`
@@ -278,7 +255,7 @@ export function runMigrations(db: Database): void {
     WHERE parent_id IS NULL AND title = '' AND project = ''
   `)
 
-  // 7. VIEW_SQL — executed last so all columns are guaranteed to exist
+  // 6. VIEW_SQL — executed last so all columns are guaranteed to exist
   //    VIEW_SQL contains two statements (DROP IF EXISTS + CREATE); split and run each
   for (const stmt of VIEW_SQL.split(";").map((s) => s.trim()).filter(Boolean)) {
     db.run(stmt)
@@ -370,12 +347,9 @@ export function findWorkspaceAncestor(node: any, windowId: number): number | nul
 export async function captureContext(
   db: Database,
   session: any,
-  appendLog?: (msg: string) => void,
   _getI3Tree?: () => any,
   _resolveX11WindowId?: (pid: number) => number | null,
 ) {
-  const log = appendLog ?? (() => {})
-  log(`CAPTURE_CONTEXT: sid=${session.id} starting`)
   const env = process.env
   const kittyPid = env.KITTY_PID ? parseInt(env.KITTY_PID) : null
   diagLog(`[SESSION-DIAG] captureContext: sid=${session.id} KITTY_PID=${env.KITTY_PID ?? 'undefined'}`)
@@ -401,7 +375,6 @@ export async function captureContext(
     }
   } catch (e) {
     diagLog(`[SESSION-DIAG] captureContext: git branch error ${e}`)
-    log(`CAPTURE_CONTEXT: sid=${session.id} git branch error: ${e}`)
   }
 
   // Resolve X11 window ID via xdotool, then search i3 tree by that ID.
@@ -444,7 +417,6 @@ export async function captureContext(
     // If kittyPid absent or xdotool fails, ws_i3 stays null — better "no data" than wrong data.
   } catch (e) {
     diagLog(`[SESSION-DIAG] captureContext: i3 tree error ${e}`)
-    log(`CAPTURE_CONTEXT: sid=${session.id} i3 tree error: ${e}`)
   }
 
   // Clean stale entries for the same kitty instance (handles session switching within opencode)
@@ -478,7 +450,6 @@ export async function captureContext(
     )
     diagLog(`[SESSION-DIAG] captureContext: UPDATE workspace_i3 changes=${rws.changes}`)
   }
-  log(`CAPTURE_CONTEXT: sid=${session.id} result: workspace=${ws_i3} mark=${markName} kitty_pid=${kittyPid} terminal_open=1`)
   diagLog(`[SESSION-DIAG] captureContext: done sid=${session.id} workspace=${ws_i3} mark=${markName} kittyPid=${kittyPid}`)
 }
 
@@ -510,10 +481,8 @@ async function updateSessionCost(client: any, db: Database, sessionID: string): 
   )
 }
 
-export const SessionTracker: Plugin = async ({ directory, client }) => {
+export const SessionTracker: Plugin = async ({ client }) => {
   const db = getDb()
-  // Marker: log every time the plugin initializes so we can detect server restarts
-  db.run("INSERT INTO _debug_log(ts, msg) VALUES(?, ?)", [new Date().toISOString(), `PLUGIN LOADED pid=${process.pid} dir=${directory}`])
 
   // Capture kittyPid once at startup — stable for the lifetime of this process.
   const kittyPid = process.env.KITTY_PID ? parseInt(process.env.KITTY_PID) : null
@@ -551,7 +520,6 @@ export const SessionTracker: Plugin = async ({ directory, client }) => {
     ) => {
 
       if (input.command === "archive-session") {
-        db.run("INSERT INTO _debug_log(ts, msg) VALUES(?, ?)", [new Date().toISOString(), `COMMAND: archive-session sid=${input.sessionID}`])
         db.run(
           `UPDATE session_status SET status = 'closed', terminal_open = 0
            WHERE session_id = ?`,
@@ -564,7 +532,6 @@ export const SessionTracker: Plugin = async ({ directory, client }) => {
         throw new Error("__session_tracker_handled__")
       }
       if (input.command === "stash-session") {
-        db.run("INSERT INTO _debug_log(ts, msg) VALUES(?, ?)", [new Date().toISOString(), `COMMAND: stash-session sid=${input.sessionID}`])
         db.run(
           `UPDATE session_status SET status = 'stash', terminal_open = 0
            WHERE session_id = ?`,
@@ -580,18 +547,11 @@ export const SessionTracker: Plugin = async ({ directory, client }) => {
 
     event: async ({ event }: { event: any }) => {
       try {
-        const appendLog = (msg: string) => {
-          const now = new Date().toISOString().slice(11, 23)
-          try { db.run("INSERT INTO _debug_log(ts, msg) VALUES(?, ?)", [now, msg]) } catch {}
-        }
-        appendLog(`EVENT: ${event.type} | props: ${JSON.stringify(event.properties).slice(0, 200)}`)
-
         // ── session.status idle: needs client (cost update) — handle before routeFactEvent ──
         if (event.type === "session.status") {
           const t = event.properties?.status?.type
           const sid = event.properties.sessionID
           if (t === "idle") {
-            appendLog(`  → IDLE(status): record idle fact + cost update for ${sid}`)
             // Record the idle fact here too — `session.idle` is unreliable and may not
             // fire. Without this, a session that finished after the user's last input
             // keeps last_user_input_at as the newest fact, the view resolves to NULL,
@@ -599,16 +559,14 @@ export const SessionTracker: Plugin = async ({ directory, client }) => {
             // required: it re-touches polybar past the view's 3s grace window so the
             // slot actually repaints green instead of staying red until the next event.
             applyIdleNudge(db, sid, touchPolybarTrigger)
-            updateSessionCost(client, db, sid).catch((e) => {
-              appendLog(`ERROR: updateSessionCost failed for ${sid}: ${e}`)
-            })
+            updateSessionCost(client, db, sid).catch(() => {})
             return
           }
           // busy falls through to routeFactEvent below
         }
 
         // Dispatch fact events (pure: db + polybar touch only). Early-return if handled.
-        if (routeFactEvent(db, event, touchPolybarTrigger, appendLog)) return
+        if (routeFactEvent(db, event, touchPolybarTrigger)) return
 
         // ── session events shared by top-level and children ─────────────────────
         const session = event.properties?.info
@@ -617,14 +575,12 @@ export const SessionTracker: Plugin = async ({ directory, client }) => {
         // The view auto-heals: parent no longer sees the child in its override computation.
         if (event.type === "session.deleted") {
           const sessionId = session?.id ?? event.properties?.sessionID ?? '?'
-          appendLog(`SESSION_DELETED: sid=${sessionId}`)
           db.run("DELETE FROM session_status WHERE session_id = ?", [sessionId])
         }
 
         // session.created: persist parent_id for child sessions.
         // The child row may not yet exist; backfillParentIds + session.updated cover the fallback.
         if (event.type === "session.created" && session?.parentID && session.id) {
-          appendLog(`CHILD_CREATED: child=${session.id} parent=${session.parentID}`)
           setParentId(db, session.id, session.parentID)
         }
 
@@ -637,10 +593,9 @@ export const SessionTracker: Plugin = async ({ directory, client }) => {
         if (!session || session.parentID) return
 
         if (event.type === "session.created") {
-          appendLog(`SESSION_CREATED: id=${session.id} project=${session.directory || '?'}`)
           diagLog(`[SESSION-DIAG] session.created: ${JSON.stringify({ id: session.id, parentID: session.parentID, directory: session.directory, title: session.title, status: session.status, share: session.share, model: session.model, created: session.created, updated: session.updated })}`)
           upsertSession(db, session.id, session.directory, session.title, "open")
-          await captureContext(db, session, appendLog)
+          await captureContext(db, session)
           // Inherit priority from last session in same cwd
           if (session.directory) {
             const lastPriority = db.query(
@@ -663,9 +618,7 @@ export const SessionTracker: Plugin = async ({ directory, client }) => {
             .query("SELECT status FROM session_status WHERE session_id = ?")
             .get(session.id) as { status: string } | null
 
-          appendLog(`SESSION_UPDATED: sid=${session.id} existing_status=${existing?.status ?? 'null'}`)
           if (existing && (existing.status === "closed" || existing.status === "stash")) {
-            appendLog(`SESSION_UPDATED: sid=${session.id} → reopen (was ${existing.status})`)
             db.run(
               `UPDATE session_status SET status = 'reopen', title = ?, project = ?, updated_at = datetime('now')
                WHERE session_id = ?`,
@@ -679,16 +632,13 @@ export const SessionTracker: Plugin = async ({ directory, client }) => {
             )
           } else {
             // Session not tracked yet (created before plugin install), track it now
-            appendLog(`SESSION_UPDATED: sid=${session.id} → new (not tracked yet), inserting as open`)
             upsertSession(db, session.id, session.directory, session.title, "open")
           }
-          appendLog(`SESSION_UPDATED: sid=${session.id} calling captureContext`)
-          await captureContext(db, session, appendLog)
+          await captureContext(db, session)
         }
       } catch (e) {
         // Silently fail to avoid breaking opencode
         diagLog(`[SESSION-DIAG] event handler threw: ${e}`)
-        try { db.run("INSERT INTO _debug_log(ts, msg) VALUES(?, ?)", [new Date().toISOString(), `ERROR: event handler threw: ${e}`]) } catch {}
       }
     },
   }
