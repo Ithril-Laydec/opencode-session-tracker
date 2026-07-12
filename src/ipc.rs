@@ -7,6 +7,8 @@ use std::{
         net::{UnixListener, UnixStream},
     },
     path::{Path, PathBuf},
+    sync::mpsc,
+    thread,
     time::Duration,
 };
 
@@ -277,6 +279,85 @@ pub struct IpcServer {
     config: IpcConfig,
 }
 
+pub trait SocketConnector {
+    fn connect(&self, socket_path: &Path) -> io::Result<UnixStream>;
+}
+
+#[derive(Clone, Default)]
+pub struct UnixSocketConnector;
+
+impl SocketConnector for UnixSocketConnector {
+    fn connect(&self, socket_path: &Path) -> io::Result<UnixStream> {
+        UnixStream::connect(socket_path)
+    }
+}
+
+pub struct IpcClient<C = UnixSocketConnector> {
+    config: IpcConfig,
+    connector: C,
+}
+
+impl IpcClient<UnixSocketConnector> {
+    pub fn new(config: IpcConfig) -> Self {
+        Self::with_connector(config, UnixSocketConnector)
+    }
+}
+
+impl<C> IpcClient<C> {
+    pub fn with_connector(config: IpcConfig, connector: C) -> Self {
+        Self { config, connector }
+    }
+
+    pub fn read_reply(&self, stream: &mut UnixStream) -> io::Result<ReplyEnvelope> {
+        stream.set_read_timeout(Some(self.config.publisher_deadlines.read))?;
+        let line = read_line(stream, self.config.max_line_bytes).map_err(ReadLineError::into_io)?;
+        serde_json::from_slice(&line)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+    }
+
+    pub fn write_line(&self, stream: &mut UnixStream, line: &[u8]) -> io::Result<()> {
+        stream.set_write_timeout(Some(self.config.publisher_deadlines.write))?;
+        stream.write_all(line)
+    }
+}
+
+impl<C> IpcClient<C>
+where
+    C: SocketConnector + Clone + Send + 'static,
+{
+    pub fn connect(&self) -> io::Result<UnixStream> {
+        let path = self.config.socket_path.as_path().to_path_buf();
+        let connector = self.connector.clone();
+        let stream = connect_before_deadline(self.config.publisher_deadlines.connect, move || {
+            connector.connect(&path)
+        })?;
+        stream.set_read_timeout(Some(self.config.publisher_deadlines.read))?;
+        stream.set_write_timeout(Some(self.config.publisher_deadlines.write))?;
+        Ok(stream)
+    }
+}
+
+fn connect_before_deadline<T: Send + 'static>(
+    deadline: Duration,
+    connect: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> io::Result<T> {
+    let (sender, receiver) = mpsc::sync_channel(1);
+    thread::spawn(move || {
+        let _ = sender.send(connect());
+    });
+    receiver
+        .recv_timeout(deadline)
+        .map_err(|error| match error {
+            mpsc::RecvTimeoutError::Timeout => {
+                io::Error::new(io::ErrorKind::TimedOut, "Unix socket connect timed out")
+            }
+            mpsc::RecvTimeoutError::Disconnected => io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "Unix socket connector exited",
+            ),
+        })?
+}
+
 impl IpcServer {
     pub fn bind(config: IpcConfig) -> io::Result<Self> {
         config.socket_path.prepare_runtime_dir()?;
@@ -349,6 +430,18 @@ enum ReadLineError {
     Io(io::Error),
 }
 
+impl ReadLineError {
+    fn into_io(self) -> io::Error {
+        match self {
+            Self::TooLarge => io::Error::new(io::ErrorKind::InvalidData, "NDJSON line too large"),
+            Self::Unterminated => {
+                io::Error::new(io::ErrorKind::InvalidData, "unterminated NDJSON line")
+            }
+            Self::Io(error) => error,
+        }
+    }
+}
+
 fn read_line(stream: &mut UnixStream, maximum: usize) -> Result<Vec<u8>, ReadLineError> {
     let mut line = Vec::with_capacity(maximum.min(1024));
     let mut byte = [0];
@@ -398,7 +491,10 @@ impl PublisherGate {
             return GateResult::StaleSource;
         }
         let largest = self.largest_sequence.entry(source.clone()).or_default();
-        if message.publisher.seq <= *largest {
+        if message.publisher.seq < *largest {
+            return GateResult::StaleSource;
+        }
+        if message.publisher.seq == *largest {
             return GateResult::Duplicate;
         }
         *largest = message.publisher.seq;

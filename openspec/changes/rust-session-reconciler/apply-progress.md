@@ -2,7 +2,7 @@
 
 ## N1–N3: Foundation, Store, and Collectors
 
-**Status:** N1–N3 are complete. N4 was reopened after the gate found missing strict RPC and validated-live-root priority boundaries; corrective N4 slices are in progress.
+**Status:** N1–N4 are complete. Corrective N4 slices close the strict RPC, validated-live-root priority, and runtime IPC boundary findings from the failed gate.
 
 ### Scope Delivered
 
@@ -15,6 +15,7 @@
 - N4b completes task 2.2 with a store-backed `list_priority` query producing the exact row DTO. Its SQL excludes `closed`/`stash` before deterministic `priority DESC, session_id ASC` ordering; `swap_priority` remains an N5 actor command, not a store-side mutation.
 - N4c1 restores strict RPC request-envelope decoding: unknown top-level fields and malformed operation payloads now fail before validation. N4 remains pending until the live-root query and runtime IPC deadline/dedupe matrix are corrected.
 - N4c2 makes `list_priority` join only active bindings whose current publisher inventory confirms a root session at the binding's accepted inventory sequence. It derives permission/question/idle/busy/unknown from persisted semantic fields; unbound, dead, child, closed, and stash intents are absent.
+- N4c3 enforces stale-sequence rejection after an accepted inventory and adds a reusable timed Unix client boundary. Hermetic sockets prove actual read, write, and connect timeout expiry plus exact 65,536-byte acceptance and 65,537-byte rejection.
 
 ### Files
 
@@ -26,6 +27,7 @@
 | `src/{migration,store,import}.rs` | Added | Transactional v1 schema, metadata refresh, and legacy import with hermetic SQLite tests. |
 | `src/collectors/{proc,kitty,i3}.rs`, `src/collectors/mod.rs` | Added | Fake-adapter collectors and narrow liveness boundary. |
 | `src/ipc.rs`, `tests/ipc.rs` | Added | Hermetic publisher Unix-stream framing, DTO validation, reply, and dedupe boundary. |
+| `src/ipc.rs`, `tests/ipc.rs` | Updated | Runtime deadline client, stale-sequence rejection, and exact framing-limit tests. |
 | `src/rpc.rs`, `tests/rpc.rs` | Added | Generic request/reply contract and validated future consumer operation DTOs. |
 | `src/store.rs` | Modified | Open/reopen-only `list_priority` projection with optional project/cwd AND filters. |
 | `src/domain.rs`, `src/store.rs` | Updated | Applies trusted collector locations to active bindings and durable restore preferences. |
@@ -46,10 +48,11 @@
 | 2.2 / N4b | `src/store.rs` | Integration (in-memory SQLite) | ✅ N4a2 full suite: 41 passed, 0 failed. | ✅ Written — `cargo test --lib store::tests::list_priority_returns_open_or_reopen_rows_before_deterministic_priority_ordering` failed with `E0599` for missing `Store::list_priority`. | ✅ Passed — targeted test passes and the full suite is 42/42. | ✅ open/reopen rows with equal-priority session-ID tie break, lower-priority inclusion, closed/stash exclusion despite higher priority, null filters, and combined project/cwd AND filter. | ✅ Clean — focused store query only; `cargo fmt`, `cargo fmt --check`, and `cargo clippy -- -D warnings` pass. |
 | 2.1 / N4c1 | `tests/rpc.rs` | Unit (serde DTO contract) | ✅ N4 suite baseline: 42 passed, 0 failed. | ✅ Written — unknown top-level field test failed with `unknown top-level field`. | ✅ Passed — strict top-level and variant-payload matrix passes. | ✅ unknown envelope/variant fields, invalid status enum, and missing required operation arg. | ✅ Clean — `deny_unknown_fields` applies to the top-level request; full `cargo test` (43/43), fmt, and clippy pass. |
 | 2.2 / N4c2 | `src/store.rs` | Integration (in-memory SQLite) | ✅ Existing priority test passed before corrective coverage. | ✅ Written — unbound-intent RED failed `assertion failed: all.is_empty()`; live-root RED included child row and `effective_state: None`. | ✅ Passed — unbound/dead/child/closed/stash rows are absent and persisted root states map to DTOs. | ✅ permission, question, busy/retry, idle, unknown; inventory-sequence match, workspace, deterministic priority/session ordering, and project/cwd AND filtering. | ✅ Clean — one store query only; full `cargo test` (44/44), fmt, and clippy pass. |
+| 2.1 / 2.2 N4c3 | `tests/ipc.rs` | Integration (temp Unix sockets) | ✅ IPC safety net: 5 passed. | ✅ Written — older event after inventory RED failed `assertion failed: !stale.ok`; read/write/connect client REDs failed on absent `IpcClient`/`SocketConnector`. | ✅ Passed — 10 IPC tests pass with runtime timeout errors and stale sequence rejection. | ✅ actual 10ms read/write/connect expiry, exact 65,536/65,537 framing boundary, duplicate versus older sequence, and existing publisher DTO coverage. | ✅ Clean — injected connector isolates connect timing; full `cargo test` (49/49), fmt, and clippy pass. |
 
 ### Verification
 
-- `cargo test` — 44 tests passed; 0 doc tests.
+- `cargo test` — 49 tests passed; 0 doc tests.
 - `cargo fmt --check` and `cargo clippy -- -D warnings` — passed.
 - No live i3, Kitty, Polybar, restore, workspace, or daemon script was executed.
 
@@ -65,10 +68,10 @@
 8. N4a1 publisher-transport commit hash is reported in the apply result; it intentionally leaves task 2.1 pending for N4a2.
 9. N4a2 generic-RPC commit hash is reported in the apply result; task 2.1 is complete.
 10. N4b list-priority commit hash is reported in the apply result; task 2.2 is complete.
+11. N4 corrective commit hashes are reported in the apply result; tasks 2.1 and 2.2 are compliant after the failed gate.
 
 ### Remaining Next Unit
 
-- [ ] 2.2 **N4c3:** Runtime IPC deadlines, exact-size boundary, and sequence ordering matrix.
 - [ ] 2.3 **N5:** RED reducer/restart tests; GREEN actor, snapshot, queue policy, and sole-writer runtime.
 
 ### Deviations

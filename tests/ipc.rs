@@ -1,16 +1,22 @@
 use std::{
     fs,
-    io::{Read, Write},
+    io::{self, Read, Write},
     net::Shutdown,
-    os::unix::fs::PermissionsExt,
-    os::unix::net::UnixStream,
+    os::unix::{
+        fs::PermissionsExt,
+        net::{UnixListener, UnixStream},
+    },
     path::{Path, PathBuf},
     sync::atomic::{AtomicUsize, Ordering},
     thread,
+    time::Duration,
 };
 
 use session_reconciler::{
-    ipc::{IpcConfig, IpcServer, PublisherGate, SocketPath},
+    ipc::{
+        Deadlines, IpcClient, IpcConfig, IpcServer, PublisherGate, SocketConnector, SocketPath,
+        MAX_LINE_BYTES,
+    },
     rpc::ReplyEnvelope,
 };
 
@@ -18,6 +24,19 @@ static NEXT_TEMP_SOCKET: AtomicUsize = AtomicUsize::new(0);
 
 struct TempSocket {
     runtime_dir: PathBuf,
+}
+
+#[derive(Clone)]
+struct DelayedConnector {
+    delay: Duration,
+}
+
+impl SocketConnector for DelayedConnector {
+    fn connect(&self, socket_path: &Path) -> io::Result<UnixStream> {
+        let stream = UnixStream::connect(socket_path)?;
+        thread::sleep(self.delay);
+        Ok(stream)
+    }
 }
 
 impl TempSocket {
@@ -63,6 +82,29 @@ fn hello(sequence: u64) -> String {
 
 fn inventory(sequence: u64, payload: &str) -> String {
     publisher("inventory", sequence, payload)
+}
+
+fn hello_with_cwd(cwd: &str) -> String {
+    format!(
+        "{}\n",
+        serde_json::json!({
+            "v": 1,
+            "kind": "hello",
+            "request_id": "550e8400-e29b-41d4-a716-446655440000",
+            "publisher": {"id": "550e8400-e29b-41d4-a716-446655440001", "generation": "550e8400-e29b-41d4-a716-446655440002", "seq": 1},
+            "opencode": {"boot_id": "550e8400-e29b-41d4-a716-446655440003", "pid": 10, "starttime_ticks": 100},
+            "kitty": {"boot_id": "550e8400-e29b-41d4-a716-446655440004", "pid": 20, "starttime_ticks": 200},
+            "session_id": "ses-1",
+            "profile": "personal",
+            "cwd": cwd,
+            "payload": {},
+        })
+    )
+}
+
+fn hello_with_total_bytes(total: usize) -> String {
+    let empty = hello_with_cwd("");
+    hello_with_cwd(&"x".repeat(total - empty.len()))
 }
 
 #[test]
@@ -205,4 +247,137 @@ fn publisher_socket_accepts_every_valid_publisher_dto() {
     server_thread.join().unwrap();
 
     assert!(replies.iter().all(|reply| reply.ok));
+}
+
+#[test]
+fn publisher_socket_rejects_an_event_older_than_an_accepted_inventory() {
+    let temp_socket = TempSocket::new();
+    let config = IpcConfig::for_runtime(temp_socket.runtime_dir());
+    let socket_path = SocketPath::from_runtime(temp_socket.runtime_dir());
+    let server = IpcServer::bind(config).unwrap();
+    let server_thread = thread::spawn(move || {
+        let mut publishers = PublisherGate::default();
+        for _ in 0..3 {
+            server.serve_publisher(&mut publishers).unwrap();
+        }
+    });
+
+    assert!(transact(socket_path.as_path(), &hello(1)).ok);
+    assert!(transact(socket_path.as_path(), &inventory(3, r#"{"sessions":[{"id":"ses-1","parent_id":null,"status":"idle"}],"pending_permissions":[],"pending_questions":[]}"#)).ok);
+    let stale = transact(
+        socket_path.as_path(),
+        &publisher(
+            "event",
+            2,
+            r#"{"name":"session.status","session_id":"ses-1"}"#,
+        ),
+    );
+    server_thread.join().unwrap();
+
+    assert!(!stale.ok);
+    assert_eq!(stale.error.unwrap().code, "STALE_SOURCE");
+}
+
+#[test]
+fn ipc_client_enforces_a_real_read_deadline_when_the_peer_never_replies() {
+    let temp_socket = TempSocket::new();
+    let socket_path = SocketPath::from_runtime(temp_socket.runtime_dir());
+    let listener = UnixListener::bind(socket_path.as_path()).unwrap();
+    let server_thread = thread::spawn(move || {
+        let (_stream, _) = listener.accept().unwrap();
+        thread::sleep(Duration::from_millis(50));
+    });
+    let mut config = IpcConfig::for_runtime(temp_socket.runtime_dir());
+    config.publisher_deadlines = Deadlines {
+        connect: Duration::from_millis(10),
+        write: Duration::from_millis(10),
+        read: Duration::from_millis(10),
+    };
+    let client = IpcClient::new(config);
+    let mut stream = client.connect().unwrap();
+
+    let error = client.read_reply(&mut stream).unwrap_err();
+    server_thread.join().unwrap();
+
+    assert!(matches!(
+        error.kind(),
+        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+    ));
+}
+
+#[test]
+fn ipc_client_enforces_a_real_write_deadline_when_the_peer_never_reads() {
+    let temp_socket = TempSocket::new();
+    let socket_path = SocketPath::from_runtime(temp_socket.runtime_dir());
+    let listener = UnixListener::bind(socket_path.as_path()).unwrap();
+    let server_thread = thread::spawn(move || {
+        let (_stream, _) = listener.accept().unwrap();
+        thread::sleep(Duration::from_millis(50));
+    });
+    let mut config = IpcConfig::for_runtime(temp_socket.runtime_dir());
+    config.publisher_deadlines = Deadlines {
+        connect: Duration::from_millis(10),
+        write: Duration::from_millis(10),
+        read: Duration::from_millis(10),
+    };
+    let client = IpcClient::new(config);
+    let mut stream = client.connect().unwrap();
+
+    let error = client
+        .write_line(&mut stream, &vec![b'x'; 8 * 1024 * 1024])
+        .unwrap_err();
+    server_thread.join().unwrap();
+
+    assert!(matches!(
+        error.kind(),
+        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+    ));
+}
+
+#[test]
+fn ipc_client_enforces_a_real_connect_deadline_for_a_slow_unix_connector() {
+    let temp_socket = TempSocket::new();
+    let socket_path = SocketPath::from_runtime(temp_socket.runtime_dir());
+    let _listener = UnixListener::bind(socket_path.as_path()).unwrap();
+    let mut config = IpcConfig::for_runtime(temp_socket.runtime_dir());
+    config.publisher_deadlines = Deadlines {
+        connect: Duration::from_millis(10),
+        write: Duration::from_millis(10),
+        read: Duration::from_millis(10),
+    };
+    let client = IpcClient::with_connector(
+        config,
+        DelayedConnector {
+            delay: Duration::from_millis(50),
+        },
+    );
+
+    let error = client.connect().unwrap_err();
+
+    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+}
+
+#[test]
+fn publisher_socket_accepts_exact_limit_and_rejects_the_next_byte() {
+    let temp_socket = TempSocket::new();
+    let config = IpcConfig::for_runtime(temp_socket.runtime_dir());
+    let socket_path = SocketPath::from_runtime(temp_socket.runtime_dir());
+    let exact = hello_with_total_bytes(MAX_LINE_BYTES);
+    let oversized = hello_with_total_bytes(MAX_LINE_BYTES + 1);
+    assert_eq!(exact.len(), MAX_LINE_BYTES);
+    assert_eq!(oversized.len(), MAX_LINE_BYTES + 1);
+    let server = IpcServer::bind(config).unwrap();
+    let server_thread = thread::spawn(move || {
+        let mut publishers = PublisherGate::default();
+        server.serve_publisher(&mut publishers).unwrap();
+        server.serve_publisher(&mut publishers).unwrap();
+    });
+
+    let accepted = transact(socket_path.as_path(), &exact);
+    let rejected = transact(socket_path.as_path(), &oversized);
+    server_thread.join().unwrap();
+
+    assert!(accepted.ok);
+    assert!(!rejected.ok);
+    assert_eq!(rejected.error.unwrap().code, "MESSAGE_TOO_LARGE");
 }
