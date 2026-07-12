@@ -100,7 +100,9 @@ fn read_legacy_intents(legacy: &Connection) -> Result<Vec<LegacyIntent>, ImportE
         Ok(LegacyIntent {
             session_id: row.get(0)?,
             priority: row.get(1)?,
-            status: row.get(2)?,
+            status: row
+                .get::<_, Option<String>>(2)?
+                .unwrap_or_else(|| "<null>".to_owned()),
             profile: row
                 .get::<_, Option<String>>(3)?
                 .unwrap_or_else(|| "personal".to_owned()),
@@ -144,7 +146,7 @@ mod tests {
     use rusqlite::{params, Connection};
 
     use crate::{
-        import::{import_legacy_intent, ImportOutcome, LEGACY_IMPORT_MARKER},
+        import::{import_legacy_intent, ImportError, ImportOutcome, LEGACY_IMPORT_MARKER},
         store::Store,
     };
 
@@ -231,6 +233,7 @@ mod tests {
         )
         .unwrap();
         drop(db);
+        let before_failure = fs::read(&path).unwrap();
         let mut store = Store::in_memory(100).unwrap();
         store.ensure_session("already-here", 50).unwrap();
 
@@ -240,6 +243,185 @@ mod tests {
             |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
         ).unwrap();
         assert_eq!(counts, (1, 0));
+        assert_eq!(fs::read(&path).unwrap(), before_failure);
+
+        let db = Connection::open(&path).unwrap();
+        db.execute(
+            "UPDATE session_status SET priority = 2 WHERE session_id = 'ses-bad'",
+            [],
+        )
+        .unwrap();
+        drop(db);
+        assert_eq!(
+            import_legacy_intent(&mut store, &path, None, 200).unwrap(),
+            ImportOutcome::Imported
+        );
+        assert_eq!(
+            import_legacy_intent(&mut store, &path, None, 300).unwrap(),
+            ImportOutcome::AlreadyImported
+        );
+        let counts = store.test_connection().query_row(
+            "SELECT (SELECT COUNT(*) FROM intent_session), (SELECT COUNT(*) FROM import_marker)", [],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        ).unwrap();
+        assert_eq!(counts, (3, 1));
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn import_rejects_invalid_or_null_status_without_changing_source_or_destination() {
+        for (name, status, expected_status) in [
+            ("invalid", Some("other"), "other"),
+            ("null", None, "<null>"),
+        ] {
+            let path = legacy_path(name);
+            let db = create_legacy(&path);
+            db.execute(
+                "INSERT INTO session_status VALUES (?1, '/project', 'bad', ?2, 1, 1, 1, 1, 'mark', 3, '/cwd', 'main', 'personal', 'fact')",
+                params![format!("ses-{name}"), status],
+            )
+            .unwrap();
+            drop(db);
+            let before = fs::read(&path).unwrap();
+            let mut store = Store::in_memory(100).unwrap();
+
+            match import_legacy_intent(&mut store, &path, None, 100) {
+                Err(ImportError::InvalidStatus(status)) => assert_eq!(status, expected_status),
+                outcome => panic!("expected invalid status, got {outcome:?}"),
+            }
+            let counts = store.test_connection().query_row(
+                "SELECT (SELECT COUNT(*) FROM intent_session), (SELECT COUNT(*) FROM import_marker)", [],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+            ).unwrap();
+            assert_eq!(counts, (0, 0));
+            assert_eq!(fs::read(&path).unwrap(), before);
+            fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn import_maps_every_durable_status_and_nullable_profile_or_cwd() {
+        let path = legacy_path("statuses");
+        let db = create_legacy(&path);
+        for (id, status, priority, profile, cwd) in [
+            ("ses-open", "open", 1, Some("work"), Some("/open")),
+            ("ses-closed", "closed", 2, Some("archive"), Some("/closed")),
+            ("ses-stash", "stash", 3, Some("personal"), Some("/stash")),
+            ("ses-reopen", "reopen", 4, None, None),
+        ] {
+            db.execute(
+                "INSERT INTO session_status VALUES (?1, '/project', 'title', ?2, 1, ?3, 1, 1, 'mark', 3, ?4, 'main', ?5, 'fact')",
+                params![id, status, priority, cwd, profile],
+            )
+            .unwrap();
+        }
+        drop(db);
+        let mut store = Store::in_memory(100).unwrap();
+
+        assert_eq!(
+            import_legacy_intent(&mut store, &path, None, 100).unwrap(),
+            ImportOutcome::Imported
+        );
+        let mut statement = store.test_connection().prepare(
+            "SELECT session_id, status, priority, profile, cwd FROM intent_session ORDER BY session_id",
+        ).unwrap();
+        let actual = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                ))
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            actual,
+            vec![
+                (
+                    "ses-closed".into(),
+                    "closed".into(),
+                    2,
+                    "archive".into(),
+                    Some("/closed".into())
+                ),
+                (
+                    "ses-open".into(),
+                    "open".into(),
+                    1,
+                    "work".into(),
+                    Some("/open".into())
+                ),
+                (
+                    "ses-reopen".into(),
+                    "reopen".into(),
+                    4,
+                    "personal".into(),
+                    None
+                ),
+                (
+                    "ses-stash".into(),
+                    "stash".into(),
+                    3,
+                    "personal".into(),
+                    Some("/stash".into())
+                ),
+            ]
+        );
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn import_coerces_legacy_costs_to_finite_non_negative_display_values() {
+        let path = legacy_path("costs");
+        let db = create_legacy(&path);
+        db.execute_batch(
+            "INSERT INTO session_status(session_id, project, status, cost, priority) VALUES
+                ('ses-null', '/project', 'open', NULL, 1),
+                ('ses-text', '/project', 'open', '3.25', 1),
+                ('ses-text-invalid', '/project', 'open', 'not-a-number', 1),
+                ('ses-blob', '/project', 'open', X'00FF', 1),
+                ('ses-negative', '/project', 'open', -2.0, 1),
+                ('ses-infinite', '/project', 'open', 1e999, 1);",
+        )
+        .unwrap();
+        assert!(db
+            .query_row(
+                "SELECT cost FROM session_status WHERE session_id = 'ses-infinite'",
+                [],
+                |row| row.get::<_, f64>(0),
+            )
+            .unwrap()
+            .is_infinite());
+        drop(db);
+        let mut store = Store::in_memory(100).unwrap();
+
+        import_legacy_intent(&mut store, &path, None, 100).unwrap();
+        let mut statement = store
+            .test_connection()
+            .prepare("SELECT session_id, cost FROM intent_session ORDER BY session_id")
+            .unwrap();
+        let actual = statement
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?))
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            actual,
+            vec![
+                ("ses-blob".into(), 0.0),
+                ("ses-infinite".into(), 0.0),
+                ("ses-negative".into(), 0.0),
+                ("ses-null".into(), 0.0),
+                ("ses-text".into(), 3.25),
+                ("ses-text-invalid".into(), 0.0),
+            ]
+        );
         fs::remove_file(path).unwrap();
     }
 }
