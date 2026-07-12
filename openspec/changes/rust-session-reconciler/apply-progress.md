@@ -12,6 +12,7 @@
 - N3 adds injected `/proc`, xdotool, and i3 collector seams. It validates complete boot/PID/start-time incarnations, distinguishes definitive absence from transient adapter/data failure, resolves a Kitty PID through a unique X11 window to its live workspace/output, and applies only a successful validated location to the active domain binding and `Store` restore preference. The narrow application contract is ready for N5's actor; no actor loop, IPC/RPC, snapshot, plugin, CLI, or parent work was added.
 - N4a1 adds only publisher Unix-stream transport: mode-restricted runtime path/socket, versioned bounded NDJSON, testable publisher deadlines, validated hello/event/inventory/goodbye DTOs, reply errors, and sequence dedupe. Generic CLI/query RPC DTOs, store queries, actor work, and consumers remain deferred.
 - N4a2 completes task 2.1 with the generic request/reply envelope, validation for all prescribed CLI/consumer operations, and typed query/mutation response DTOs. It adds no actor, CLI, store query, snapshot, publisher plugin, or parent work.
+- N4b completes task 2.2 with a store-backed `list_priority` query producing the exact row DTO. Its SQL excludes `closed`/`stash` before deterministic `priority DESC, session_id ASC` ordering; `swap_priority` remains an N5 actor command, not a store-side mutation.
 
 ### Files
 
@@ -24,6 +25,7 @@
 | `src/collectors/{proc,kitty,i3}.rs`, `src/collectors/mod.rs` | Added | Fake-adapter collectors and narrow liveness boundary. |
 | `src/ipc.rs`, `tests/ipc.rs` | Added | Hermetic publisher Unix-stream framing, DTO validation, reply, and dedupe boundary. |
 | `src/rpc.rs`, `tests/rpc.rs` | Added | Generic request/reply contract and validated future consumer operation DTOs. |
+| `src/store.rs` | Modified | Open/reopen-only `list_priority` projection with optional project/cwd AND filters. |
 | `src/domain.rs`, `src/store.rs` | Updated | Applies trusted collector locations to active bindings and durable restore preferences. |
 | `tests/collectors.rs` | Added/updated | Hermetic process, X11, i3, movement, durable-preference, and liveness tests. |
 | `Cargo.toml`, `Cargo.lock` | Updated | Adds JSON parsing for mocked i3 tree collection. |
@@ -39,10 +41,11 @@
 | 1.3 / N3 | `tests/collectors.rs` | Integration (fake adapters + in-memory SQLite) | ✅ 11/11 collector tests passed before the corrective integration. | ✅ Written — Initial REDs failed on absent collector symbols; corrective RED failed with `E0061` because `apply_liveness` discarded its location and had no `Store`/wall-time application contract. | ✅ Passed — `cargo test --test collectors` passed 16/16 after the active-binding/domain/store application path was added. | ✅ Parenthesized stat, PID reuse, boot mismatch; unique/empty/malformed/multiple xdotool IDs; i3 normal/null/floating/malformed/command-failure/duplicate-tree cases; workspace 3→13 monitor change persisted, transient preservation, definitive absence, and 1s/30s liveness. | ✅ Clean — routes successful reports through `LocationObservation`, keeps the actor loop deferred, then `cargo fmt`, targeted tests, full `cargo test` (35/35), `cargo fmt --check`, and `cargo clippy -- -D warnings` passed. |
 | 2.1 / N4a1 | `tests/ipc.rs` | Integration (temp Unix sockets) | ✅ `cargo test` baseline: 35 passed, 0 failed. | ✅ Written — initial `cargo test --test ipc` failed with `E0432` for missing `ipc`/`rpc`; reply-ID RED failed with `left: ""` vs the request UUID; unterminated JSON RED failed `assertion failed: !rejected.ok`. | ✅ Passed — five publisher transport tests pass after bounded framing, request-correlated errors, and newline enforcement. | ✅ hello/event/inventory/goodbye; duplicate sequence; malformed inventory; unterminated and oversized lines; 0700/0600 permissions and 100/100/150ms config. | ✅ Clean — extracted publisher-only transport from deferred N4a2 RPC types; `cargo fmt`, full `cargo test` (40/40), `cargo fmt --check`, and `cargo clippy -- -D warnings` passed. |
 | 2.1 / N4a2 | `tests/rpc.rs` | Unit (serde DTO contract) | ✅ N4a1 full suite: 40 passed, 0 failed. | ✅ Written — `cargo test --test rpc` failed with `E0432` for missing `session_reconciler::rpc`. | ✅ Passed — generic request/reply envelope and all 13 operation DTOs pass. | ✅ list/filter/mutation/restore/jump/status operations plus error envelope round-trip. | ✅ Clean — moved shared reply/error ownership to `rpc`; `cargo fmt`, full `cargo test` (41/41), `cargo fmt --check`, and `cargo clippy -- -D warnings` passed. |
+| 2.2 / N4b | `src/store.rs` | Integration (in-memory SQLite) | ✅ N4a2 full suite: 41 passed, 0 failed. | ✅ Written — `cargo test --lib store::tests::list_priority_returns_open_or_reopen_rows_before_deterministic_priority_ordering` failed with `E0599` for missing `Store::list_priority`. | ✅ Passed — targeted test passes and the full suite is 42/42. | ✅ open/reopen rows with equal-priority session-ID tie break, lower-priority inclusion, closed/stash exclusion despite higher priority, null filters, and combined project/cwd AND filter. | ✅ Clean — focused store query only; `cargo fmt`, `cargo fmt --check`, and `cargo clippy -- -D warnings` pass. |
 
 ### Verification
 
-- `cargo test` — 41 tests passed; 0 doc tests.
+- `cargo test` — 42 tests passed; 0 doc tests.
 - `cargo fmt --check` and `cargo clippy -- -D warnings` — passed.
 - No live i3, Kitty, Polybar, restore, workspace, or daemon script was executed.
 
@@ -57,10 +60,11 @@
 7. This N3 corrective location/persistence commit has its final hash reported in the apply result because a Git commit cannot embed its own final hash in a tracked file.
 8. N4a1 publisher-transport commit hash is reported in the apply result; it intentionally leaves task 2.1 pending for N4a2.
 9. N4a2 generic-RPC commit hash is reported in the apply result; task 2.1 is complete.
+10. N4b list-priority commit hash is reported in the apply result; task 2.2 is complete.
 
 ### Remaining Next Unit
 
-- [ ] 2.2 **N4 gate:** Test and retain `list_priority` SQL `status IN ('open','reopen')`; reject closed/stash before priority ordering.
+- [ ] 2.3 **N5:** RED reducer/restart tests; GREEN actor, snapshot, queue policy, and sole-writer runtime.
 
 ### Deviations
 

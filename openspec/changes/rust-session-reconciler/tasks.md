@@ -47,7 +47,7 @@ Units `N*` are standalone `session-tracker` commits; `P*` are parent-dotfiles co
 ## Phase 2: Daemon Protocol and Projection
 
 - [x] 2.1 **N4a1/N4a2:** RED Unix-socket/RPC DTO tests; GREEN bounded NDJSON, publisher dedupe, generic request/reply envelopes, DTO validation, and all RPC requests.
-- [ ] 2.2 **N4 gate:** Test and MUST retain `list_priority` SQL `status IN ('open','reopen')`; reject closed/stash before priority ordering.
+- [x] 2.2 **N4b gate:** Test and retain `list_priority` SQL `status IN ('open','reopen')`; reject closed/stash before priority ordering.
 - [ ] 2.3 **N5:** RED reducer/restart tests; GREEN `src/main.rs`, `src/config.rs`, `src/service.rs`, `src/actor.rs`, `src/snapshot.rs` sole writer, queue policy, reconciliation, snapshots.
 
 ## Phase 3: Nested Consumer Cutover

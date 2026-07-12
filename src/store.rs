@@ -2,7 +2,11 @@ use std::path::Path;
 
 use rusqlite::{params, Connection, OptionalExtension};
 
-use crate::{domain::Location, migration::migrate};
+use crate::{
+    domain::Location,
+    migration::migrate,
+    rpc::{IntentStatus, SessionRow},
+};
 
 pub type StoreResult<T> = Result<T, StoreError>;
 
@@ -137,6 +141,50 @@ impl Store {
             .map_err(Into::into)
     }
 
+    pub fn list_priority(
+        &self,
+        project: Option<&str>,
+        cwd: Option<&str>,
+    ) -> StoreResult<Vec<SessionRow>> {
+        let mut statement = self.connection.prepare(
+            "SELECT intent.session_id, intent.project, intent.cwd, intent.title, intent.branch,
+                    intent.cost, intent.status, intent.priority, intent.profile,
+                    intent.created_unix_ms, intent.updated_unix_ms, binding.workspace
+             FROM intent_session AS intent
+             LEFT JOIN binding ON binding.session_id = intent.session_id AND binding.state = 'active'
+             WHERE intent.status IN ('open', 'reopen')
+               AND (?1 IS NULL OR intent.project = ?1)
+               AND (?2 IS NULL OR intent.cwd = ?2)
+             ORDER BY intent.priority DESC, intent.session_id ASC",
+        )?;
+        let rows = statement
+            .query_map(params![project, cwd], |row| {
+                let status = match row.get::<_, String>(6)?.as_str() {
+                    "open" => IntentStatus::Open,
+                    "reopen" => IntentStatus::Reopen,
+                    _ => return Err(rusqlite::Error::InvalidQuery),
+                };
+                Ok(SessionRow {
+                    session_id: row.get(0)?,
+                    project: row.get(1)?,
+                    cwd: row.get(2)?,
+                    title: row.get(3)?,
+                    branch: row.get(4)?,
+                    cost: row.get(5)?,
+                    status,
+                    priority: row.get(7)?,
+                    profile: row.get(8)?,
+                    created_at_unix_ms: row.get(9)?,
+                    updated_at_unix_ms: row.get(10)?,
+                    effective_state: None,
+                    workspace: row.get(11)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(Into::into);
+        rows
+    }
+
     pub(crate) fn import_marker_exists(&self, name: &str) -> StoreResult<bool> {
         self.connection
             .query_row(
@@ -162,6 +210,8 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::{DisplayMetadata, Store, StoreError};
+    use crate::rpc::{IntentStatus, SessionRow};
+    use rusqlite::params;
 
     #[test]
     fn display_metadata_refreshes_only_supplied_listing_fields() {
@@ -238,5 +288,116 @@ mod tests {
             )
             .unwrap();
         assert_eq!(actual, (0.0, 10));
+    }
+
+    #[test]
+    fn list_priority_returns_open_or_reopen_rows_before_deterministic_priority_ordering() {
+        let mut store = Store::in_memory(10).unwrap();
+        for (session_id, status, priority, project, cwd, title, cost) in [
+            (
+                "ses-open-high",
+                "open",
+                10,
+                "/alpha",
+                "/alpha",
+                "Open high",
+                1.25,
+            ),
+            (
+                "ses-reopen",
+                "reopen",
+                10,
+                "/alpha",
+                "/alpha",
+                "Reopen",
+                2.5,
+            ),
+            (
+                "ses-open-low",
+                "open",
+                1,
+                "/beta",
+                "/other",
+                "Open low",
+                0.0,
+            ),
+            (
+                "ses-closed",
+                "closed",
+                99,
+                "/alpha",
+                "/alpha",
+                "Closed",
+                9.0,
+            ),
+            ("ses-stash", "stash", 98, "/alpha", "/alpha", "Stash", 8.0),
+        ] {
+            store.ensure_session(session_id, 10).unwrap();
+            store.test_connection().execute(
+                "UPDATE intent_session SET status = ?1, priority = ?2, project = ?3, cwd = ?4, title = ?5, cost = ?6, branch = 'main', profile = 'personal', created_unix_ms = 11, updated_unix_ms = 12 WHERE session_id = ?7",
+                params![status, priority, project, cwd, title, cost, session_id],
+            ).unwrap();
+        }
+
+        let all = store.list_priority(None, None).unwrap();
+        let alpha = store.list_priority(Some("/alpha"), Some("/alpha")).unwrap();
+
+        assert_eq!(
+            all,
+            vec![
+                SessionRow {
+                    session_id: "ses-open-high".into(),
+                    project: "/alpha".into(),
+                    cwd: "/alpha".into(),
+                    title: "Open high".into(),
+                    branch: Some("main".into()),
+                    cost: 1.25,
+                    status: IntentStatus::Open,
+                    priority: 10,
+                    profile: "personal".into(),
+                    created_at_unix_ms: 11,
+                    updated_at_unix_ms: 12,
+                    effective_state: None,
+                    workspace: None
+                },
+                SessionRow {
+                    session_id: "ses-reopen".into(),
+                    project: "/alpha".into(),
+                    cwd: "/alpha".into(),
+                    title: "Reopen".into(),
+                    branch: Some("main".into()),
+                    cost: 2.5,
+                    status: IntentStatus::Reopen,
+                    priority: 10,
+                    profile: "personal".into(),
+                    created_at_unix_ms: 11,
+                    updated_at_unix_ms: 12,
+                    effective_state: None,
+                    workspace: None
+                },
+                SessionRow {
+                    session_id: "ses-open-low".into(),
+                    project: "/beta".into(),
+                    cwd: "/other".into(),
+                    title: "Open low".into(),
+                    branch: Some("main".into()),
+                    cost: 0.0,
+                    status: IntentStatus::Open,
+                    priority: 1,
+                    profile: "personal".into(),
+                    created_at_unix_ms: 11,
+                    updated_at_unix_ms: 12,
+                    effective_state: None,
+                    workspace: None
+                },
+            ]
+        );
+        assert_eq!(
+            alpha
+                .iter()
+                .map(|row| row.session_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["ses-open-high", "ses-reopen"]
+        );
     }
 }
