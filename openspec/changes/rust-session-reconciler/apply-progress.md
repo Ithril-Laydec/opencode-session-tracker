@@ -10,6 +10,7 @@
 - No store/import, collectors, IPC/RPC, actor, snapshot, publisher, CLI, parent-dotfiles, service, or cutover work.
 - N2 adds the v1 sole-writer SQLite schema, narrow metadata writes, and a read-only legacy-intent import. Its corrective matrix proves exact status/nullability/cost mapping, rollback retry/idempotency, and source immutability. It creates no collectors, IPC/RPC, actor loop, snapshot, plugin, CLI, or parent work.
 - N3 adds injected `/proc`, xdotool, and i3 collector seams. It validates complete boot/PID/start-time incarnations, distinguishes definitive absence from transient adapter/data failure, resolves a Kitty PID through a unique X11 window to its live workspace/output, and applies only a successful validated location to the active domain binding and `Store` restore preference. The narrow application contract is ready for N5's actor; no actor loop, IPC/RPC, snapshot, plugin, CLI, or parent work was added.
+- N4a1 adds only publisher Unix-stream transport: mode-restricted runtime path/socket, versioned bounded NDJSON, testable publisher deadlines, validated hello/event/inventory/goodbye DTOs, reply errors, and sequence dedupe. Generic CLI/query RPC DTOs, store queries, actor work, and consumers remain deferred.
 
 ### Files
 
@@ -20,6 +21,7 @@
 | `.gitignore` | Updated | Excludes Rust build output. |
 | `src/{migration,store,import}.rs` | Added | Transactional v1 schema, metadata refresh, and legacy import with hermetic SQLite tests. |
 | `src/collectors/{proc,kitty,i3}.rs`, `src/collectors/mod.rs` | Added | Fake-adapter collectors and narrow liveness boundary. |
+| `src/ipc.rs`, `tests/ipc.rs` | Added | Hermetic publisher Unix-stream framing, DTO validation, reply, and dedupe boundary. |
 | `src/domain.rs`, `src/store.rs` | Updated | Applies trusted collector locations to active bindings and durable restore preferences. |
 | `tests/collectors.rs` | Added/updated | Hermetic process, X11, i3, movement, durable-preference, and liveness tests. |
 | `Cargo.toml`, `Cargo.lock` | Updated | Adds JSON parsing for mocked i3 tree collection. |
@@ -33,10 +35,11 @@
 | 1.1 / N1 | `src/domain.rs` | Unit | `cargo test` baseline: 10 passed, 0 failed. | ✅ Written — Initial: six targeted commands failed on absent symbols. Ownership: owner-aware activation/location/goodbye signatures failed to compile; same-session test failed with X `Active`. Revocation: `cargo test --lib domain::tests::superseded_association_cannot_activate_again_but_a_new_incarnation_can` failed with `E0432` for missing `ActivationResult`. | ✅ Passed — The revocation target passed 1/1 after the barrier; final full suite passed 11/11. | Covers Kitty/OpenCode/session conflicts, owner-only inventory/event/location/goodbye, delayed X event, delayed X activation using a new publisher source, and a new process incarnation with the same session ID. | `cargo fmt` then `cargo test` remained green; final `cargo fmt --check` and `cargo clippy -- -D warnings` passed. |
 | 1.2 / N2 | `src/{migration,store,import}.rs` | Integration (in-memory/temp SQLite) | `cargo test` baselines: 11 initial, 16 corrective tests passed. | ✅ Written — Initial test-only modules failed with `E0432` for absent symbols/dependency; corrective invalid/NULL-status test failed because NULL surfaced as a raw SQLite conversion error. | ✅ Passed — Explicit NULL-status rejection plus the exact status/cost/retry matrix pass; final full suite is 19/19. | ✅ Statuses open/closed/stash/reopen; invalid/NULL errors; NULL profile/cwd; NULL/text/blob/negative/infinite cost; failure→retry→idempotent marker; source bytes on success/failure. | ✅ Clean — `cargo fmt`, `cargo test`, `cargo fmt --check`, and `cargo clippy -- -D warnings` passed. |
 | 1.3 / N3 | `tests/collectors.rs` | Integration (fake adapters + in-memory SQLite) | ✅ 11/11 collector tests passed before the corrective integration. | ✅ Written — Initial REDs failed on absent collector symbols; corrective RED failed with `E0061` because `apply_liveness` discarded its location and had no `Store`/wall-time application contract. | ✅ Passed — `cargo test --test collectors` passed 16/16 after the active-binding/domain/store application path was added. | ✅ Parenthesized stat, PID reuse, boot mismatch; unique/empty/malformed/multiple xdotool IDs; i3 normal/null/floating/malformed/command-failure/duplicate-tree cases; workspace 3→13 monitor change persisted, transient preservation, definitive absence, and 1s/30s liveness. | ✅ Clean — routes successful reports through `LocationObservation`, keeps the actor loop deferred, then `cargo fmt`, targeted tests, full `cargo test` (35/35), `cargo fmt --check`, and `cargo clippy -- -D warnings` passed. |
+| 2.1 / N4a1 | `tests/ipc.rs` | Integration (temp Unix sockets) | ✅ `cargo test` baseline: 35 passed, 0 failed. | ✅ Written — initial `cargo test --test ipc` failed with `E0432` for missing `ipc`/`rpc`; reply-ID RED failed with `left: ""` vs the request UUID; unterminated JSON RED failed `assertion failed: !rejected.ok`. | ✅ Passed — five publisher transport tests pass after bounded framing, request-correlated errors, and newline enforcement. | ✅ hello/event/inventory/goodbye; duplicate sequence; malformed inventory; unterminated and oversized lines; 0700/0600 permissions and 100/100/150ms config. | ✅ Clean — extracted publisher-only transport from deferred N4a2 RPC types; `cargo fmt`, full `cargo test` (40/40), `cargo fmt --check`, and `cargo clippy -- -D warnings` passed. |
 
 ### Verification
 
-- `cargo test` — 35 tests passed; 0 doc tests.
+- `cargo test` — 40 tests passed; 0 doc tests.
 - `cargo fmt --check` and `cargo clippy -- -D warnings` — passed.
 - No live i3, Kitty, Polybar, restore, workspace, or daemon script was executed.
 
@@ -49,10 +52,11 @@
 5. This N2 corrective import-matrix commit has its final hash reported in the apply result.
 6. This N3 collector commit has its final hash reported in the apply result because a Git commit cannot embed its own final hash in a tracked file.
 7. This N3 corrective location/persistence commit has its final hash reported in the apply result because a Git commit cannot embed its own final hash in a tracked file.
+8. N4a1 publisher-transport commit hash is reported in the apply result; it intentionally leaves task 2.1 pending for N4a2.
 
 ### Remaining Next Unit
 
-- [ ] 2.1 **N4:** RED Unix-socket tests; GREEN `src/ipc.rs` and `src/rpc.rs` bounded NDJSON, deadlines, dedupe, DTOs, errors, and all RPC requests.
+- [ ] 2.1 **N4a2:** Generic request/reply RPC envelopes and all future CLI/consumer operation DTO validation.
 - [ ] 2.2 **N4 gate:** Test and retain `list_priority` SQL `status IN ('open','reopen')`; reject closed/stash before priority ordering.
 
 ### Deviations
