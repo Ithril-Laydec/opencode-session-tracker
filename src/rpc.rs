@@ -83,6 +83,7 @@ pub enum RequestKind {
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct RpcRequest {
     #[serde(rename = "v")]
     pub version: u8,

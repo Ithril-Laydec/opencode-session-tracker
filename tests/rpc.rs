@@ -52,3 +52,47 @@ fn rpc_request_decodes_every_consumer_operation_with_its_exact_args() {
         serde_json::json!({"v":1,"kind":"reply","request_id":"request-id","ok":false,"data":{},"error":{"code":"CONFLICT","message":"expected priority changed"}})
     );
 }
+
+#[test]
+fn rpc_request_rejects_unknown_envelope_fields_and_malformed_operation_args() {
+    let request = |op, args| {
+        serde_json::json!({
+            "v": 1,
+            "kind": "request",
+            "request_id": "550e8400-e29b-41d4-a716-446655440000",
+            "op": op,
+            "args": args,
+        })
+    };
+    let cases = [
+        (
+            "unknown top-level field",
+            serde_json::json!({"v":1,"kind":"request","request_id":"550e8400-e29b-41d4-a716-446655440000","op":"status","args":{},"unexpected":true}),
+        ),
+        (
+            "unknown variant arg",
+            request(
+                "list",
+                serde_json::json!({"project": null, "unexpected": true}),
+            ),
+        ),
+        (
+            "invalid status enum",
+            request(
+                "set_status",
+                serde_json::json!({"session_id": "ses-1", "status": "invalid"}),
+            ),
+        ),
+        (
+            "missing required variant arg",
+            request("match_prefix", serde_json::json!({})),
+        ),
+    ];
+
+    for (name, malformed) in cases {
+        assert!(
+            serde_json::from_value::<RpcRequest>(malformed).is_err(),
+            "{name}"
+        );
+    }
+}
