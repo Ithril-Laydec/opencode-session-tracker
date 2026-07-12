@@ -1,7 +1,9 @@
+pub mod actor;
 pub mod collectors;
 pub mod domain;
 pub mod import;
 pub mod ipc;
 pub mod migration;
 pub mod rpc;
+pub mod snapshot;
 pub mod store;
