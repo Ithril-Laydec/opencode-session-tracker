@@ -9,7 +9,10 @@ use std::{
     thread,
 };
 
-use session_reconciler::ipc::{IpcConfig, IpcServer, PublisherGate, ReplyEnvelope, SocketPath};
+use session_reconciler::{
+    ipc::{IpcConfig, IpcServer, PublisherGate, SocketPath},
+    rpc::ReplyEnvelope,
+};
 
 static NEXT_TEMP_SOCKET: AtomicUsize = AtomicUsize::new(0);
 

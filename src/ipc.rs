@@ -13,6 +13,8 @@ use std::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::rpc::{ProtocolError, ReplyEnvelope};
+
 pub const MAX_LINE_BYTES: usize = 65_536;
 pub const PROTOCOL_VERSION: u8 = 1;
 
@@ -122,12 +124,6 @@ pub struct GoodbyePayload {
     pub disable_restore: bool,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ProtocolError {
-    pub code: &'static str,
-    pub message: String,
-}
-
 impl PublisherEnvelope {
     pub fn validate(&self) -> Result<(), ProtocolError> {
         if self.version != PROTOCOL_VERSION {
@@ -221,71 +217,6 @@ fn is_uuid_v4(value: &str) -> bool {
             value.as_bytes()[19],
             b'8' | b'9' | b'a' | b'b' | b'A' | b'B'
         )
-}
-
-impl ProtocolError {
-    pub fn invalid(message: impl Into<String>) -> Self {
-        Self {
-            code: "INVALID_MESSAGE",
-            message: message.into(),
-        }
-    }
-
-    pub fn version() -> Self {
-        Self {
-            code: "UNSUPPORTED_VERSION",
-            message: "unsupported protocol version".into(),
-        }
-    }
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-pub struct ReplyEnvelope {
-    #[serde(rename = "v")]
-    pub version: u8,
-    pub kind: String,
-    pub request_id: String,
-    pub ok: bool,
-    pub data: Value,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<ReplyError>,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-pub struct ReplyError {
-    pub code: String,
-    pub message: String,
-}
-
-impl ReplyEnvelope {
-    pub fn accepted(request_id: impl Into<String>, data: Value) -> Self {
-        Self {
-            version: PROTOCOL_VERSION,
-            kind: "reply".into(),
-            request_id: request_id.into(),
-            ok: true,
-            data,
-            error: None,
-        }
-    }
-
-    pub fn rejected(
-        request_id: impl Into<String>,
-        code: impl Into<String>,
-        message: impl Into<String>,
-    ) -> Self {
-        Self {
-            version: PROTOCOL_VERSION,
-            kind: "reply".into(),
-            request_id: request_id.into(),
-            ok: false,
-            data: json!({}),
-            error: Some(ReplyError {
-                code: code.into(),
-                message: message.into(),
-            }),
-        }
-    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
