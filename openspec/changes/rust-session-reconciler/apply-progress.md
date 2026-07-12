@@ -2,12 +2,13 @@
 
 ## N1: Pure Domain Reducer
 
-**Status:** Complete. Only task 1.1 is marked complete.
+**Status:** N1 and N2 are complete. Only tasks 1.1 and 1.2 are marked complete.
 
 ### Scope Delivered
 
 - Dependency-free Rust crate and pure reducer for identity, ranking, degradation, liveness, ordering, ownership, supersession, and exact-association revocation. Superseded bindings are reducer-lifetime tombstones keyed by complete `BindingId`; N2 owns persistence/lifecycle beyond this reducer.
 - No store/import, collectors, IPC/RPC, actor, snapshot, publisher, CLI, parent-dotfiles, service, or cutover work.
+- N2 adds the v1 sole-writer SQLite schema, narrow metadata writes, and a read-only legacy-intent import. It creates no collectors, IPC/RPC, actor loop, snapshot, plugin, CLI, or parent work.
 
 ### Files
 
@@ -16,7 +17,8 @@
 | `Cargo.toml`, `Cargo.lock`, `src/lib.rs` | Added | Rust library crate. |
 | `src/domain.rs` | Added | Reducer and fake-clock/table-driven unit tests. |
 | `.gitignore` | Updated | Excludes Rust build output. |
-| `tasks.md` | Updated | Marks only task 1.1 complete. |
+| `src/{migration,store,import}.rs` | Added | Transactional v1 schema, metadata refresh, and legacy import with hermetic SQLite tests. |
+| `tasks.md` | Updated | Marks tasks 1.1 and 1.2 complete. |
 | `apply-progress.md` | Added/updated | Records N1 and corrective evidence. |
 
 ### TDD Cycle Evidence
@@ -24,10 +26,11 @@
 | Task | Test File | Layer | Safety Net | RED | GREEN | TRIANGULATE | REFACTOR |
 |---|---|---|---|---|---|---|---|
 | 1.1 / N1 | `src/domain.rs` | Unit | `cargo test` baseline: 10 passed, 0 failed. | ✅ Written — Initial: six targeted commands failed on absent symbols. Ownership: owner-aware activation/location/goodbye signatures failed to compile; same-session test failed with X `Active`. Revocation: `cargo test --lib domain::tests::superseded_association_cannot_activate_again_but_a_new_incarnation_can` failed with `E0432` for missing `ActivationResult`. | ✅ Passed — The revocation target passed 1/1 after the barrier; final full suite passed 11/11. | Covers Kitty/OpenCode/session conflicts, owner-only inventory/event/location/goodbye, delayed X event, delayed X activation using a new publisher source, and a new process incarnation with the same session ID. | `cargo fmt` then `cargo test` remained green; final `cargo fmt --check` and `cargo clippy -- -D warnings` passed. |
+| 1.2 / N2 | `src/{migration,store,import}.rs` | Integration (in-memory/temp SQLite) | `cargo test` baseline: 11 passed, 0 failed. | ✅ Written — Test-only modules preceded production code; `cargo test` failed with `E0432` for absent `migrate`, `Store`, import symbols, and `rusqlite`. | ✅ Passed — 16 tests passed after the v1 migration/store/import implementation. | ✅ 2 paths per behavior: migration replay/constraints; supplied/absent and invalid metadata; successful/idempotent and invalid rollback import. | ✅ Clean — `cargo fmt`, `cargo test`, `cargo fmt --check`, and `cargo clippy -- -D warnings` passed. |
 
 ### Verification
 
-- `cargo test` — 11 unit tests passed; 0 doc tests.
+- `cargo test` — 16 tests passed; 0 doc tests.
 - `cargo fmt --check` and `cargo clippy -- -D warnings` — passed.
 - No live i3, Kitty, Polybar, restore, workspace, or daemon script was executed.
 
@@ -39,7 +42,7 @@
 
 ### Remaining Next Unit
 
-- [ ] 1.2 **N2:** RED temp-DB tests for `src/migration.rs`, `src/store.rs`, `src/import.rs`; GREEN schema, durable import, cost metadata refresh, rollback, and idempotency.
+- [ ] 1.3 **N3:** RED fake-adapter tests for `src/collectors/{proc.rs,kitty.rs,i3.rs}`; GREEN incarnation/window validation, monitor movement persistence, 1s/30s liveness.
 
 ### Deviations
 

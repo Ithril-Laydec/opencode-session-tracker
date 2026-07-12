@@ -6,3 +6,6 @@ edition = "2021"
 [lib]
 name = "session_reconciler"
 path = "src/lib.rs"
+
+[dependencies]
+rusqlite = { version = "0.32", features = ["bundled"] }

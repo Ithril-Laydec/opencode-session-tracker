@@ -41,7 +41,7 @@ Units `N*` are standalone `session-tracker` commits; `P*` are parent-dotfiles co
 ## Phase 1: Reconciler Foundation
 
 - [x] 1.1 **N1:** Bootstrap `Cargo.toml`; RED `src/domain.rs` fake-clock tests; GREEN/REFACTOR identity, ranking, degradation, and supersession rules.
-- [ ] 1.2 **N2:** RED temp-DB tests for `src/migration.rs`, `src/store.rs`, `src/import.rs`; GREEN schema, durable import, cost metadata refresh, rollback, and idempotency.
+- [x] 1.2 **N2:** RED temp-DB tests for `src/migration.rs`, `src/store.rs`, `src/import.rs`; GREEN schema, durable import, cost metadata refresh, rollback, and idempotency.
 - [ ] 1.3 **N3:** RED fake-adapter tests for `src/collectors/{proc.rs,kitty.rs,i3.rs}`; GREEN incarnation/window validation, monitor movement persistence, 1s/30s liveness.
 
 ## Phase 2: Daemon Protocol and Projection

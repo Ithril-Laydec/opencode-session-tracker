@@ -1,0 +1,192 @@
+use std::path::Path;
+
+use rusqlite::{params, Connection, OptionalExtension};
+
+use crate::migration::migrate;
+
+pub type StoreResult<T> = Result<T, StoreError>;
+
+#[derive(Debug)]
+pub enum StoreError {
+    Sql(rusqlite::Error),
+    InvalidDisplayCost,
+}
+
+impl From<rusqlite::Error> for StoreError {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Sql(error)
+    }
+}
+
+pub struct Store {
+    connection: Connection,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DisplayMetadata<'a> {
+    pub title: Option<&'a str>,
+    pub project: Option<&'a str>,
+    pub branch: Option<&'a str>,
+    pub cost: Option<f64>,
+}
+
+impl Store {
+    pub fn open(path: impl AsRef<Path>, now_unix_ms: i64) -> StoreResult<Self> {
+        let mut connection = Connection::open(path)?;
+        migrate(&mut connection, now_unix_ms)?;
+        Ok(Self { connection })
+    }
+
+    pub fn in_memory(now_unix_ms: i64) -> StoreResult<Self> {
+        let mut connection = Connection::open_in_memory()?;
+        migrate(&mut connection, now_unix_ms)?;
+        Ok(Self { connection })
+    }
+
+    pub fn ensure_session(&mut self, session_id: &str, now_unix_ms: i64) -> StoreResult<()> {
+        self.connection.execute(
+            "INSERT INTO intent_session(session_id, created_unix_ms, updated_unix_ms) VALUES (?1, ?2, ?2) ON CONFLICT(session_id) DO NOTHING",
+            params![session_id, now_unix_ms],
+        )?;
+        Ok(())
+    }
+
+    pub fn refresh_display_metadata(
+        &mut self,
+        session_id: &str,
+        metadata: DisplayMetadata<'_>,
+        now_unix_ms: i64,
+    ) -> StoreResult<()> {
+        if metadata
+            .cost
+            .is_some_and(|cost| !cost.is_finite() || cost < 0.0)
+        {
+            return Err(StoreError::InvalidDisplayCost);
+        }
+        self.connection.execute(
+            "UPDATE intent_session SET
+                title = CASE WHEN ?1 THEN ?2 ELSE title END,
+                project = CASE WHEN ?3 THEN ?4 ELSE project END,
+                branch = CASE WHEN ?5 THEN ?6 ELSE branch END,
+                cost = CASE WHEN ?7 THEN ?8 ELSE cost END,
+                updated_unix_ms = ?9
+             WHERE session_id = ?10",
+            params![
+                metadata.title.is_some(),
+                metadata.title,
+                metadata.project.is_some(),
+                metadata.project,
+                metadata.branch.is_some(),
+                metadata.branch,
+                metadata.cost.is_some(),
+                metadata.cost,
+                now_unix_ms,
+                session_id,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn import_marker_exists(&self, name: &str) -> StoreResult<bool> {
+        self.connection
+            .query_row(
+                "SELECT 1 FROM import_marker WHERE name = ?1",
+                [name],
+                |_| Ok(()),
+            )
+            .optional()
+            .map(|marker| marker.is_some())
+            .map_err(Into::into)
+    }
+
+    pub(crate) fn connection_mut(&mut self) -> &mut Connection {
+        &mut self.connection
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_connection(&self) -> &Connection {
+        &self.connection
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DisplayMetadata, Store, StoreError};
+
+    #[test]
+    fn display_metadata_refreshes_only_supplied_listing_fields() {
+        let mut store = Store::in_memory(10).unwrap();
+        store.ensure_session("ses-1", 10).unwrap();
+
+        store
+            .refresh_display_metadata(
+                "ses-1",
+                DisplayMetadata {
+                    title: Some("New title"),
+                    project: Some("/new/project"),
+                    branch: Some("main"),
+                    cost: Some(3.5),
+                },
+                20,
+            )
+            .unwrap();
+        store
+            .refresh_display_metadata(
+                "ses-1",
+                DisplayMetadata {
+                    title: None,
+                    project: Some("/newer/project"),
+                    branch: None,
+                    cost: None,
+                },
+                30,
+            )
+            .unwrap();
+
+        let actual = store.test_connection().query_row(
+            "SELECT title, project, branch, cost, restore_eligible, updated_unix_ms FROM intent_session WHERE session_id = 'ses-1'",
+            [], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, Option<String>>(2)?, row.get::<_, f64>(3)?, row.get::<_, i64>(4)?, row.get::<_, i64>(5)?)),
+        ).unwrap();
+        assert_eq!(
+            actual,
+            (
+                "New title".into(),
+                "/newer/project".into(),
+                Some("main".into()),
+                3.5,
+                0,
+                30
+            )
+        );
+    }
+
+    #[test]
+    fn display_metadata_rejects_non_finite_or_negative_cost_without_writing() {
+        let mut store = Store::in_memory(10).unwrap();
+        store.ensure_session("ses-1", 10).unwrap();
+
+        for cost in [-1.0, f64::INFINITY, f64::NAN] {
+            let result = store.refresh_display_metadata(
+                "ses-1",
+                DisplayMetadata {
+                    title: None,
+                    project: None,
+                    branch: None,
+                    cost: Some(cost),
+                },
+                20,
+            );
+            assert!(matches!(result, Err(StoreError::InvalidDisplayCost)));
+        }
+
+        let actual = store
+            .test_connection()
+            .query_row(
+                "SELECT cost, updated_unix_ms FROM intent_session WHERE session_id = 'ses-1'",
+                [],
+                |row| Ok((row.get::<_, f64>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .unwrap();
+        assert_eq!(actual, (0.0, 10));
+    }
+}
