@@ -5,7 +5,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use crate::{
     domain::Location,
     migration::migrate,
-    rpc::{IntentStatus, SessionRow},
+    rpc::{EffectiveState, IntentStatus, SessionRow},
 };
 
 pub type StoreResult<T> = Result<T, StoreError>;
@@ -149,10 +149,16 @@ impl Store {
         let mut statement = self.connection.prepare(
             "SELECT intent.session_id, intent.project, intent.cwd, intent.title, intent.branch,
                     intent.cost, intent.status, intent.priority, intent.profile,
-                    intent.created_unix_ms, intent.updated_unix_ms, binding.workspace
+                    intent.created_unix_ms, intent.updated_unix_ms, binding.workspace,
+                    semantic.status, semantic.pending_permission, semantic.pending_question
              FROM intent_session AS intent
-             LEFT JOIN binding ON binding.session_id = intent.session_id AND binding.state = 'active'
+             JOIN binding ON binding.session_id = intent.session_id AND binding.state = 'active'
+             JOIN semantic_item AS semantic ON semantic.publisher_id = binding.publisher_id
+                 AND semantic.publisher_generation = binding.publisher_generation
+                 AND semantic.session_id = intent.session_id
+                 AND semantic.inventory_seq = binding.inventory_seq
              WHERE intent.status IN ('open', 'reopen')
+               AND semantic.parent_session_id IS NULL
                AND (?1 IS NULL OR intent.project = ?1)
                AND (?2 IS NULL OR intent.cwd = ?2)
              ORDER BY intent.priority DESC, intent.session_id ASC",
@@ -163,6 +169,17 @@ impl Store {
                     "open" => IntentStatus::Open,
                     "reopen" => IntentStatus::Reopen,
                     _ => return Err(rusqlite::Error::InvalidQuery),
+                };
+                let effective_state = match (
+                    row.get::<_, String>(12)?.as_str(),
+                    row.get::<_, bool>(13)?,
+                    row.get::<_, bool>(14)?,
+                ) {
+                    (_, true, _) => EffectiveState::Permission,
+                    (_, false, true) => EffectiveState::Question,
+                    ("idle", false, false) => EffectiveState::Idle,
+                    ("busy" | "retry", false, false) => EffectiveState::Busy,
+                    _ => EffectiveState::Unknown,
                 };
                 Ok(SessionRow {
                     session_id: row.get(0)?,
@@ -176,7 +193,7 @@ impl Store {
                     profile: row.get(8)?,
                     created_at_unix_ms: row.get(9)?,
                     updated_at_unix_ms: row.get(10)?,
-                    effective_state: None,
+                    effective_state: Some(effective_state),
                     workspace: row.get(11)?,
                 })
             })?
@@ -212,6 +229,46 @@ mod tests {
     use super::{DisplayMetadata, Store, StoreError};
     use crate::rpc::{IntentStatus, SessionRow};
     use rusqlite::params;
+
+    fn add_binding(
+        store: &Store,
+        binding_id: i64,
+        session_id: &str,
+        binding_state: &str,
+        parent_id: Option<&str>,
+        semantic_status: &str,
+        pending_permission: bool,
+        pending_question: bool,
+        workspace: i64,
+    ) {
+        let db = store.test_connection();
+        let kitty_pid = binding_id + 100;
+        db.execute(
+            "INSERT OR IGNORE INTO publisher_source VALUES ('publisher', 'generation', 1)",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO opencode_incarnation VALUES ('boot', ?1, ?1, 'opencode')",
+            [binding_id],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO kitty_incarnation VALUES ('boot', ?1, ?2, 'kitty')",
+            params![kitty_pid, binding_id],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO binding(binding_id, session_id, op_boot_id, op_pid, op_starttime_ticks, kitty_boot_id, kitty_pid, kitty_starttime_ticks, publisher_id, publisher_generation, association_generation, state, restore_eligible, inventory_seq, workspace) VALUES (?1, ?2, 'boot', ?1, ?1, 'boot', ?3, ?1, 'publisher', 'generation', ?1, ?4, 1, 1, ?5)",
+            params![binding_id, session_id, kitty_pid, binding_state, workspace],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO semantic_item VALUES ('publisher', 'generation', ?1, ?2, ?3, ?4, ?5, NULL, NULL, NULL, NULL, 1)",
+            params![session_id, parent_id, semantic_status, pending_permission, pending_question],
+        )
+        .unwrap();
+    }
 
     #[test]
     fn display_metadata_refreshes_only_supplied_listing_fields() {
@@ -291,7 +348,7 @@ mod tests {
     }
 
     #[test]
-    fn list_priority_returns_open_or_reopen_rows_before_deterministic_priority_ordering() {
+    fn list_priority_rejects_unbound_open_or_reopen_intents() {
         let mut store = Store::in_memory(10).unwrap();
         for (session_id, status, priority, project, cwd, title, cost) in [
             (
@@ -342,62 +399,230 @@ mod tests {
         let all = store.list_priority(None, None).unwrap();
         let alpha = store.list_priority(Some("/alpha"), Some("/alpha")).unwrap();
 
-        assert_eq!(
-            all,
-            vec![
-                SessionRow {
-                    session_id: "ses-open-high".into(),
-                    project: "/alpha".into(),
-                    cwd: "/alpha".into(),
-                    title: "Open high".into(),
-                    branch: Some("main".into()),
-                    cost: 1.25,
-                    status: IntentStatus::Open,
-                    priority: 10,
-                    profile: "personal".into(),
-                    created_at_unix_ms: 11,
-                    updated_at_unix_ms: 12,
-                    effective_state: None,
-                    workspace: None
-                },
-                SessionRow {
-                    session_id: "ses-reopen".into(),
-                    project: "/alpha".into(),
-                    cwd: "/alpha".into(),
-                    title: "Reopen".into(),
-                    branch: Some("main".into()),
-                    cost: 2.5,
-                    status: IntentStatus::Reopen,
-                    priority: 10,
-                    profile: "personal".into(),
-                    created_at_unix_ms: 11,
-                    updated_at_unix_ms: 12,
-                    effective_state: None,
-                    workspace: None
-                },
-                SessionRow {
-                    session_id: "ses-open-low".into(),
-                    project: "/beta".into(),
-                    cwd: "/other".into(),
-                    title: "Open low".into(),
-                    branch: Some("main".into()),
-                    cost: 0.0,
-                    status: IntentStatus::Open,
-                    priority: 1,
-                    profile: "personal".into(),
-                    created_at_unix_ms: 11,
-                    updated_at_unix_ms: 12,
-                    effective_state: None,
-                    workspace: None
-                },
-            ]
-        );
+        assert!(all.is_empty());
         assert_eq!(
             alpha
                 .iter()
                 .map(|row| row.session_id.as_str())
                 .collect::<Vec<_>>(),
-            vec!["ses-open-high", "ses-reopen"]
+            Vec::<&str>::new()
+        );
+    }
+
+    #[test]
+    fn list_priority_returns_validated_live_root_projection_in_priority_order() {
+        let mut store = Store::in_memory(10).unwrap();
+        for (session_id, status, priority, project, cwd, title, cost) in [
+            ("ses-root-high", "open", 10, "/alpha", "/alpha", "High", 1.0),
+            (
+                "ses-root-reopen",
+                "reopen",
+                10,
+                "/alpha",
+                "/alpha",
+                "Reopen",
+                2.0,
+            ),
+            ("ses-root-busy", "open", 2, "/beta", "/other", "Busy", 2.5),
+            ("ses-root-low", "open", 1, "/beta", "/other", "Low", 3.0),
+            ("ses-root-idle", "open", 0, "/beta", "/other", "Idle", 3.5),
+            ("ses-child", "open", 99, "/alpha", "/alpha", "Child", 4.0),
+            ("ses-dead", "open", 98, "/alpha", "/alpha", "Dead", 5.0),
+            (
+                "ses-closed",
+                "closed",
+                97,
+                "/alpha",
+                "/alpha",
+                "Closed",
+                6.0,
+            ),
+            ("ses-stash", "stash", 96, "/alpha", "/alpha", "Stash", 7.0),
+        ] {
+            store.ensure_session(session_id, 10).unwrap();
+            store.test_connection().execute(
+                "UPDATE intent_session SET status = ?1, priority = ?2, project = ?3, cwd = ?4, title = ?5, cost = ?6, branch = 'main', profile = 'personal', created_unix_ms = 11, updated_unix_ms = 12 WHERE session_id = ?7",
+                params![status, priority, project, cwd, title, cost, session_id],
+            ).unwrap();
+        }
+        add_binding(
+            &store,
+            1,
+            "ses-root-high",
+            "active",
+            None,
+            "idle",
+            true,
+            false,
+            13,
+        );
+        add_binding(
+            &store,
+            2,
+            "ses-root-reopen",
+            "active",
+            None,
+            "busy",
+            false,
+            true,
+            3,
+        );
+        add_binding(
+            &store,
+            8,
+            "ses-root-busy",
+            "active",
+            None,
+            "retry",
+            false,
+            false,
+            10,
+        );
+        add_binding(
+            &store,
+            3,
+            "ses-root-low",
+            "active",
+            None,
+            "other",
+            false,
+            false,
+            5,
+        );
+        add_binding(
+            &store,
+            9,
+            "ses-root-idle",
+            "active",
+            None,
+            "idle",
+            false,
+            false,
+            9,
+        );
+        add_binding(
+            &store,
+            4,
+            "ses-child",
+            "active",
+            Some("ses-root-high"),
+            "busy",
+            false,
+            false,
+            4,
+        );
+        add_binding(&store, 5, "ses-dead", "dead", None, "idle", false, false, 6);
+        add_binding(
+            &store,
+            6,
+            "ses-closed",
+            "active",
+            None,
+            "idle",
+            false,
+            false,
+            7,
+        );
+        add_binding(
+            &store,
+            7,
+            "ses-stash",
+            "active",
+            None,
+            "idle",
+            false,
+            false,
+            8,
+        );
+
+        assert_eq!(
+            store.list_priority(None, None).unwrap(),
+            vec![
+                SessionRow {
+                    session_id: "ses-root-high".into(),
+                    project: "/alpha".into(),
+                    cwd: "/alpha".into(),
+                    title: "High".into(),
+                    branch: Some("main".into()),
+                    cost: 1.0,
+                    status: IntentStatus::Open,
+                    priority: 10,
+                    profile: "personal".into(),
+                    created_at_unix_ms: 11,
+                    updated_at_unix_ms: 12,
+                    effective_state: Some(crate::rpc::EffectiveState::Permission),
+                    workspace: Some(13)
+                },
+                SessionRow {
+                    session_id: "ses-root-reopen".into(),
+                    project: "/alpha".into(),
+                    cwd: "/alpha".into(),
+                    title: "Reopen".into(),
+                    branch: Some("main".into()),
+                    cost: 2.0,
+                    status: IntentStatus::Reopen,
+                    priority: 10,
+                    profile: "personal".into(),
+                    created_at_unix_ms: 11,
+                    updated_at_unix_ms: 12,
+                    effective_state: Some(crate::rpc::EffectiveState::Question),
+                    workspace: Some(3)
+                },
+                SessionRow {
+                    session_id: "ses-root-busy".into(),
+                    project: "/beta".into(),
+                    cwd: "/other".into(),
+                    title: "Busy".into(),
+                    branch: Some("main".into()),
+                    cost: 2.5,
+                    status: IntentStatus::Open,
+                    priority: 2,
+                    profile: "personal".into(),
+                    created_at_unix_ms: 11,
+                    updated_at_unix_ms: 12,
+                    effective_state: Some(crate::rpc::EffectiveState::Busy),
+                    workspace: Some(10)
+                },
+                SessionRow {
+                    session_id: "ses-root-low".into(),
+                    project: "/beta".into(),
+                    cwd: "/other".into(),
+                    title: "Low".into(),
+                    branch: Some("main".into()),
+                    cost: 3.0,
+                    status: IntentStatus::Open,
+                    priority: 1,
+                    profile: "personal".into(),
+                    created_at_unix_ms: 11,
+                    updated_at_unix_ms: 12,
+                    effective_state: Some(crate::rpc::EffectiveState::Unknown),
+                    workspace: Some(5)
+                },
+                SessionRow {
+                    session_id: "ses-root-idle".into(),
+                    project: "/beta".into(),
+                    cwd: "/other".into(),
+                    title: "Idle".into(),
+                    branch: Some("main".into()),
+                    cost: 3.5,
+                    status: IntentStatus::Open,
+                    priority: 0,
+                    profile: "personal".into(),
+                    created_at_unix_ms: 11,
+                    updated_at_unix_ms: 12,
+                    effective_state: Some(crate::rpc::EffectiveState::Idle),
+                    workspace: Some(9)
+                },
+            ]
+        );
+        assert_eq!(
+            store
+                .list_priority(Some("/alpha"), Some("/alpha"))
+                .unwrap()
+                .iter()
+                .map(|row| row.session_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["ses-root-high", "ses-root-reopen"]
         );
     }
 }

@@ -14,6 +14,7 @@
 - N4a2 completes task 2.1 with the generic request/reply envelope, validation for all prescribed CLI/consumer operations, and typed query/mutation response DTOs. It adds no actor, CLI, store query, snapshot, publisher plugin, or parent work.
 - N4b completes task 2.2 with a store-backed `list_priority` query producing the exact row DTO. Its SQL excludes `closed`/`stash` before deterministic `priority DESC, session_id ASC` ordering; `swap_priority` remains an N5 actor command, not a store-side mutation.
 - N4c1 restores strict RPC request-envelope decoding: unknown top-level fields and malformed operation payloads now fail before validation. N4 remains pending until the live-root query and runtime IPC deadline/dedupe matrix are corrected.
+- N4c2 makes `list_priority` join only active bindings whose current publisher inventory confirms a root session at the binding's accepted inventory sequence. It derives permission/question/idle/busy/unknown from persisted semantic fields; unbound, dead, child, closed, and stash intents are absent.
 
 ### Files
 
@@ -44,10 +45,11 @@
 | 2.1 / N4a2 | `tests/rpc.rs` | Unit (serde DTO contract) | ✅ N4a1 full suite: 40 passed, 0 failed. | ✅ Written — `cargo test --test rpc` failed with `E0432` for missing `session_reconciler::rpc`. | ✅ Passed — generic request/reply envelope and all 13 operation DTOs pass. | ✅ list/filter/mutation/restore/jump/status operations plus error envelope round-trip. | ✅ Clean — moved shared reply/error ownership to `rpc`; `cargo fmt`, full `cargo test` (41/41), `cargo fmt --check`, and `cargo clippy -- -D warnings` passed. |
 | 2.2 / N4b | `src/store.rs` | Integration (in-memory SQLite) | ✅ N4a2 full suite: 41 passed, 0 failed. | ✅ Written — `cargo test --lib store::tests::list_priority_returns_open_or_reopen_rows_before_deterministic_priority_ordering` failed with `E0599` for missing `Store::list_priority`. | ✅ Passed — targeted test passes and the full suite is 42/42. | ✅ open/reopen rows with equal-priority session-ID tie break, lower-priority inclusion, closed/stash exclusion despite higher priority, null filters, and combined project/cwd AND filter. | ✅ Clean — focused store query only; `cargo fmt`, `cargo fmt --check`, and `cargo clippy -- -D warnings` pass. |
 | 2.1 / N4c1 | `tests/rpc.rs` | Unit (serde DTO contract) | ✅ N4 suite baseline: 42 passed, 0 failed. | ✅ Written — unknown top-level field test failed with `unknown top-level field`. | ✅ Passed — strict top-level and variant-payload matrix passes. | ✅ unknown envelope/variant fields, invalid status enum, and missing required operation arg. | ✅ Clean — `deny_unknown_fields` applies to the top-level request; full `cargo test` (43/43), fmt, and clippy pass. |
+| 2.2 / N4c2 | `src/store.rs` | Integration (in-memory SQLite) | ✅ Existing priority test passed before corrective coverage. | ✅ Written — unbound-intent RED failed `assertion failed: all.is_empty()`; live-root RED included child row and `effective_state: None`. | ✅ Passed — unbound/dead/child/closed/stash rows are absent and persisted root states map to DTOs. | ✅ permission, question, busy/retry, idle, unknown; inventory-sequence match, workspace, deterministic priority/session ordering, and project/cwd AND filtering. | ✅ Clean — one store query only; full `cargo test` (44/44), fmt, and clippy pass. |
 
 ### Verification
 
-- `cargo test` — 43 tests passed; 0 doc tests.
+- `cargo test` — 44 tests passed; 0 doc tests.
 - `cargo fmt --check` and `cargo clippy -- -D warnings` — passed.
 - No live i3, Kitty, Polybar, restore, workspace, or daemon script was executed.
 
@@ -66,7 +68,6 @@
 
 ### Remaining Next Unit
 
-- [ ] 2.1 **N4c2:** Validated-live-root priority query and effective-state projection.
 - [ ] 2.2 **N4c3:** Runtime IPC deadlines, exact-size boundary, and sequence ordering matrix.
 - [ ] 2.3 **N5:** RED reducer/restart tests; GREEN actor, snapshot, queue policy, and sole-writer runtime.
 
