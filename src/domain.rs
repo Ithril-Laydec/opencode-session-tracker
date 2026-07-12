@@ -152,6 +152,12 @@ pub enum ObservationResult {
     StaleSource,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ActivationResult {
+    Accepted,
+    Revoked,
+}
+
 #[derive(Default)]
 pub struct DomainReducer {
     bindings: Vec<Binding>,
@@ -159,12 +165,20 @@ pub struct DomainReducer {
 }
 
 impl DomainReducer {
-    pub fn activate(&mut self, id: BindingId, owner: PublisherSource, now: u64) {
+    pub fn activate(
+        &mut self,
+        id: BindingId,
+        owner: PublisherSource,
+        now: u64,
+    ) -> ActivationResult {
+        if self.is_revoked_association(&id) {
+            return ActivationResult::Revoked;
+        }
         if let Some(binding) = self.bindings.iter_mut().find(|binding| {
             binding.id == id && binding.owner == owner && binding.state == BindingState::Active
         }) {
             binding.last_liveness_ok = now;
-            return;
+            return ActivationResult::Accepted;
         }
         for binding in &mut self.bindings {
             if binding.state == BindingState::Active
@@ -185,6 +199,7 @@ impl DomainReducer {
             restore_eligible: true,
             location: None,
         });
+        ActivationResult::Accepted
     }
 
     pub fn state(&self, id: &BindingId) -> Option<BindingState> {
@@ -329,6 +344,13 @@ impl DomainReducer {
             binding.id == *id && binding.owner == *source && binding.state == BindingState::Active
         })
     }
+
+    fn is_revoked_association(&self, id: &BindingId) -> bool {
+        // Superseded bindings are reducer-lifetime tombstones keyed by full BindingId.
+        self.bindings
+            .iter()
+            .any(|binding| binding.id == *id && binding.state == BindingState::Superseded)
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -406,9 +428,9 @@ fn belongs_to_root(item: &SemanticItem, root_id: &str, items: &[SemanticItem]) -
 #[cfg(test)]
 mod tests {
     use super::{
-        root_color, BindingId, BindingState, Color, DomainReducer, Location, ObservationResult,
-        ProcessIdentity, PublisherSource, SemanticConfirmation, SemanticItem, SemanticProjection,
-        SemanticStatus,
+        root_color, ActivationResult, BindingId, BindingState, Color, DomainReducer, Location,
+        ObservationResult, ProcessIdentity, PublisherSource, SemanticConfirmation, SemanticItem,
+        SemanticProjection, SemanticStatus,
     };
 
     struct FakeClock {
@@ -647,6 +669,58 @@ mod tests {
             ObservationResult::StaleSource
         );
         assert_eq!(reducer.location(&x), Some(Location::new(3, "monitor-a")));
+    }
+
+    #[test]
+    fn superseded_association_cannot_activate_again_but_a_new_incarnation_can() {
+        let x = binding("ses-x", 400);
+        let y = BindingId::new(
+            "ses-y",
+            ProcessIdentity::new("boot", 11, 101),
+            x.kitty.clone(),
+        );
+        let y_owner = source("y");
+        let mut reducer = DomainReducer::default();
+
+        assert_eq!(
+            reducer.activate(x.clone(), source("x"), 0),
+            ActivationResult::Accepted
+        );
+        assert_eq!(
+            reducer.activate(y.clone(), y_owner.clone(), 1),
+            ActivationResult::Accepted
+        );
+        assert_eq!(
+            reducer.accept_inventory(&y, y_owner.clone(), 1, Color::Idle, 1),
+            ObservationResult::Accepted
+        );
+        assert_eq!(
+            reducer.update_location(&y, y_owner.clone(), 2, Location::new(3, "monitor-a")),
+            ObservationResult::Accepted
+        );
+
+        assert_eq!(
+            reducer.activate(x.clone(), source("x-retry"), 2),
+            ActivationResult::Revoked
+        );
+        assert_eq!(reducer.state(&y), Some(BindingState::Active));
+        assert!(reducer.restore_eligible(&y));
+        assert_eq!(
+            reducer.projection(&y, 2),
+            Some(SemanticProjection::new(Color::Idle, false))
+        );
+        assert_eq!(reducer.location(&y), Some(Location::new(3, "monitor-a")));
+
+        let new_x = BindingId::new(
+            "ses-x",
+            ProcessIdentity::new("boot", 10, 101),
+            ProcessIdentity::new("boot", 20, 401),
+        );
+        assert_eq!(
+            reducer.activate(new_x.clone(), source("x-fresh"), 3),
+            ActivationResult::Accepted
+        );
+        assert_eq!(reducer.state(&new_x), Some(BindingState::Active));
     }
 
     #[test]
