@@ -24,3 +24,6 @@ Thumbs.db
 
 # Local testing
 .test-db
+
+# Agent-local skill registry
+.atl/
