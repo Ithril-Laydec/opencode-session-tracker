@@ -10,6 +10,7 @@ use session_reconciler::{
         CollectorOutcome, LivenessCollector,
     },
     domain::{BindingId, BindingState, DomainReducer, ProcessIdentity, PublisherSource},
+    store::Store,
 };
 
 struct FakeProc {
@@ -99,6 +100,24 @@ fn proc_validation_rejects_a_reused_pid_but_keeps_read_failures_transient() {
 }
 
 #[test]
+fn proc_validation_rejects_a_process_from_a_different_boot() {
+    let proc = FakeProc {
+        boot_id: Ok("boot-b".into()),
+        stats: HashMap::from([(
+            4242,
+            Ok("4242 (opencode) S 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 987654 0".into()),
+        )]),
+        cmdlines: HashMap::from([(4242, Ok(b"opencode\0".to_vec()))]),
+    };
+    let expected = ProcessIdentity::new("boot-a", 4242, 987654);
+
+    assert_eq!(
+        read_expected_process(&proc, &expected, ProcessKind::OpenCode),
+        CollectorOutcome::Absent
+    );
+}
+
+#[test]
 fn kitty_resolution_parses_the_x11_window_from_fake_xdotool_output() {
     let commands = FakeCommands {
         xdotool_output: Ok("7340123\n".into()),
@@ -136,6 +155,15 @@ fn kitty_command_errors_are_transient_while_an_empty_success_is_definitive_absen
         resolve_x11_window(&command_error, 99),
         CollectorOutcome::TransientError
     );
+}
+
+#[test]
+fn kitty_resolution_fails_closed_when_xdotool_reports_multiple_valid_windows() {
+    let commands = FakeCommands {
+        xdotool_output: Ok("7340123\n7340124\n".into()),
+    };
+
+    assert_eq!(resolve_x11_window(&commands, 99), CollectorOutcome::Absent);
 }
 
 struct FakeI3 {
@@ -181,6 +209,55 @@ fn i3_resolution_ignores_non_window_container_nodes_with_null_window_fields() {
 }
 
 #[test]
+fn i3_resolution_walks_floating_nodes_for_the_window_location() {
+    let i3 = FakeI3 {
+        tree: Ok(
+            r#"{"type":"root","nodes":[{"type":"output","name":"HDMI-1","nodes":[{"type":"workspace","num":3,"floating_nodes":[{"type":"floating_con","window":7340123}]}]}]}"#
+                .into(),
+        ),
+    };
+
+    assert_eq!(
+        resolve_window_location(&i3, 7340123),
+        CollectorOutcome::Live(session_reconciler::domain::Location::new(3, "HDMI-1"))
+    );
+}
+
+#[test]
+fn i3_resolution_treats_malformed_json_and_command_failure_as_transient() {
+    let malformed = FakeI3 {
+        tree: Ok("not-json".into()),
+    };
+    let command_failure = FakeI3 {
+        tree: Err(AdapterError::Unavailable),
+    };
+
+    assert_eq!(
+        resolve_window_location(&malformed, 7340123),
+        CollectorOutcome::TransientError
+    );
+    assert_eq!(
+        resolve_window_location(&command_failure, 7340123),
+        CollectorOutcome::TransientError
+    );
+}
+
+#[test]
+fn i3_resolution_fails_closed_when_the_tree_contains_duplicate_window_matches() {
+    let i3 = FakeI3 {
+        tree: Ok(
+            r#"{"type":"root","nodes":[{"type":"output","name":"DP-1","nodes":[{"type":"workspace","num":3,"nodes":[{"type":"con","window":7340123}]},{"type":"workspace","num":13,"nodes":[{"type":"con","window":7340123}]}]}]}"#
+                .into(),
+        ),
+    };
+
+    assert_eq!(
+        resolve_window_location(&i3, 7340123),
+        CollectorOutcome::Absent
+    );
+}
+
+#[test]
 fn movement_observation_exposes_the_latest_validated_restore_location_without_persisting_it() {
     let previous = session_reconciler::domain::Location::new(3, "HDMI-1");
     let latest = session_reconciler::domain::Location::new(13, "DP-1");
@@ -208,6 +285,12 @@ fn movement_observation_does_not_replace_a_location_from_an_invalid_report() {
 struct FakeDesktop {
     xdotool_output: Result<String, AdapterError>,
     i3_tree: Result<String, AdapterError>,
+}
+
+fn store_for(binding: &BindingId) -> Store {
+    let mut store = Store::in_memory(0).unwrap();
+    store.ensure_session(&binding.session_id, 0).unwrap();
+    store
 }
 
 impl CommandRunner for FakeDesktop {
@@ -250,6 +333,7 @@ fn liveness_boundary_polls_each_second_refreshes_validated_bindings_and_expires_
         ),
     };
     let mut reducer = DomainReducer::default();
+    let mut store = store_for(&binding);
     reducer.activate(
         binding.clone(),
         PublisherSource::new("publisher", "generation"),
@@ -264,14 +348,66 @@ fn liveness_boundary_polls_each_second_refreshes_validated_bindings_and_expires_
     );
     apply_liveness(
         &mut reducer,
+        &mut store,
+        &binding,
+        1,
+        500,
+        CollectorOutcome::Live(session_reconciler::domain::Location::new(3, "HDMI-1")),
+    )
+    .unwrap();
+    assert_eq!(
+        store.preferred_restore_location("ses-live").unwrap(),
+        Some(session_reconciler::domain::Location::new(3, "HDMI-1"))
+    );
+    apply_liveness(
+        &mut reducer,
+        &mut store,
         &binding,
         29,
+        1_000,
         CollectorOutcome::Live(session_reconciler::domain::Location::new(13, "DP-1")),
+    )
+    .unwrap();
+    assert_eq!(
+        reducer.location(&binding),
+        Some(session_reconciler::domain::Location::new(13, "DP-1"))
     );
-    apply_liveness(&mut reducer, &binding, 58, CollectorOutcome::TransientError);
+    assert_eq!(
+        store.preferred_restore_location("ses-live").unwrap(),
+        Some(session_reconciler::domain::Location::new(13, "DP-1"))
+    );
+    apply_liveness(
+        &mut reducer,
+        &mut store,
+        &binding,
+        58,
+        2_000,
+        CollectorOutcome::TransientError,
+    )
+    .unwrap();
     assert_eq!(reducer.state(&binding), Some(BindingState::Active));
-    apply_liveness(&mut reducer, &binding, 59, CollectorOutcome::TransientError);
+    assert_eq!(
+        reducer.location(&binding),
+        Some(session_reconciler::domain::Location::new(13, "DP-1"))
+    );
+    assert_eq!(
+        store.preferred_restore_location("ses-live").unwrap(),
+        Some(session_reconciler::domain::Location::new(13, "DP-1"))
+    );
+    apply_liveness(
+        &mut reducer,
+        &mut store,
+        &binding,
+        59,
+        3_000,
+        CollectorOutcome::TransientError,
+    )
+    .unwrap();
     assert_eq!(reducer.state(&binding), Some(BindingState::Dead));
+    assert_eq!(
+        store.preferred_restore_location("ses-live").unwrap(),
+        Some(session_reconciler::domain::Location::new(13, "DP-1"))
+    );
 }
 
 #[test]
@@ -282,14 +418,36 @@ fn liveness_boundary_kills_on_definitive_absence_without_treating_a_transient_as
         ProcessIdentity::new("boot-a", 20, 200),
     );
     let mut reducer = DomainReducer::default();
+    let mut store = store_for(&binding);
     reducer.activate(
         binding.clone(),
         PublisherSource::new("publisher", "generation"),
         0,
     );
 
-    apply_liveness(&mut reducer, &binding, 1, CollectorOutcome::TransientError);
+    apply_liveness(
+        &mut reducer,
+        &mut store,
+        &binding,
+        1,
+        1_000,
+        CollectorOutcome::TransientError,
+    )
+    .unwrap();
     assert_eq!(reducer.state(&binding), Some(BindingState::Active));
-    apply_liveness(&mut reducer, &binding, 2, CollectorOutcome::Absent);
+    apply_liveness(
+        &mut reducer,
+        &mut store,
+        &binding,
+        2,
+        2_000,
+        CollectorOutcome::Absent,
+    )
+    .unwrap();
     assert_eq!(reducer.state(&binding), Some(BindingState::Dead));
+    assert_eq!(reducer.location(&binding), None);
+    assert_eq!(
+        store.preferred_restore_location("ses-absence").unwrap(),
+        None
+    );
 }

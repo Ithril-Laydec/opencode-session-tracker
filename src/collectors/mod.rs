@@ -1,4 +1,7 @@
-use crate::domain::{BindingId, DomainReducer, Location};
+use crate::{
+    domain::{BindingId, BindingState, DomainReducer, Location},
+    store::{Store, StoreResult},
+};
 
 pub trait CommandRunner {
     fn run(&self, program: &str, args: &[String]) -> Result<String, proc::AdapterError>;
@@ -59,14 +62,37 @@ pub fn is_liveness_due(last_collected_at: Option<u64>, now: u64) -> bool {
 
 pub fn apply_liveness(
     reducer: &mut DomainReducer,
+    store: &mut Store,
     binding: &BindingId,
-    now: u64,
+    now_monotonic: u64,
+    now_unix_ms: i64,
     report: CollectorOutcome<Location>,
-) {
+) -> StoreResult<()> {
     match report {
-        CollectorOutcome::Live(_) => reducer.report_liveness(binding, now, true),
-        CollectorOutcome::Absent => reducer.report_liveness(binding, now, false),
+        CollectorOutcome::Live(location) => {
+            if reducer.state(binding) == Some(BindingState::Active) {
+                match i3::observe_location(
+                    reducer.location(binding).as_ref(),
+                    CollectorOutcome::Live(location),
+                ) {
+                    Some(i3::LocationObservation::Moved(location)) => {
+                        store.set_preferred_restore_location(
+                            &binding.session_id,
+                            &location,
+                            now_unix_ms,
+                        )?;
+                        reducer.report_liveness_at_location(binding, now_monotonic, location);
+                    }
+                    Some(i3::LocationObservation::Unchanged) => {
+                        reducer.report_liveness(binding, now_monotonic, true);
+                    }
+                    None => unreachable!("a live collector outcome always observes a location"),
+                }
+            }
+        }
+        CollectorOutcome::Absent => reducer.report_liveness(binding, now_monotonic, false),
         CollectorOutcome::TransientError => {}
     }
-    reducer.expire_liveness(now);
+    reducer.expire_liveness(now_monotonic);
+    Ok(())
 }

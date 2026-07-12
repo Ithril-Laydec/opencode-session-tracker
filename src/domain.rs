@@ -221,6 +221,20 @@ impl DomainReducer {
         }
     }
 
+    pub fn report_liveness_at_location(
+        &mut self,
+        id: &BindingId,
+        now: u64,
+        location: Location,
+    ) -> bool {
+        let Some(binding) = self.active_binding_mut(id) else {
+            return false;
+        };
+        binding.last_liveness_ok = now;
+        binding.location = Some(location);
+        true
+    }
+
     pub fn expire_liveness(&mut self, now: u64) {
         for binding in &mut self.bindings {
             if binding.state == BindingState::Active

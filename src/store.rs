@@ -2,7 +2,7 @@ use std::path::Path;
 
 use rusqlite::{params, Connection, OptionalExtension};
 
-use crate::migration::migrate;
+use crate::{domain::Location, migration::migrate};
 
 pub type StoreResult<T> = Result<T, StoreError>;
 
@@ -10,6 +10,7 @@ pub type StoreResult<T> = Result<T, StoreError>;
 pub enum StoreError {
     Sql(rusqlite::Error),
     InvalidDisplayCost,
+    SessionNotFound,
 }
 
 impl From<rusqlite::Error> for StoreError {
@@ -85,6 +86,55 @@ impl Store {
             ],
         )?;
         Ok(())
+    }
+
+    pub fn set_preferred_restore_location(
+        &mut self,
+        session_id: &str,
+        location: &Location,
+        now_unix_ms: i64,
+    ) -> StoreResult<()> {
+        let updated = self.connection.execute(
+            "UPDATE intent_session
+             SET preferred_restore_workspace = ?1,
+                 preferred_restore_monitor = ?2,
+                 updated_unix_ms = ?3
+             WHERE session_id = ?4",
+            params![
+                location.workspace,
+                location.monitor,
+                now_unix_ms,
+                session_id
+            ],
+        )?;
+        if updated == 0 {
+            return Err(StoreError::SessionNotFound);
+        }
+        Ok(())
+    }
+
+    pub fn preferred_restore_location(&self, session_id: &str) -> StoreResult<Option<Location>> {
+        self.connection
+            .query_row(
+                "SELECT preferred_restore_workspace, preferred_restore_monitor
+                 FROM intent_session WHERE session_id = ?1",
+                [session_id],
+                |row| {
+                    Ok((
+                        row.get::<_, Option<u32>>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                    ))
+                },
+            )
+            .optional()
+            .map(|location| {
+                location.and_then(|(workspace, monitor)| {
+                    workspace
+                        .zip(monitor)
+                        .map(|(workspace, monitor)| Location { workspace, monitor })
+                })
+            })
+            .map_err(Into::into)
     }
 
     pub(crate) fn import_marker_exists(&self, name: &str) -> StoreResult<bool> {
