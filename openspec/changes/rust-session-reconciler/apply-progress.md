@@ -1187,3 +1187,76 @@ SQLite writer, schema/view, trigger, `wait_state`, or `terminal_open` ownership.
 
 - [ ] 5.7 **P5:** Parent gitlink/cutover preparation remains separate. Do not
   execute a manual cutover automatically.
+
+## P5: Pre-Cutover Verification and Final Gitlink
+
+**Status:** Task 5.7 / P5 is complete. This is an automated pre-cutover
+verification and gitlink-only delivery gate; it does not install, start, stop,
+reload, cut over, or roll back any live service or desktop consumer.
+
+### Scope Delivered
+
+- Ran the complete locked Rust verification set against the final N8e tree:
+  metadata, check, 100-test suite, formatting, and warnings-as-errors Clippy.
+- Ran the complete Bun/package set: 135-test suite, strict typecheck,
+  daemon-only package contract, npm dry-run manifest, and Bun dry-run pack.
+- Ran the relevant parent fake-RPC/fake-desktop/fake-installer suites: priority
+  manager (5), Polybar snapshot consumers (10), i3 RPC consumers (31), and
+  service installer/unit parser (9), for 55 parent tests total. The service
+  parser verifies isolated copies with neutralized `ExecStart`; it does not
+  start a unit. All desktop, Kitty, OpenCode, daemon, cargo, installer, and
+  systemctl calls inside BATS remained per-test mocks.
+- Passed static `bash -n` for every affected Polybar, i3 RPC-consumer, and
+  installer shell script, plus `git diff --check` for those parent surfaces.
+- Recorded this OpenSpec evidence in a nested documentation-only commit. The
+  parent follows with one separate commit containing only the gitlink to that
+  final nested commit.
+
+### TDD Cycle Evidence
+
+| Task | Test File | Layer | Safety Net | RED | GREEN | TRIANGULATE | REFACTOR |
+|---|---|---|---|---|---|---|---|
+| 5.7 / P5 | Existing Rust/Bun/BATS contract suites plus the parent-gitlink assertion | Verification integration | ✅ N8e and P1–P4 evidence was green before P5. | ✅ The parent index referenced `e127919c25e25fccc974a49bbc436cfe8aee42a9`, not the nested `dfaf30e9a1204abb0fcc0cb29045fff94cc3066a` HEAD. | Pending parent gitlink commit after this nested evidence commit; final assertion must equal the nested final HEAD. | ➖ Structural one-output task: the only delivery behavior is one exact gitlink target. | ➖ No production source refactor; P5 changes only tracking documentation and the parent gitlink. |
+
+### Verification
+
+- `cargo metadata --locked --no-deps --format-version 1` — passed.
+- `cargo check --locked` — passed.
+- `cargo test --locked` — **100 passed**, 0 failed; 0 doc tests.
+- `cargo fmt --check` — passed.
+- `cargo clippy --locked -- -D warnings` — passed.
+- `bun test` — **135 passed**, 0 failed, 0 skipped.
+- `bun run typecheck` — passed.
+- `bun run test:contract` — **6 passed**, 0 failed.
+- `bun run pack:check` — passed; npm dry-run reports a 17-file package without
+  legacy writer artifacts.
+- `bun pm pack --dry-run --ignore-scripts` — passed; the Bun dry-run reports
+  the same 17-file package.
+- `bun test plugins/priority-manager.test.ts` in `ai/opencode-personal` —
+  **5 passed**, 0 failed.
+- `bats --jobs $(nproc)` over the P2/P3/P4 mocked suites — **50 passed**, 0
+  failed: Polybar 10, i3 consumers 31, service installer/unit parser 9. The
+  unit-parser case runs `systemd-analyze verify --user` only against isolated,
+  neutralized unit copies and starts no unit.
+- `bash -n` over the affected Polybar, i3 RPC-consumer, and installer scripts —
+  passed.
+- `git diff --check` over the same parent surfaces — passed.
+
+### Known Unrelated Baseline
+
+- The prior wider `bats --jobs $(nproc) --recursive system/ tests/` P4 record
+  had **15 unrelated `system/wm` workspace-sync failures and one explicit
+  skip**. They are outside P5's parent consumer/service scope and were not
+  rerun or changed by this gate.
+
+### Manual Steps and Risks
+
+- **Manual cutover remains unchecked and must be user-directed:** stop/reload
+  OpenCode, stop legacy writers, install/start the daemon, verify `status` and
+  no tracker DB access, start new consumers, then reload OpenCode.
+- **Manual rollback remains unchecked and must be user-directed:** stop
+  OpenCode, stop/disable new consumers and daemon, restore the parent commit
+  and nested gitlink, then restart the legacy consumers against the untouched
+  legacy database.
+- Automated checks do not prove live-session ownership, an installed systemd
+  user service, or desktop behavior; no live action was performed here.

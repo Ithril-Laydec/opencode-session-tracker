@@ -68,7 +68,7 @@ Chain strategy: none
 - [x] 5.4 **N8c:** RED replay, malformed row, lock retry, and missing/unreadable/incompatible source tests; GREEN rollback, `cutover-backfill-v2` last-marker, three retries, and fail-closed no partial import.
 - [x] 5.5 **N8d:** RED actor/projection fakes for a backfilled row; GREEN historical-only storage with no binding, semantic item, liveness, restore candidate, or snapshot slot before validation.
 - [x] 5.6 **N8e:** RED no-legacy-writer/package tests; remove `bin/lib/{db.ts,schema.ts,writers.ts,trigger.ts}` and tests, then update `package.json` and `README.md` for daemon ownership.
-- [ ] 5.7 **P5:** After N8a–N8e, separately update the parent gitlink; run Rust/Bun checks and mocked BATS before any cutover.
+- [x] 5.7 **P5:** After N8a–N8e, separately update the parent gitlink; run Rust/Bun checks and mocked BATS before any cutover.
 
 ## Manual Cutover and Rollback (Never Execute Automatically)
 
