@@ -561,13 +561,13 @@ nor write either tracker database.
 
 | Task | Test File | Layer | Safety Net | RED | GREEN | TRIANGULATE | REFACTOR |
 |---|---|---|---|---|---|---|---|
-| 4.3 / P3 | parent `system/i3/tests/{oc-restore-lock,reconciler-launch,reconciler-runtime}.bats` | Hermetic BATS (fake RPC, i3, Kitty, `/proc`, launcher) | ✅ 32/32 focused mocked BATS after the isolated-lock baseline fix | ✅ The lock override, `continue_for_cwd`, `prepare_launch`, restore candidate, jump target, reset target, reset-log target, and autostart-removal cases each failed first against legacy behavior. | ✅ 17 P3 consumer/lock cases and final recursive i3 BATS suite pass. | ✅ Explicit profile/session preservation; candidate workspace 13 + monitor; focused-mark jump; stale same-PID start time rejection; every unavailable RPC path; no legacy DB/debug fallback. | ✅ Extracted the shared bounded RPC and Kitty-incarnation checks, removed superseded tests, and kept syntax/BATS green. |
+| 4.3 / P3 | parent `system/i3/tests/{oc-restore-lock,reconciler-launch,reconciler-runtime}.bats` | Hermetic BATS (fake RPC, i3, Kitty, `/proc`, launcher) | ✅ 32/32 focused mocked BATS after the isolated-lock baseline fix | ✅ The lock override, `continue_for_cwd`, `prepare_launch`, restore candidate, jump target, reset target, reset-log target, and autostart-removal cases each failed first against legacy behavior. | ✅ Initial P3 matrix: 16/16. The gate correction below expands the final matrix to 31/31. | ✅ Explicit profile/session preservation; candidate workspace 13 + monitor; focused-mark jump; stale same-PID start time rejection; every unavailable RPC path; no legacy DB/debug fallback. | ✅ Extracted the shared bounded RPC and Kitty-incarnation checks, removed superseded tests, and kept syntax/BATS green. |
 
 ### Verification
 
 - `bash -n system/i3/{oc-env.sh,op.sh,oc-restore.sh,oc-launch-trio.sh,oc-jump-next.sh,oc-reset.sh,oc-reset-logs.sh}` — passed.
-- `bats --jobs $(nproc) system/i3/tests/reconciler-launch.bats system/i3/tests/reconciler-runtime.bats system/i3/tests/oc-restore-lock.bats` — **17 passed**, 0 failed.
-- `bats --jobs $(nproc) --recursive system/i3/tests` — **37 passed**, 0 failed.
+- Initial `bats --jobs $(nproc) system/i3/tests/reconciler-launch.bats system/i3/tests/reconciler-runtime.bats system/i3/tests/oc-restore-lock.bats` — **16 passed**, 0 failed.
+- Initial `bats --jobs $(nproc) --recursive system/i3/tests` — **37 passed**, 0 failed.
 - No i3, Kitty, OpenCode, restore, workspace, or daemon command was executed outside mocked BATS fixtures.
 
 ### P3 Parent Commit Boundary
@@ -579,6 +579,7 @@ nor write either tracker database.
 5. `2c45acc` — `test(i3): remove legacy jump coverage` (681 changed lines).
 6. `214753a` — `test(i3): remove legacy reset coverage` (663 changed lines).
 7. `165db52` — `test(i3): cover reset log outage` (20 changed lines).
+8. `39ead79` — `test(i3): restore RPC consumer regressions` (363 changed lines; gate correction).
 
 Every parent commit is below the 800 changed-line limit. The nested OpenSpec
 documentation commit is separate; the parent gitlink remains unstaged.
@@ -586,6 +587,39 @@ documentation commit is separate; the parent gitlink remains unstaged.
 ### Deviations
 
 None — P3 follows the daemon-only consumer and validated replacement contracts.
+
+### P3 Gate Correction: Restored RPC Behavior Coverage
+
+**Status:** The adversarial P3 gate found that the initial progress overstated
+the focused count as 17 when the advertised command ran 16, and that removal of
+legacy DB fixtures left observable profile, target-list, and workspace branches
+without RPC replacement tests. This correction fixes the count and restores
+coverage without reintroducing direct database behavior.
+
+- `op` now has mocked checks for default, explicit personal, and unknown-profile
+  configuration fallback behavior. `prepare_launch` still replaces profile/cwd,
+  and an empty daemon profile now safely falls back to `personal`.
+- Restore tests cover empty and multiple daemon candidates, returned order,
+  preferred workspaces 13/25, monitor/profile/session propagation, and outage.
+- Jump tests cover daemon misses, workspace boundaries `1,10,11,13,25,30`,
+  modulo-slot mapping, X11 focus, and fallback only to the daemon-validated i3
+  mark when X11 focus races.
+- Reset tests cover empty and multiple validated targets in daemon order. The
+  reset-log equivalent now proves a same PID with mismatched start time receives
+  no Ctrl-D, plus its empty-target and outage branches.
+
+### TDD Cycle Evidence
+
+| Task | Test File | Layer | Safety Net | RED | GREEN | TRIANGULATE | REFACTOR |
+|---|---|---|---|---|---|---|---|
+| 4.3 / P3 gate correction | parent `system/i3/tests/{reconciler-launch,reconciler-runtime}.bats` | Hermetic BATS (fake RPC, i3, Kitty, `/proc`, launcher) | ✅ Prior focused RPC matrix: 16/16 | ✅ Empty `prepare_launch.profile` failed the personal-fallback assertion; an X11 focus failure did not issue the validated-mark fallback. | ✅ Final focused command passes 31/31; recursive i3 BATS passes 52/52. | ✅ Default/personal/unknown profiles; empty/multiple restore candidates; logical slot boundaries; no-candidate/outage paths; empty/multiple/reset-log stale targets. | ✅ Kept daemon-only state ownership; added only safe profile fallback and validated-mark focus fallback. |
+
+### Corrected Verification
+
+- `bash -n system/i3/{oc-env.sh,op.sh,oc-restore.sh,oc-launch-trio.sh,oc-jump-next.sh,oc-reset.sh,oc-reset-logs.sh}` — passed.
+- `bats --jobs $(nproc) system/i3/tests/reconciler-launch.bats system/i3/tests/reconciler-runtime.bats system/i3/tests/oc-restore-lock.bats` — **31 passed**, 0 failed.
+- `bats --jobs $(nproc) --recursive system/i3/tests` — **52 passed**, 0 failed.
+- No live i3, Kitty, OpenCode, restore, workspace, or daemon command was executed.
 
 ### Remaining Next Unit
 
