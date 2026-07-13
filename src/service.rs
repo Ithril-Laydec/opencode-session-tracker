@@ -5,7 +5,8 @@ use std::{
     process::Command as ProcessCommand,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        mpsc::{self as std_mpsc, Receiver as StdReceiver, SyncSender},
+        Arc, Mutex,
     },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -31,6 +32,7 @@ use crate::{
 };
 
 pub const ACTOR_QUEUE_CAPACITY: usize = 1_024;
+const INVENTORY_BRIDGE_CAPACITY: usize = 128;
 
 #[derive(Clone)]
 pub struct CommandSender {
@@ -124,12 +126,93 @@ pub trait LivenessSource: Clone + Send + 'static {
 
 pub trait InventoryRequester {
     fn request(&self, requests: &[InventoryRequest]);
+
+    fn synchronize(&self, _requests: &[InventoryRequest]) {}
+}
+
+#[derive(Clone)]
+struct ManagedInventoryRequester {
+    pending: Arc<Mutex<Vec<InventoryRequest>>>,
+    wakeups: SyncSender<()>,
+}
+
+struct ManagedInventoryBridge {
+    pending: Arc<Mutex<Vec<InventoryRequest>>>,
+    wakeups: StdReceiver<()>,
+}
+
+fn managed_inventory_bridge() -> (ManagedInventoryRequester, ManagedInventoryBridge) {
+    let pending = Arc::new(Mutex::new(Vec::new()));
+    let (wakeups, received_wakeups) = std_mpsc::sync_channel(1);
+    (
+        ManagedInventoryRequester {
+            pending: Arc::clone(&pending),
+            wakeups,
+        },
+        ManagedInventoryBridge {
+            pending,
+            wakeups: received_wakeups,
+        },
+    )
+}
+
+impl InventoryRequester for ManagedInventoryRequester {
+    fn request(&self, requests: &[InventoryRequest]) {
+        let Ok(mut pending) = self.pending.try_lock() else {
+            return;
+        };
+        let mut added = false;
+        for request in requests {
+            if pending.contains(request) {
+                continue;
+            }
+            if pending.len() == INVENTORY_BRIDGE_CAPACITY {
+                break;
+            }
+            pending.push(request.clone());
+            added = true;
+        }
+        drop(pending);
+        if added {
+            let _ = self.wakeups.try_send(());
+        }
+    }
+
+    fn synchronize(&self, requests: &[InventoryRequest]) {
+        let Ok(mut pending) = self.pending.try_lock() else {
+            return;
+        };
+        pending.retain(|request| requests.contains(request));
+    }
+}
+
+impl ManagedInventoryBridge {
+    fn inventory_requested_for(&mut self, message: &crate::ipc::PublisherEnvelope) -> bool {
+        while self.wakeups.try_recv().is_ok() {}
+        let Some(kitty) = &message.kitty else {
+            return false;
+        };
+        let Ok(pending) = self.pending.lock() else {
+            return false;
+        };
+        pending.iter().any(|request| {
+            request.source.id == message.publisher.id
+                && request.source.generation == message.publisher.generation
+                && request.binding.session_id == message.session_id
+                && request.binding.opencode.boot_id == message.opencode.boot_id
+                && request.binding.opencode.pid == message.opencode.pid
+                && request.binding.opencode.starttime_ticks == message.opencode.starttime_ticks
+                && request.binding.kitty.boot_id == kitty.boot_id
+                && request.binding.kitty.pid == kitty.pid
+                && request.binding.kitty.starttime_ticks == kitty.starttime_ticks
+        })
+    }
 }
 
 #[derive(Clone, Copy)]
-struct NoopInventoryRequester;
+struct DiscardingInventoryRequester;
 
-impl InventoryRequester for NoopInventoryRequester {
+impl InventoryRequester for DiscardingInventoryRequester {
     fn request(&self, _requests: &[InventoryRequest]) {}
 }
 
@@ -229,7 +312,7 @@ where
         clock,
         snapshot_path,
         NoopLivenessSource,
-        NoopInventoryRequester,
+        DiscardingInventoryRequester,
         shutdown,
     )
     .await?;
@@ -273,6 +356,7 @@ where
                 Some(command) => {
                     let now = clock.now();
                     actor.handle(command, now)?;
+                    inventory.synchronize(actor.inventory_requests());
                     write_snapshot(&mut actor, snapshot_path, now)?;
                 }
                 None => break,
@@ -307,6 +391,7 @@ where
         inventory.request(actor.inventory_requests());
     }
     actor.handle(Command::Tick, now)?;
+    inventory.synchronize(actor.inventory_requests());
     Ok(())
 }
 
@@ -340,6 +425,18 @@ pub async fn run_daemon_until_shutdown<F>(config: Config, shutdown: F) -> Result
 where
     F: Future<Output = ()>,
 {
+    run_daemon_until_shutdown_with_liveness(config, SystemLivenessSource, shutdown).await
+}
+
+pub async fn run_daemon_until_shutdown_with_liveness<L, F>(
+    config: Config,
+    liveness: L,
+    shutdown: F,
+) -> Result<(), ServiceError>
+where
+    L: LivenessSource,
+    F: Future<Output = ()>,
+{
     if let Some(parent) = config.data_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -352,14 +449,15 @@ where
     let ipc = IpcServer::bind(IpcConfig::for_runtime(&config.runtime_dir))?;
     ipc.set_nonblocking(true)?;
     let running = Arc::new(AtomicBool::new(true));
-    let bridge = spawn_publisher_bridge(ipc, sender, Arc::clone(&running));
+    let (inventory, inventory_bridge) = managed_inventory_bridge();
+    let bridge = spawn_publisher_bridge(ipc, sender, inventory_bridge, Arc::clone(&running));
     let result = run_until_shutdown_with_liveness(
         actor,
         receiver,
         &clock,
         &config.snapshot_path,
-        SystemLivenessSource,
-        NoopInventoryRequester,
+        liveness,
+        inventory,
         shutdown,
     )
     .await;
@@ -396,6 +494,7 @@ pub async fn run_daemon(config: Config) -> Result<(), ServiceError> {
 fn spawn_publisher_bridge(
     ipc: IpcServer,
     sender: CommandSender,
+    mut inventory: ManagedInventoryBridge,
     running: Arc<AtomicBool>,
 ) -> thread::JoinHandle<io::Result<IpcServer>> {
     thread::spawn(move || {
@@ -405,8 +504,12 @@ fn spawn_publisher_bridge(
                 &mut publishers,
                 |message| {
                     let request_id = message.request_id.clone();
+                    let inventory_requested = inventory.inventory_requested_for(&message);
                     match sender.submit_publisher(Command::Publisher(message)) {
-                        QueueResult::Accepted => ReplyEnvelope::accepted(request_id, json!({})),
+                        QueueResult::Accepted => ReplyEnvelope::accepted(
+                            request_id,
+                            json!({"inventory_requested": inventory_requested}),
+                        ),
                         QueueResult::Dropped | QueueResult::QueueFull => ReplyEnvelope::rejected(
                             request_id,
                             "QUEUE_FULL",

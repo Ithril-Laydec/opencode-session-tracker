@@ -1,10 +1,14 @@
 use std::{
     fs,
+    io::{Read, Write},
+    net::Shutdown,
+    os::unix::net::UnixStream,
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc, Mutex,
     },
+    time::Duration,
 };
 
 use session_reconciler::{
@@ -13,10 +17,12 @@ use session_reconciler::{
     config::{Config, Schedule},
     domain::{BindingId, Location, ProcessIdentity},
     ipc::{ProcessDto, PublisherEnvelope, PublisherIdentity, PublisherKind},
+    rpc::ReplyEnvelope,
     service::{
         command_channel, reconcile_due, reconcile_liveness, run_daemon_until_shutdown,
-        run_until_shutdown, Clock, InventoryRequester, LivenessSource, QueueResult,
-        ReconciliationRequest, ReconciliationSchedule, ACTOR_QUEUE_CAPACITY,
+        run_daemon_until_shutdown_with_liveness, run_until_shutdown, Clock, InventoryRequester,
+        LivenessSource, QueueResult, ReconciliationRequest, ReconciliationSchedule,
+        ACTOR_QUEUE_CAPACITY,
     },
     store::Store,
 };
@@ -117,6 +123,65 @@ fn binding() -> BindingId {
         ProcessIdentity::new("550e8400-e29b-41d4-a716-446655440003", 10, 100),
         ProcessIdentity::new("550e8400-e29b-41d4-a716-446655440003", 20, 200),
     )
+}
+
+fn transact_publisher(socket_path: &Path, message: PublisherEnvelope) -> ReplyEnvelope {
+    let mut stream = UnixStream::connect(socket_path).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(1)))
+        .unwrap();
+    let mut encoded = serde_json::to_vec(&message).unwrap();
+    encoded.push(b'\n');
+    stream.write_all(&encoded).unwrap();
+    stream.shutdown(Shutdown::Write).unwrap();
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply).unwrap();
+    serde_json::from_str(&reply).unwrap()
+}
+
+fn inventory_requested(reply: &ReplyEnvelope) -> bool {
+    reply.data["inventory_requested"].as_bool().unwrap_or(false)
+}
+
+fn managed_config(runtime: &TempDir) -> Config {
+    Config {
+        runtime_dir: runtime.path().join("runtime"),
+        snapshot_path: runtime.path().join("runtime/polybar-snapshot.json"),
+        data_path: runtime.path().join("data/session-reconciler.db"),
+        schedule: Schedule {
+            inventory_seconds: 2,
+            semantic_degradation_seconds: 5,
+            liveness_seconds: 1,
+            removal_seconds: 30,
+        },
+    }
+}
+
+fn start_managed_daemon(
+    config: Config,
+) -> (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<Result<(), session_reconciler::service::ServiceError>>,
+) {
+    let (shutdown, stopped) = tokio::sync::oneshot::channel();
+    let daemon = tokio::spawn(run_daemon_until_shutdown_with_liveness(
+        config,
+        LiveLiveness,
+        async move {
+            let _ = stopped.await;
+        },
+    ));
+    (shutdown, daemon)
+}
+
+async fn wait_for_socket(socket_path: &Path) {
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while !socket_path.exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
 }
 
 #[test]
@@ -266,6 +331,133 @@ async fn daemon_owns_the_runtime_socket_and_removes_it_after_a_graceful_shutdown
         .join("runtime/polybar-snapshot.json")
         .is_file());
     assert!(!socket_path.exists());
+}
+
+#[tokio::test]
+async fn managed_daemon_delivers_due_inventory_after_reconnect_without_stalling_on_a_backpressured_publisher(
+) {
+    let runtime = TempDir::new();
+    let config = managed_config(&runtime);
+    let socket_path = config.runtime_dir.join("reconciler.sock");
+    let (shutdown, daemon) = start_managed_daemon(config);
+
+    wait_for_socket(&socket_path).await;
+
+    assert!(
+        transact_publisher(
+            &socket_path,
+            publisher(PublisherKind::Hello, 1, serde_json::json!({}))
+        )
+        .ok
+    );
+
+    tokio::time::sleep(Duration::from_millis(1_900)).await;
+    let mut stalled = UnixStream::connect(&socket_path).unwrap();
+    stalled.write_all(b"{").unwrap();
+    tokio::time::sleep(Duration::from_millis(350)).await;
+
+    let request = transact_publisher(
+        &socket_path,
+        publisher(PublisherKind::Hello, 2, serde_json::json!({})),
+    );
+    assert!(request.ok);
+    assert!(inventory_requested(&request));
+
+    let inventory = transact_publisher(
+        &socket_path,
+        publisher(
+            PublisherKind::Inventory,
+            3,
+            serde_json::json!({
+                "sessions": [{"id": "ses-root", "parent_id": null, "status": "idle"}],
+                "pending_permissions": [],
+                "pending_questions": [],
+            }),
+        ),
+    );
+    assert!(inventory.ok);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let after_inventory = transact_publisher(
+        &socket_path,
+        publisher(
+            PublisherKind::Event,
+            4,
+            serde_json::json!({"name": "session.status", "session_id": "ses-root"}),
+        ),
+    );
+    assert!(after_inventory.ok);
+    assert!(!inventory_requested(&after_inventory));
+
+    drop(stalled);
+    shutdown.send(()).unwrap();
+    daemon.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn managed_daemon_coalesces_a_due_inventory_request_until_the_actor_accepts_an_inventory() {
+    let runtime = TempDir::new();
+    let config = managed_config(&runtime);
+    let socket_path = config.runtime_dir.join("reconciler.sock");
+    let (shutdown, daemon) = start_managed_daemon(config);
+
+    wait_for_socket(&socket_path).await;
+    assert!(
+        transact_publisher(
+            &socket_path,
+            publisher(PublisherKind::Hello, 1, serde_json::json!({}))
+        )
+        .ok
+    );
+
+    tokio::time::sleep(Duration::from_millis(2_250)).await;
+    let reconnect = transact_publisher(
+        &socket_path,
+        publisher(PublisherKind::Hello, 2, serde_json::json!({})),
+    );
+    assert!(reconnect.ok);
+    assert!(inventory_requested(&reconnect));
+    let repeated_delivery = transact_publisher(
+        &socket_path,
+        publisher(
+            PublisherKind::Event,
+            3,
+            serde_json::json!({"name": "session.status", "session_id": "ses-root"}),
+        ),
+    );
+    assert!(repeated_delivery.ok);
+    assert!(inventory_requested(&repeated_delivery));
+
+    assert!(
+        transact_publisher(
+            &socket_path,
+            publisher(
+                PublisherKind::Inventory,
+                4,
+                serde_json::json!({
+                    "sessions": [{"id": "ses-root", "parent_id": null, "status": "idle"}],
+                    "pending_permissions": [],
+                    "pending_questions": [],
+                }),
+            ),
+        )
+        .ok
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let cleared = transact_publisher(
+        &socket_path,
+        publisher(
+            PublisherKind::Event,
+            5,
+            serde_json::json!({"name": "session.status", "session_id": "ses-root"}),
+        ),
+    );
+    assert!(cleared.ok);
+    assert!(!inventory_requested(&cleared));
+
+    shutdown.send(()).unwrap();
+    daemon.await.unwrap().unwrap();
 }
 
 #[tokio::test]

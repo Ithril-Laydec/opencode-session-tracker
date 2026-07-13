@@ -217,3 +217,49 @@ above remains the audit trail.
 3. `288910a` — `feat(reconciler): dispatch scheduled inventory requests` (232 changed lines).
 4. `6628039` — `fix(reconciler): revalidate durable bindings after restart` (209 changed lines).
 5. `e9adcac` — `fix(reconciler): stop cleanly before final projection` (233 changed lines).
+
+## N5 Production Inventory Dispatch Correction
+
+**Status:** Task 2.3 / N5 remains complete. This correction closes the remaining
+production-wiring gap: the managed daemon now delivers its retained 2-second
+inventory demand to the matching publisher through the existing N4 reply
+envelope. No N6 publisher implementation was started.
+
+### Scope Delivered
+
+- The production daemon replaces its inert inventory requester with a managed,
+  capacity-128 bridge. Scheduler calls use nonblocking `try_lock` and a
+  one-item wakeup channel; duplicate active-source requests coalesce, and a
+  saturated or unavailable publisher cannot block the actor/scheduler.
+- The bridge keeps a request until the actor accepts a complete inventory. A
+  matching reconnect receives the existing N4 `ReplyEnvelope` with
+  `data.inventory_requested: true`; after accepted inventory the service
+  synchronizes the bridge to the actor's cleared pending set. The next normal
+  2-second cadence may create a new request.
+- `run_daemon_until_shutdown` now composes the managed bridge in production.
+  A liveness-injectable wrapper uses the identical daemon/socket/bridge topology
+  for hermetic integration tests; it does not add plugin, TypeScript, CLI, or
+  parent-dotfiles work.
+
+### TDD Cycle Evidence
+
+| Task | Test File | Layer | Safety Net | RED | GREEN | TRIANGULATE | REFACTOR |
+|---|---|---|---|---|---|---|---|
+| 2.3 / N5 production inventory dispatch | `tests/service.rs` | Integration (managed daemon, Unix socket, fake liveness) | ✅ `cargo test --locked --test service`: 9/9 | ✅ Added the production-daemon request/reconnect test first; `cargo test --locked --test service managed_daemon_delivers_due_inventory_after_reconnect_without_stalling_on_a_backpressured_publisher` failed with `E0432` because `run_daemon_until_shutdown_with_liveness` did not exist. | ✅ Added the managed capacity-128 bridge and N4 reply handoff; the targeted test passed. | ✅ A second production-daemon test proves a due request remains coalesced across a reconnect/event until an accepted complete inventory clears it; both managed-daemon tests pass. | ✅ Extracted shared daemon/socket test setup and kept the non-IPC test helper explicitly discarding inventory demand; `cargo fmt` and the complete service suite remain green. |
+
+### Verification
+
+- `cargo metadata --locked --no-deps` — passed (Cargo emitted only its
+  `--format-version` compatibility warning).
+- `cargo check --locked` — passed.
+- `cargo test --locked --test service` — **11 passed**, 0 failed.
+- `cargo test --locked` — **79 passed**, 0 failed; 0 doc tests.
+- `cargo fmt --check` — passed.
+- `cargo clippy --locked -- -D warnings` — passed.
+- No live i3, Kitty, Polybar, restore, workspace, or daemon script was run.
+
+### Commit Boundary
+
+1. This local commit contains the production managed-inventory bridge, its
+   production-wiring integration tests, and this corrected N5 evidence. It is
+   below the 800 changed-line limit.
