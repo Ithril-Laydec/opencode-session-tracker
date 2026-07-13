@@ -2,6 +2,7 @@ use std::{
     future::Future,
     io,
     path::Path,
+    process::Command as ProcessCommand,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -18,6 +19,10 @@ use tokio::{
 
 use crate::{
     actor::{Actor, ActorError, Command, Timestamp},
+    collectors::{
+        proc::{AdapterError, LinuxProc},
+        CollectorOutcome, CommandRunner, LivenessCollector,
+    },
     config::{fresh_generation, Config},
     ipc::{IpcConfig, IpcServer, PublisherGate},
     rpc::ReplyEnvelope,
@@ -110,6 +115,60 @@ pub trait Clock {
     fn now(&self) -> Timestamp;
 }
 
+pub trait LivenessSource: Clone + Send + 'static {
+    fn collect(
+        &self,
+        binding: &crate::domain::BindingId,
+    ) -> CollectorOutcome<crate::domain::Location>;
+}
+
+#[derive(Clone, Copy)]
+struct NoopLivenessSource;
+
+impl LivenessSource for NoopLivenessSource {
+    fn collect(
+        &self,
+        _binding: &crate::domain::BindingId,
+    ) -> CollectorOutcome<crate::domain::Location> {
+        CollectorOutcome::TransientError
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SystemLivenessSource;
+
+impl LivenessSource for SystemLivenessSource {
+    fn collect(
+        &self,
+        binding: &crate::domain::BindingId,
+    ) -> CollectorOutcome<crate::domain::Location> {
+        let proc = LinuxProc;
+        let runner = SystemCommandRunner;
+        LivenessCollector::new(&proc, &runner).collect(binding)
+    }
+}
+
+struct SystemCommandRunner;
+
+impl CommandRunner for SystemCommandRunner {
+    fn run(&self, program: &str, args: &[String]) -> Result<String, AdapterError> {
+        let output = ProcessCommand::new(program)
+            .args(args)
+            .output()
+            .map_err(|error| {
+                if error.kind() == io::ErrorKind::NotFound {
+                    AdapterError::Missing
+                } else {
+                    AdapterError::Unavailable
+                }
+            })?;
+        if !output.status.success() && !(program == "xdotool" && output.status.code() == Some(1)) {
+            return Err(AdapterError::Unavailable);
+        }
+        String::from_utf8(output.stdout).map_err(|_| AdapterError::Unavailable)
+    }
+}
+
 pub struct SystemClock {
     started: Instant,
 }
@@ -137,8 +196,8 @@ impl Clock for SystemClock {
 }
 
 pub async fn run_until_shutdown<C, F>(
-    mut actor: Actor,
-    mut receiver: Receiver<Command>,
+    actor: Actor,
+    receiver: Receiver<Command>,
     clock: &C,
     snapshot_path: &Path,
     shutdown: F,
@@ -147,9 +206,35 @@ where
     C: Clock,
     F: Future<Output = ()>,
 {
+    run_until_shutdown_with_liveness(
+        actor,
+        receiver,
+        clock,
+        snapshot_path,
+        NoopLivenessSource,
+        shutdown,
+    )
+    .await
+}
+
+async fn run_until_shutdown_with_liveness<C, L, F>(
+    mut actor: Actor,
+    mut receiver: Receiver<Command>,
+    clock: &C,
+    snapshot_path: &Path,
+    liveness: L,
+    shutdown: F,
+) -> Result<(), ServiceError>
+where
+    C: Clock,
+    L: LivenessSource,
+    F: Future<Output = ()>,
+{
     let mut schedule = ReconciliationSchedule::new();
     let initial = clock.now();
-    let _ = schedule.due(initial.monotonic_seconds);
+    if schedule.due(initial.monotonic_seconds).liveness {
+        reconcile_liveness(&mut actor, liveness.clone(), initial).await?;
+    }
     actor.handle(Command::Tick, initial)?;
     write_snapshot(&mut actor, snapshot_path, initial)?;
 
@@ -169,13 +254,42 @@ where
             },
             _ = tick.tick() => {
                 let now = clock.now();
-                let _ = schedule.due(now.monotonic_seconds);
+                let due = schedule.due(now.monotonic_seconds);
+                if due.liveness {
+                    reconcile_liveness(&mut actor, liveness.clone(), now).await?;
+                }
                 actor.handle(Command::Tick, now)?;
                 write_snapshot(&mut actor, snapshot_path, now)?;
             },
         }
     }
     write_snapshot(&mut actor, snapshot_path, clock.now())?;
+    Ok(())
+}
+
+pub async fn reconcile_liveness<L>(
+    actor: &mut Actor,
+    source: L,
+    now: Timestamp,
+) -> Result<(), ServiceError>
+where
+    L: LivenessSource,
+{
+    let bindings = actor.active_bindings();
+    let reports = tokio::task::spawn_blocking(move || {
+        bindings
+            .into_iter()
+            .map(|binding| {
+                let report = source.collect(&binding);
+                (binding, report)
+            })
+            .collect::<Vec<_>>()
+    })
+    .await
+    .map_err(ServiceError::Task)?;
+    for (binding, outcome) in reports {
+        actor.handle(Command::Liveness { binding, outcome }, now)?;
+    }
     Ok(())
 }
 
@@ -196,7 +310,15 @@ where
     ipc.set_nonblocking(true)?;
     let running = Arc::new(AtomicBool::new(true));
     let bridge = spawn_publisher_bridge(ipc, sender, Arc::clone(&running));
-    let result = run_until_shutdown(actor, receiver, &clock, &config.snapshot_path, shutdown).await;
+    let result = run_until_shutdown_with_liveness(
+        actor,
+        receiver,
+        &clock,
+        &config.snapshot_path,
+        SystemLivenessSource,
+        shutdown,
+    )
+    .await;
     finish_bridge(running, bridge)?;
     result
 }
@@ -278,6 +400,7 @@ pub enum ServiceError {
     Store(StoreError),
     Ipc(std::io::Error),
     Signal(std::io::Error),
+    Task(tokio::task::JoinError),
 }
 
 impl From<ActorError> for ServiceError {

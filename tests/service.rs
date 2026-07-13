@@ -6,10 +6,13 @@ use std::{
 
 use session_reconciler::{
     actor::{Actor, Command, Timestamp},
+    collectors::CollectorOutcome,
     config::{Config, Schedule},
+    domain::{BindingId, Location, ProcessIdentity},
+    ipc::{ProcessDto, PublisherEnvelope, PublisherIdentity, PublisherKind},
     service::{
-        command_channel, run_daemon_until_shutdown, run_until_shutdown, Clock, QueueResult,
-        ReconciliationSchedule, ACTOR_QUEUE_CAPACITY,
+        command_channel, reconcile_liveness, run_daemon_until_shutdown, run_until_shutdown, Clock,
+        LivenessSource, QueueResult, ReconciliationSchedule, ACTOR_QUEUE_CAPACITY,
     },
     store::Store,
 };
@@ -50,6 +53,50 @@ impl Clock for FakeClock {
     }
 }
 
+#[derive(Clone)]
+struct AbsentLiveness;
+
+impl LivenessSource for AbsentLiveness {
+    fn collect(&self, _binding: &BindingId) -> CollectorOutcome<Location> {
+        CollectorOutcome::Absent
+    }
+}
+
+fn publisher(kind: PublisherKind, sequence: u64, payload: serde_json::Value) -> PublisherEnvelope {
+    PublisherEnvelope {
+        version: 1,
+        kind,
+        request_id: "550e8400-e29b-41d4-a716-446655440000".into(),
+        publisher: PublisherIdentity {
+            id: "550e8400-e29b-41d4-a716-446655440001".into(),
+            generation: "550e8400-e29b-41d4-a716-446655440002".into(),
+            seq: sequence,
+        },
+        opencode: ProcessDto {
+            boot_id: "550e8400-e29b-41d4-a716-446655440003".into(),
+            pid: 10,
+            starttime_ticks: 100,
+        },
+        kitty: Some(ProcessDto {
+            boot_id: "550e8400-e29b-41d4-a716-446655440003".into(),
+            pid: 20,
+            starttime_ticks: 200,
+        }),
+        session_id: "ses-root".into(),
+        profile: "personal".into(),
+        cwd: "/project".into(),
+        payload,
+    }
+}
+
+fn binding() -> BindingId {
+    BindingId::new(
+        "ses-root",
+        ProcessIdentity::new("550e8400-e29b-41d4-a716-446655440003", 10, 100),
+        ProcessIdentity::new("550e8400-e29b-41d4-a716-446655440003", 20, 200),
+    )
+}
+
 #[test]
 fn bounded_actor_queue_drops_publishers_but_rejects_requests_when_full() {
     let (sender, _receiver) = command_channel();
@@ -77,6 +124,48 @@ fn reconciliation_schedule_runs_full_on_start_and_after_an_overdue_resume() {
     assert_eq!(at_two.inventory, true);
     assert_eq!(at_two.liveness, true);
     assert_eq!(schedule.due(5).full, true);
+
+    let mut uninterrupted = ReconciliationSchedule::new();
+    assert_eq!(
+        uninterrupted.due(0),
+        session_reconciler::service::ReconciliationRequest {
+            full: true,
+            inventory: true,
+            liveness: true,
+        }
+    );
+    assert_eq!(
+        uninterrupted.due(1),
+        session_reconciler::service::ReconciliationRequest {
+            full: false,
+            inventory: false,
+            liveness: true,
+        }
+    );
+    assert_eq!(
+        uninterrupted.due(2),
+        session_reconciler::service::ReconciliationRequest {
+            full: false,
+            inventory: true,
+            liveness: true,
+        }
+    );
+    assert_eq!(
+        uninterrupted.due(3),
+        session_reconciler::service::ReconciliationRequest {
+            full: false,
+            inventory: false,
+            liveness: true,
+        }
+    );
+    assert_eq!(
+        uninterrupted.due(4),
+        session_reconciler::service::ReconciliationRequest {
+            full: false,
+            inventory: true,
+            liveness: true,
+        }
+    );
 }
 
 #[tokio::test]
@@ -155,4 +244,62 @@ async fn daemon_owns_the_runtime_socket_and_removes_it_after_a_graceful_shutdown
         .join("runtime/polybar-snapshot.json")
         .is_file());
     assert!(!socket_path.exists());
+}
+
+#[tokio::test]
+async fn scheduled_liveness_reconciliation_removes_a_definitively_missing_binding() {
+    let mut actor = Actor::new(Store::in_memory(0).unwrap(), "generation-a");
+    let at_zero = Timestamp {
+        monotonic_seconds: 0,
+        unix_ms: 0,
+    };
+    actor
+        .handle(
+            Command::Publisher(publisher(PublisherKind::Hello, 1, serde_json::json!({}))),
+            at_zero,
+        )
+        .unwrap();
+    actor
+        .handle(
+            Command::Liveness {
+                binding: binding(),
+                outcome: CollectorOutcome::Live(Location::new(3, "DP-1")),
+            },
+            Timestamp {
+                monotonic_seconds: 1,
+                unix_ms: 1_000,
+            },
+        )
+        .unwrap();
+    actor
+        .handle(
+            Command::Publisher(publisher(
+                PublisherKind::Inventory,
+                2,
+                serde_json::json!({
+                    "sessions": [{"id": "ses-root", "parent_id": null, "status": "idle"}],
+                    "pending_permissions": [],
+                    "pending_questions": [],
+                }),
+            )),
+            Timestamp {
+                monotonic_seconds: 1,
+                unix_ms: 1_000,
+            },
+        )
+        .unwrap();
+    assert_eq!(actor.list_priority(None, None).unwrap().len(), 1);
+
+    reconcile_liveness(
+        &mut actor,
+        AbsentLiveness,
+        Timestamp {
+            monotonic_seconds: 2,
+            unix_ms: 2_000,
+        },
+    )
+    .await
+    .unwrap();
+
+    assert!(actor.list_priority(None, None).unwrap().is_empty());
 }

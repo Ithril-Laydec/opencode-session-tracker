@@ -155,6 +155,14 @@ impl Actor {
             .map_err(Into::into)
     }
 
+    pub fn active_bindings(&self) -> Vec<BindingId> {
+        self.bindings
+            .iter()
+            .filter(|binding| self.reducer.state(binding) == Some(BindingState::Active))
+            .cloned()
+            .collect()
+    }
+
     fn handle_publisher(
         &mut self,
         message: PublisherEnvelope,
