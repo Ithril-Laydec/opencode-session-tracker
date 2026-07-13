@@ -1,7 +1,37 @@
 import { C } from "./ui"
-import { resolveFilterProject } from "./core"
+import {
+  buildVisualLines,
+  calculateScrollOffset,
+  clampCursor,
+  exitSearchMode,
+  filterRows,
+  findNextSessionLine,
+  findPrevSessionLine,
+  nextStatus,
+  resolveFilterProject,
+  sessionFromRpcRow,
+  sortSessionsForDisplay,
+  updateSearchQuery,
+} from "./core"
+import { detailCache, fetchSessionDetails } from "./details"
 import type { Session } from "./types"
-import { formatRow, renderHeader, separatorLine, statusBadge } from "./ui"
+import {
+  ansi,
+  formatDetailEmpty,
+  formatDetailLine,
+  formatPriorityRow,
+  formatRow,
+  renderConfirmation,
+  renderFooterCount,
+  renderHeader,
+  renderKeybindings,
+  renderPriorityModeHeader,
+  renderSearchInput,
+  scrollIndicatorAbove,
+  scrollIndicatorBelow,
+  separatorLine,
+  statusBadge,
+} from "./ui"
 import { DaemonUnavailableError, type ReconcilerRpcClient, type RpcSessionRow } from "./rpc"
 
 export function renderCliHelp(): string {
@@ -48,40 +78,21 @@ export interface CliDependencies {
   cwd: () => string
   stdout: (line: string) => void
   stderr: (line: string) => void
+  interactive?: InteractiveTerminal
+  onLaunch?: (info: LaunchInfo) => void
 }
 
-function formatTimestamp(unixMilliseconds: number): string {
-  return new Date(unixMilliseconds).toISOString().replace("T", " ").replace(/\.\d{3}Z$/, "")
+export interface InteractiveTerminal {
+  input: AsyncIterable<string>
+  rows: number
+  enter: () => void
+  exit: () => void
 }
 
-function sessionFromRpc(row: RpcSessionRow): Session {
-  return {
-    session_id: row.session_id,
-    project: row.project,
-    title: row.title,
-    status: row.status,
-    cost: row.cost,
-    created_at: formatTimestamp(row.created_at_unix_ms),
-    updated_at: formatTimestamp(row.updated_at_unix_ms),
-    priority: row.priority,
-    cwd: row.cwd,
-    branch: row.branch ?? undefined,
-    profile: row.profile,
-  }
-}
-
-function statusGroup(status: Session["status"]): number {
-  if (status === "open" || status === "reopen") return 0
-  if (status === "stash") return 1
-  return 2
-}
-
-function sortForListing(rows: Session[]): Session[] {
-  return [...rows].sort((first, second) => {
-    const groupDifference = statusGroup(first.status) - statusGroup(second.status)
-    if (groupDifference !== 0) return groupDifference
-    return Date.parse(second.updated_at) - Date.parse(first.updated_at)
-  })
+export interface LaunchInfo {
+  sessionId: string
+  cwd: string
+  profile: string
 }
 
 function renderList(rows: Session[], filterProject: string | null): string {
@@ -105,6 +116,406 @@ function renderList(rows: Session[], filterProject: string | null): string {
 
 function isHelp(args: string[]): boolean {
   return args.includes("--help") || args.includes("-h")
+}
+
+async function runInteractive(
+  dependencies: CliDependencies,
+  filterProject: string | null,
+): Promise<number> {
+  const terminal = dependencies.interactive
+  if (!terminal) throw new Error("interactive terminal is unavailable")
+  const activeTerminal = terminal
+  let rows = sortSessionsForDisplay(
+    (await dependencies.rpc.request<RpcSessionRow[]>("list", { project: filterProject })).map(sessionFromRpcRow),
+  )
+  if (rows.length === 0) {
+    dependencies.stdout(`${C.dim}No tracked sessions found.${C.reset}\n`)
+    if (filterProject) {
+      dependencies.stdout(`${C.dim}Try --all / -a to see sessions from all projects, or press 'a' in interactive mode.${C.reset}\n`)
+    }
+    return 0
+  }
+
+  let cursor = 0
+  let pending: LaunchInfo | undefined
+  let priorityMode = false
+  let priorityRows: Session[] = []
+  let currentFilter = filterProject
+  let searchMode = false
+  let searchQuery = ""
+  let renderScrollOffset = 0
+  let detailMode = false
+  let separatorCache: { stashIndex: number; closedIndex: number } | null = null
+
+  async function reload(): Promise<void> {
+    rows = sortSessionsForDisplay(
+      (await dependencies.rpc.request<RpcSessionRow[]>("list", { project: currentFilter })).map(sessionFromRpcRow),
+    )
+    const next = exitSearchMode({
+      cursor,
+      searchMode,
+      searchQuery,
+      currentFilter,
+      renderScrollOffset,
+      detailMode,
+      priorityMode,
+    })
+    cursor = clampCursor(next.cursor, rows.length - 1)
+    searchMode = next.searchMode
+    searchQuery = next.searchQuery
+    renderScrollOffset = 0
+    detailMode = next.detailMode
+    priorityMode = false
+    separatorCache = null
+  }
+
+  async function loadPriorityRows(): Promise<void> {
+    priorityRows = (await dependencies.rpc.request<RpcSessionRow[]>("list_priority", { project: null, cwd: null }))
+      .map(sessionFromRpcRow)
+    cursor = Math.max(0, Math.min(cursor, priorityRows.length - 1))
+  }
+
+  async function reloadPriorityRows(selectedSessionId: string): Promise<void> {
+    await loadPriorityRows()
+    const selectedIndex = priorityRows.findIndex((row) => row.session_id === selectedSessionId)
+    cursor = selectedIndex < 0 ? 0 : selectedIndex
+  }
+
+  function renderPriorityMode(): void {
+    const headerLines = 4
+    const footerLines = 1
+    const maximumVisible = activeTerminal.rows - headerLines - footerLines
+    cursor = clampCursor(cursor, priorityRows.length - 1)
+    renderScrollOffset = calculateScrollOffset(cursor, renderScrollOffset, maximumVisible)
+    const aboveCount = renderScrollOffset
+    const belowCount = Math.max(0, priorityRows.length - renderScrollOffset - maximumVisible)
+    const visibleRows = priorityRows.slice(renderScrollOffset, renderScrollOffset + maximumVisible)
+
+    let output = ansi.clearScreen
+    output += `${renderHeader(currentFilter)}\n`
+    output += `${renderKeybindings()}\n`
+    output += `${renderPriorityModeHeader()}\n\n`
+    if (aboveCount > 0) output += `${scrollIndicatorAbove(aboveCount)}\n`
+    for (let index = 0; index < visibleRows.length; index++) {
+      const absoluteIndex = renderScrollOffset + index
+      output += `${formatPriorityRow(visibleRows[index], absoluteIndex === cursor, absoluteIndex)}\n`
+    }
+    if (belowCount > 0) output += `${scrollIndicatorBelow(belowCount)}\n`
+    if (priorityRows.length === 0) output += `${C.dim}  No open sessions with terminal active.${C.reset}\n`
+    dependencies.stdout(output)
+  }
+
+  function render(): void {
+    if (priorityMode) {
+      renderPriorityMode()
+      return
+    }
+
+    const filteredRows = filterRows(rows, searchQuery)
+    const showSeparators = !searchMode || !searchQuery
+    const headerLines = searchMode ? 4 : 3
+    const footerLines = 2
+    const baseMaximumVisible = activeTerminal.rows - headerLines - footerLines
+    if (showSeparators && !separatorCache) {
+      const stashIndex = filteredRows.findIndex((row) => row.status === "stash")
+      const closedIndex = filteredRows.findIndex((row) => row.status === "closed")
+      separatorCache = { stashIndex, closedIndex }
+    }
+    const visualLines = buildVisualLines(
+      filteredRows,
+      showSeparators,
+      showSeparators ? separatorCache : null,
+      detailMode,
+      detailCache,
+    )
+    const cursorVisualIndex = visualLines.findIndex(
+      (line) => line.type === "session" && line.rowIndex === cursor,
+    )
+    let indicators = 0
+    let maximumVisible = baseMaximumVisible
+    for (let pass = 0; pass < 3; pass++) {
+      maximumVisible = baseMaximumVisible - indicators
+      renderScrollOffset = calculateScrollOffset(cursorVisualIndex, renderScrollOffset, maximumVisible)
+      const nextIndicators =
+        (renderScrollOffset > 0 ? 1 : 0) +
+        (visualLines.length - renderScrollOffset > maximumVisible ? 1 : 0)
+      if (nextIndicators === indicators) break
+      indicators = nextIndicators
+    }
+
+    const aboveCount = renderScrollOffset
+    const belowCount = Math.max(0, visualLines.length - renderScrollOffset - maximumVisible)
+    const visibleLines = visualLines.slice(renderScrollOffset, renderScrollOffset + maximumVisible)
+    let output = ansi.clearScreen
+    output += `${renderHeader(currentFilter)}\n`
+    output += `${renderKeybindings()}\n`
+    if (searchMode) output += `${renderSearchInput(searchQuery)}\n`
+    output += "\n"
+    if (aboveCount > 0) output += `${scrollIndicatorAbove(aboveCount)}\n`
+    for (const line of visibleLines) {
+      switch (line.type) {
+        case "separator":
+          output += `${separatorLine()}\n`
+          break
+        case "session":
+          output += `${formatRow(filteredRows[line.rowIndex], line.rowIndex === cursor, true)}\n`
+          break
+        case "detail":
+          output += `${formatDetailLine(line.detail, line.sessionRowIndex === cursor)}\n`
+          break
+        case "detail-empty":
+          output += `${formatDetailEmpty(line.sessionRowIndex === cursor)}\n`
+          break
+      }
+    }
+    if (belowCount > 0) output += `${scrollIndicatorBelow(belowCount)}\n`
+    output += `\n${renderFooterCount(rows.length, filteredRows.length, searchMode && searchQuery !== "")}`
+    dependencies.stdout(output)
+  }
+
+  activeTerminal.enter()
+  try {
+    render()
+    for await (const key of activeTerminal.input) {
+      if (pending) {
+        if (key === "y" || key === "Y" || key === "\r" || key === "\n") break
+        pending = undefined
+        render()
+        continue
+      }
+      if (searchMode) {
+        if (key === "\x1b") {
+          const next = exitSearchMode({
+            cursor,
+            searchMode,
+            searchQuery,
+            currentFilter,
+            renderScrollOffset,
+            detailMode,
+            priorityMode,
+          })
+          cursor = next.cursor
+          searchMode = next.searchMode
+          searchQuery = next.searchQuery
+          detailMode = next.detailMode
+          render()
+          continue
+        }
+        if (key === "\x7f" || key === "\b") {
+          if (searchQuery.length > 0) {
+            const nextQuery = searchQuery.slice(0, -1)
+            const next = updateSearchQuery({
+              cursor,
+              searchMode,
+              searchQuery,
+              currentFilter,
+              renderScrollOffset,
+              detailMode,
+              priorityMode,
+            }, nextQuery, filterRows(rows, nextQuery).length)
+            cursor = next.cursor
+            searchQuery = next.searchQuery
+            render()
+          }
+          continue
+        }
+        if (key.length === 1 && key >= " " && key <= "~") {
+          const nextQuery = searchQuery + key
+          const next = updateSearchQuery({
+            cursor,
+            searchMode,
+            searchQuery,
+            currentFilter,
+            renderScrollOffset,
+            detailMode,
+            priorityMode,
+          }, nextQuery, filterRows(rows, nextQuery).length)
+          cursor = next.cursor
+          searchQuery = next.searchQuery
+          render()
+          continue
+        }
+      }
+      if (key === "p") {
+        priorityMode = !priorityMode
+        cursor = 0
+        if (priorityMode) await loadPriorityRows()
+        render()
+        continue
+      }
+      if (priorityMode) {
+        if (key === "\x1b") {
+          priorityMode = false
+          cursor = 0
+          render()
+          continue
+        }
+        const selected = priorityRows[cursor]
+        if ((key === "\x1bj" || key === "\x1b\x1b[B") && selected) {
+          const priority = selected.priority ?? 0
+          if (priority > 0) {
+            await dependencies.rpc.request<RpcSessionRow>("set_priority", {
+              session_id: selected.session_id,
+              priority: priority - 1,
+            })
+          } else {
+            const below = priorityRows[cursor + 1]
+            if (below) {
+              await dependencies.rpc.request<RpcSessionRow>("set_priority", {
+                session_id: below.session_id,
+                priority: (below.priority ?? 0) + 1,
+              })
+            }
+          }
+          await reloadPriorityRows(selected.session_id)
+          render()
+          continue
+        }
+        if ((key === "\x1bk" || key === "\x1b\x1b[A") && selected) {
+          await dependencies.rpc.request<RpcSessionRow>("set_priority", {
+            session_id: selected.session_id,
+            priority: (selected.priority ?? 0) + 1,
+          })
+          await reloadPriorityRows(selected.session_id)
+          render()
+          continue
+        }
+        if (key === "\x1b[B" || key === "j") {
+          cursor = Math.min(cursor + 1, Math.max(0, priorityRows.length - 1))
+          render()
+          continue
+        }
+        if (key === "\x1b[A" || key === "k") {
+          cursor = Math.max(0, cursor - 1)
+          render()
+          continue
+        }
+        if (key === "g" || key === "\x1b[H") {
+          cursor = 0
+          render()
+          continue
+        }
+        if (key === "G" || key === "\x1b[F") {
+          cursor = Math.max(0, priorityRows.length - 1)
+          render()
+          continue
+        }
+        if (key === "r") {
+          await loadPriorityRows()
+          render()
+          continue
+        }
+        if (key === "\x03" || key === "q" || key === "Q") return 0
+        continue
+      }
+      if (key === "\t") {
+        const row = rows[cursor]
+        const status = nextStatus(row.status) as Session["status"]
+        await dependencies.rpc.request<RpcSessionRow>("set_status", { session_id: row.session_id, status })
+        row.status = status
+        render()
+        continue
+      }
+      if (key === "/") {
+        searchMode = true
+        searchQuery = ""
+        render()
+        continue
+      }
+      if (key === "\x1b[A" || key === "k" || key === "\x1b[B" || key === "j") {
+        const filteredRows = filterRows(rows, searchQuery)
+        const visualLines = buildVisualLines(
+          filteredRows,
+          !searchMode || !searchQuery,
+          separatorCache,
+          detailMode,
+          detailCache,
+        )
+        cursor = key === "\x1b[A" || key === "k"
+          ? findPrevSessionLine(visualLines, cursor)
+          : findNextSessionLine(visualLines, cursor, filteredRows.length - 1)
+        render()
+        continue
+      }
+      if (key === "g" || key === "\x1b[H") {
+        cursor = 0
+        render()
+        continue
+      }
+      if (key === "G" || key === "\x1b[F") {
+        cursor = filterRows(rows, searchQuery).length - 1
+        render()
+        continue
+      }
+      if (key === "\r" || key === "\n" || key === "o") {
+        const row = rows[cursor]
+        pending = {
+          sessionId: row.session_id,
+          cwd: key === "o" ? dependencies.cwd() : row.project,
+          profile: row.profile ?? "personal",
+        }
+        dependencies.stdout(
+          `${ansi.moveTo(activeTerminal.rows, 1)}${ansi.clearLine}${renderConfirmation(
+            row.title || "(untitled)",
+            pending.cwd,
+            key === "o",
+          )}`,
+        )
+        continue
+      }
+      if (key === "e") {
+        detailMode = !detailMode
+        if (detailMode) {
+          const uncached = filterRows(rows, searchQuery)
+            .filter((row) => !detailCache.has(row.session_id))
+            .map((row) => row.session_id)
+          await Promise.all(uncached.map(async (sessionId) => {
+            try {
+              await fetchSessionDetails(sessionId)
+            } catch {
+              detailCache.set(sessionId, [])
+            }
+          }))
+        }
+        render()
+        continue
+      }
+      if (key === "a") {
+        currentFilter = currentFilter ? null : dependencies.cwd()
+        await reload()
+        render()
+        continue
+      }
+      if (key === "r") {
+        await reload()
+        render()
+        continue
+      }
+      if (key === "\x03" || key === "q" || key === "Q") return 0
+    }
+  } finally {
+    activeTerminal.exit()
+  }
+
+  if (!pending) return 0
+  try {
+    const prepared = await dependencies.rpc.request<{ session_id: string; cwd: string; profile: string }>(
+      "prepare_launch",
+      { session_id: pending.sessionId, cwd: pending.cwd },
+    )
+    dependencies.onLaunch?.({
+      sessionId: prepared.session_id,
+      cwd: prepared.cwd,
+      profile: prepared.profile,
+    })
+    return 0
+  } catch (error) {
+    if (error instanceof DaemonUnavailableError) {
+      dependencies.stderr("sessions-track: reconciler daemon unavailable\n")
+      return 1
+    }
+    throw error
+  }
 }
 
 function commandFrom(args: string[]): string | undefined {
@@ -186,12 +597,20 @@ export async function runCli(args: string[], dependencies: CliDependencies): Pro
   }
 
   if (!nonInteractive) {
-    throw new Error("interactive daemon RPC mode is not implemented")
+    try {
+      return await runInteractive(dependencies, filterProject)
+    } catch (error) {
+      if (error instanceof DaemonUnavailableError) {
+        dependencies.stderr("sessions-track: reconciler daemon unavailable\n")
+        return 1
+      }
+      throw error
+    }
   }
 
   try {
     const rows = await dependencies.rpc.request<RpcSessionRow[]>("list", { project: filterProject })
-    dependencies.stdout(renderList(sortForListing(rows.map(sessionFromRpc)), filterProject))
+    dependencies.stdout(renderList(sortSessionsForDisplay(rows.map(sessionFromRpcRow)), filterProject))
     return 0
   } catch (error) {
     if (error instanceof DaemonUnavailableError) {

@@ -201,3 +201,141 @@ describe("sessions-track daemon status commands", () => {
     )
   })
 })
+
+async function* inputChunks(...chunks: string[]): AsyncGenerator<string> {
+  yield* chunks
+}
+
+describe("sessions-track interactive daemon flow", () => {
+  test("prepares the selected launch through RPC before handing its preserved profile to the wrapper", async () => {
+    const calls: Array<{ operation: string; args: Record<string, unknown> }> = []
+    const rpc: ReconcilerRpcClient = {
+      request: async <T>(operation: string, args: Record<string, unknown>) => {
+        calls.push({ operation, args })
+        if (operation === "list") return [row({ profile: "gen", project: "/project" })] as T
+        if (operation === "prepare_launch") {
+          return { session_id: "ses_first", cwd: "/current", profile: "gen" } as T
+        }
+        throw new Error(`unexpected operation: ${operation}`)
+      },
+    }
+    const launched: Array<{ sessionId: string; cwd: string; profile: string }> = []
+    const lifecycle: string[] = []
+
+    const code = await runCli([], {
+      rpc,
+      cwd: () => "/current",
+      stdout: () => {},
+      stderr: () => {},
+      interactive: {
+        input: inputChunks("o", "y"),
+        rows: 24,
+        enter: () => lifecycle.push("enter"),
+        exit: () => lifecycle.push("exit"),
+      },
+      onLaunch: (info) => launched.push(info),
+    })
+
+    expect(code).toBe(0)
+    expect(calls).toEqual([
+      { operation: "list", args: { project: "/current" } },
+      { operation: "prepare_launch", args: { session_id: "ses_first", cwd: "/current" } },
+    ])
+    expect(launched).toEqual([{ sessionId: "ses_first", cwd: "/current", profile: "gen" }])
+    expect(lifecycle).toEqual(["enter", "exit"])
+  })
+
+  test("writes a Tab status change through RPC and keeps the TUI lifecycle balanced", async () => {
+    const calls: Array<{ operation: string; args: Record<string, unknown> }> = []
+    const rpc: ReconcilerRpcClient = {
+      request: async <T>(operation: string, args: Record<string, unknown>) => {
+        calls.push({ operation, args })
+        if (operation === "list") return [row({ status: "open" })] as T
+        if (operation === "set_status") return row({ status: "stash" }) as T
+        throw new Error(`unexpected operation: ${operation}`)
+      },
+    }
+    const lifecycle: string[] = []
+
+    const code = await runCli([], {
+      rpc,
+      cwd: () => "/current",
+      stdout: () => {},
+      stderr: () => {},
+      interactive: {
+        input: inputChunks("\t", "q"),
+        rows: 24,
+        enter: () => lifecycle.push("enter"),
+        exit: () => lifecycle.push("exit"),
+      },
+    })
+
+    expect(code).toBe(0)
+    expect(calls).toEqual([
+      { operation: "list", args: { project: "/current" } },
+      { operation: "set_status", args: { session_id: "ses_first", status: "stash" } },
+    ])
+    expect(lifecycle).toEqual(["enter", "exit"])
+  })
+
+  test("loads live priority rows and sends the preserved Alt-k priority increment through RPC", async () => {
+    const calls: Array<{ operation: string; args: Record<string, unknown> }> = []
+    const rpc: ReconcilerRpcClient = {
+      request: async <T>(operation: string, args: Record<string, unknown>) => {
+        calls.push({ operation, args })
+        if (operation === "list") return [row()] as T
+        if (operation === "list_priority") return [row({ priority: 2 })] as T
+        if (operation === "set_priority") return row({ priority: 3 }) as T
+        throw new Error(`unexpected operation: ${operation}`)
+      },
+    }
+
+    const code = await runCli([], {
+      rpc,
+      cwd: () => "/current",
+      stdout: () => {},
+      stderr: () => {},
+      interactive: {
+        input: inputChunks("p", "\x1bk", "q"),
+        rows: 24,
+        enter: () => {},
+        exit: () => {},
+      },
+    })
+
+    expect(code).toBe(0)
+    expect(calls).toEqual([
+      { operation: "list", args: { project: "/current" } },
+      { operation: "list_priority", args: { project: null, cwd: null } },
+      { operation: "set_priority", args: { session_id: "ses_first", priority: 3 } },
+      { operation: "list_priority", args: { project: null, cwd: null } },
+    ])
+  })
+
+  test("renders the current interactive header, cost column, keybindings, and footer from fake RPC rows", async () => {
+    const rpc = new FakeRpc([row({ project: "/current", title: "Interactive session", cost: 1.25 })])
+    const stdout: string[] = []
+
+    const code = await runCli([], {
+      rpc,
+      cwd: () => "/current",
+      stdout: (line) => stdout.push(line),
+      stderr: () => {},
+      interactive: {
+        input: inputChunks("q"),
+        rows: 24,
+        enter: () => {},
+        exit: () => {},
+      },
+    })
+
+    const output = stripAnsi(stdout.join(""))
+    expect(code).toBe(0)
+    expect(stdout.join("")).toStartWith("\x1b[2J\x1b[H")
+    expect(output).toContain("Sessions for /current")
+    expect(output).toContain("Interactive session")
+    expect(output).toContain("$1.25")
+    expect(output).toContain("Tab toggle status")
+    expect(output).toContain("1 session")
+  })
+})
