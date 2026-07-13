@@ -5,7 +5,7 @@ use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use crate::{
     domain::{BindingId, BindingState, Location, PublisherSource},
     migration::migrate,
-    rpc::{EffectiveState, IntentStatus, SessionRow},
+    rpc::{EffectiveState, IntentStatus, RestoreCandidate, SessionRow},
 };
 
 pub type StoreResult<T> = Result<T, StoreError>;
@@ -545,6 +545,42 @@ impl Store {
                 })
             })
             .map_err(Into::into)
+    }
+
+    pub fn restore_candidates(&self) -> StoreResult<Vec<RestoreCandidate>> {
+        let mut statement = self.connection.prepare(
+            "SELECT intent.session_id, COALESCE(intent.cwd, ''), intent.profile, intent.title,
+                    intent.preferred_restore_workspace, intent.preferred_restore_monitor
+             FROM intent_session AS intent
+             JOIN binding ON binding.session_id = intent.session_id
+             WHERE binding.state = 'dead'
+               AND binding.restore_eligible = 1
+               AND intent.restore_eligible = 1
+               AND intent.status IN ('open', 'reopen')
+               AND binding.binding_id = (
+                   SELECT MAX(candidate.binding_id) FROM binding AS candidate
+                   WHERE candidate.session_id = intent.session_id AND candidate.state = 'dead'
+               )
+               AND NOT EXISTS (
+                   SELECT 1 FROM binding AS active
+                   WHERE active.session_id = intent.session_id AND active.state = 'active'
+               )
+             ORDER BY intent.session_id ASC",
+        )?;
+        let candidates = statement
+            .query_map([], |row| {
+                Ok(RestoreCandidate {
+                    session_id: row.get(0)?,
+                    cwd: row.get(1)?,
+                    profile: row.get(2)?,
+                    title: row.get(3)?,
+                    preferred_restore_workspace: row.get(4)?,
+                    preferred_restore_monitor: row.get(5)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(Into::into);
+        candidates
     }
 
     pub fn list_priority(

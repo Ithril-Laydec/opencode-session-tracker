@@ -211,6 +211,10 @@ impl Actor {
         self.store.list_priority(project, cwd).map_err(Into::into)
     }
 
+    pub fn restore_candidates(&self) -> Result<Vec<crate::rpc::RestoreCandidate>, ActorError> {
+        self.store.restore_candidates().map_err(Into::into)
+    }
+
     pub fn persisted_revision(&self) -> Result<u64, ActorError> {
         self.store
             .projection_state()
@@ -499,4 +503,310 @@ fn canonical_slot_hash(slots: &BTreeMap<String, Slot>) -> String {
         material.push(';');
     }
     format!("{:x}", Sha256::digest(material.as_bytes()))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        collections::{BTreeMap, VecDeque},
+        fs,
+        path::PathBuf,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    use rusqlite::{params, Connection};
+    use serde_json::json;
+
+    use super::{Actor, Command, Timestamp};
+    use crate::{
+        collectors::CollectorOutcome,
+        domain::{BindingId, Color, Location, ProcessIdentity},
+        import::{
+            import_cutover_backfill, ImportOutcome, OpenCodePageReader, OpenCodeSession,
+            OpenCodeSessionPage, OpenCodeSourceError,
+        },
+        ipc::{ProcessDto, PublisherEnvelope, PublisherIdentity, PublisherKind},
+        rpc::RestoreCandidate,
+        snapshot::Slot,
+        store::Store,
+    };
+
+    const REQUEST_ID: &str = "550e8400-e29b-41d4-a716-446655440000";
+    const PUBLISHER_ID: &str = "550e8400-e29b-41d4-a716-446655440001";
+    const PUBLISHER_GENERATION: &str = "550e8400-e29b-41d4-a716-446655440002";
+    const BOOT_ID: &str = "550e8400-e29b-41d4-a716-446655440003";
+    const HISTORY_PARENT: &str = "ses-history-parent";
+    const HISTORY_CHILD: &str = "ses-history-child";
+
+    static NEXT_LEGACY_DB: AtomicUsize = AtomicUsize::new(0);
+
+    struct FakePageReader {
+        pages: VecDeque<OpenCodeSessionPage>,
+    }
+
+    impl OpenCodePageReader for FakePageReader {
+        fn read_page(
+            &mut self,
+            _after: Option<&crate::import::OpenCodePageCursor>,
+        ) -> Result<OpenCodeSessionPage, OpenCodeSourceError> {
+            Ok(self.pages.pop_front().expect("fake source has one page"))
+        }
+    }
+
+    fn time(monotonic_seconds: u64) -> Timestamp {
+        Timestamp {
+            monotonic_seconds,
+            unix_ms: monotonic_seconds as i64 * 1_000,
+        }
+    }
+
+    fn binding() -> BindingId {
+        BindingId::new(
+            HISTORY_PARENT,
+            ProcessIdentity::new(BOOT_ID, 10, 100),
+            ProcessIdentity::new(BOOT_ID, 20, 200),
+        )
+    }
+
+    fn publisher(
+        kind: PublisherKind,
+        sequence: u64,
+        payload: serde_json::Value,
+    ) -> PublisherEnvelope {
+        PublisherEnvelope {
+            version: 1,
+            kind,
+            request_id: REQUEST_ID.into(),
+            publisher: PublisherIdentity {
+                id: PUBLISHER_ID.into(),
+                generation: PUBLISHER_GENERATION.into(),
+                seq: sequence,
+            },
+            opencode: ProcessDto {
+                boot_id: BOOT_ID.into(),
+                pid: 10,
+                starttime_ticks: 100,
+            },
+            kitty: Some(ProcessDto {
+                boot_id: BOOT_ID.into(),
+                pid: 20,
+                starttime_ticks: 200,
+            }),
+            session_id: HISTORY_PARENT.into(),
+            profile: "personal".into(),
+            cwd: "/metadata/parent".into(),
+            payload,
+        }
+    }
+
+    fn legacy_path() -> PathBuf {
+        let number = NEXT_LEGACY_DB.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "session-reconciler-historical-actor-{}-{number}.db",
+            std::process::id()
+        ))
+    }
+
+    fn create_legacy_cutoff(path: &PathBuf) {
+        let db = Connection::open(path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE session_status(
+                session_id TEXT PRIMARY KEY, project TEXT, title TEXT, status TEXT, cost,
+                priority INTEGER, terminal_open INTEGER, kitty_pid INTEGER, i3_mark TEXT,
+                workspace_i3 INTEGER, cwd TEXT, branch TEXT, profile TEXT, last_idle_at TEXT,
+                created_at TEXT NOT NULL
+            );",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO session_status VALUES (
+                'ses-legacy', '/legacy', 'Legacy', 'open', 0, 0, 1, 10, 'old-mark',
+                3, '/legacy', NULL, 'personal', 'historical-only', '2024-01-01T00:00:00Z'
+            )",
+            [],
+        )
+        .unwrap();
+    }
+
+    fn historical_session(
+        id: &str,
+        parent_id: Option<&str>,
+        created_unix_ms: i64,
+    ) -> OpenCodeSession {
+        OpenCodeSession {
+            id: id.into(),
+            parent_id: parent_id.map(str::to_owned),
+            directory: Some(format!("/metadata/{id}")),
+            title: format!("Historical {id}"),
+            cost: 42.0,
+            time_created: Some(created_unix_ms),
+            time_updated: Some(created_unix_ms + 9_999_999),
+        }
+    }
+
+    #[test]
+    fn historical_parent_and_child_remain_inert_until_a_new_live_binding_and_inventory_arrive() {
+        let legacy_path = legacy_path();
+        create_legacy_cutoff(&legacy_path);
+        let cutoff_unix_ms = 1_704_067_200_000;
+        let mut reader = FakePageReader {
+            pages: VecDeque::from([OpenCodeSessionPage {
+                sessions: vec![
+                    historical_session(HISTORY_PARENT, None, cutoff_unix_ms),
+                    historical_session(HISTORY_CHILD, Some(HISTORY_PARENT), cutoff_unix_ms + 1),
+                ],
+                next_cursor: None,
+            }]),
+        };
+        let mut store = Store::in_memory(0).unwrap();
+
+        assert_eq!(
+            import_cutover_backfill(&mut store, &legacy_path, &mut reader, 1).unwrap(),
+            ImportOutcome::Imported
+        );
+        assert_eq!(
+            store
+                .test_connection()
+                .query_row(
+                    "SELECT COUNT(*) FROM binding WHERE session_id IN (?1, ?2)",
+                    params![HISTORY_PARENT, HISTORY_CHILD],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            store
+                .test_connection()
+                .query_row(
+                    "SELECT COUNT(*) FROM semantic_item WHERE session_id IN (?1, ?2)",
+                    params![HISTORY_PARENT, HISTORY_CHILD],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            store
+                .test_connection()
+                .query_row(
+                    "SELECT parent_session_id, source_created_unix_ms, source_updated_unix_ms,
+                            restore_eligible
+                     FROM intent_session WHERE session_id = ?1",
+                    [HISTORY_CHILD],
+                    |row| {
+                        Ok((
+                            row.get::<_, Option<String>>(0)?,
+                            row.get::<_, Option<i64>>(1)?,
+                            row.get::<_, Option<i64>>(2)?,
+                            row.get::<_, i64>(3)?,
+                        ))
+                    },
+                )
+                .unwrap(),
+            (
+                Some(HISTORY_PARENT.into()),
+                Some(cutoff_unix_ms + 1),
+                Some(cutoff_unix_ms + 10_000_000),
+                0,
+            )
+        );
+
+        let mut actor = Actor::restore(store, "generation-a").unwrap();
+        actor.handle(Command::Tick, time(9_999_999)).unwrap();
+
+        assert!(actor.active_bindings().is_empty());
+        assert!(actor.liveness_candidates().is_empty());
+        assert!(actor.list_priority(None, None).unwrap().is_empty());
+        assert!(actor.restore_candidates().unwrap().is_empty());
+        assert!(actor.projection(time(9_999_999)).unwrap().slots.is_empty());
+
+        actor
+            .handle(
+                Command::Publisher(publisher(PublisherKind::Hello, 1, json!({}))),
+                time(10_000_000),
+            )
+            .unwrap();
+        actor
+            .handle(
+                Command::Liveness {
+                    binding: binding(),
+                    outcome: CollectorOutcome::Live(Location::new(14, "DP-1")),
+                },
+                time(10_000_001),
+            )
+            .unwrap();
+        actor
+            .handle(
+                Command::Publisher(publisher(
+                    PublisherKind::Inventory,
+                    2,
+                    json!({
+                        "sessions": [{
+                            "id": HISTORY_PARENT,
+                            "parent_id": null,
+                            "status": "idle",
+                            "title": "Validated live parent",
+                            "project": "/live/project",
+                            "cwd": "/live/project",
+                        }],
+                        "pending_permissions": [],
+                        "pending_questions": [],
+                    }),
+                )),
+                time(10_000_001),
+            )
+            .unwrap();
+
+        assert_eq!(
+            actor
+                .active_bindings()
+                .iter()
+                .map(|binding| binding.session_id.as_str())
+                .collect::<Vec<_>>(),
+            vec![HISTORY_PARENT]
+        );
+        assert_eq!(
+            actor
+                .list_priority(None, None)
+                .unwrap()
+                .iter()
+                .map(|row| row.session_id.as_str())
+                .collect::<Vec<_>>(),
+            vec![HISTORY_PARENT]
+        );
+        assert_eq!(
+            actor.projection(time(10_000_001)).unwrap().slots,
+            BTreeMap::from([(
+                "4".into(),
+                Slot {
+                    color: Color::Idle,
+                    degraded: false,
+                },
+            )])
+        );
+
+        actor
+            .handle(
+                Command::Liveness {
+                    binding: binding(),
+                    outcome: CollectorOutcome::Absent,
+                },
+                time(10_000_002),
+            )
+            .unwrap();
+        assert_eq!(
+            actor.restore_candidates().unwrap(),
+            vec![RestoreCandidate {
+                session_id: HISTORY_PARENT.into(),
+                cwd: "/live/project".into(),
+                profile: "personal".into(),
+                title: "Validated live parent".into(),
+                preferred_restore_workspace: Some(14),
+                preferred_restore_monitor: Some("DP-1".into()),
+            }]
+        );
+
+        fs::remove_file(legacy_path).unwrap();
+    }
 }
