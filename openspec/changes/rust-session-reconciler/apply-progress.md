@@ -121,8 +121,9 @@ publisher messages to its bounded queue.
   reconciliation before the next projection; N6 owns publisher inventory emission.
 - Managed runtime lifecycle: initial/final complete projection, SIGTERM/SIGINT
   shutdown, nonblocking publisher bridge, socket cleanup, and `spawn_blocking`
-  Linux `/proc`/xdotool/i3 liveness collection. Tests use fakes; no desktop
-  command was executed.
+  Linux `/proc`/xdotool/i3 liveness collection. Startup recovers only a stale
+  refused runtime socket and preserves a socket with an active listener. Tests
+  use fakes; no desktop command was executed.
 
 ### Files
 
@@ -140,14 +141,14 @@ publisher messages to its bounded queue.
 
 | Task | Test File | Layer | Safety Net | RED | GREEN | TRIANGULATE | REFACTOR |
 |---|---|---|---|---|---|---|---|
-| 2.3 / N5 | `tests/{snapshot,config,actor,service,ipc}.rs` | Integration (temp SQLite, sockets, files, fake liveness) | ✅ recovered `cargo test --locked`: 54/54 before N5 | ✅ Snapshot writer, startup UUID, durable actor query/revision, lifecycle/daemon, IPC handoff, environment paths, and scheduled liveness each failed first on absent symbols/APIs. | ✅ Targeted test suites pass; final full suite is 67/67. | ✅ Exact snapshot replacement; two UUIDs; durable/live-loss and timestamp/material revision branches; graceful shutdown/channel-close and daemon socket cleanup; normal 1s/2s cadence plus overdue full reconciliation. | ✅ `cargo fmt`, full tests, and `cargo clippy -- -D warnings` remain green; simplified runtime boolean/default clock after Clippy feedback. |
+| 2.3 / N5 | `tests/{snapshot,config,actor,service,ipc}.rs` | Integration (temp SQLite, sockets, files, fake liveness) | ✅ recovered `cargo test --locked`: 54/54 before N5 | ✅ Snapshot writer, startup UUID, durable actor query/revision, lifecycle/daemon, IPC handoff, environment paths, scheduled liveness, and stale-socket recovery each failed first on absent symbols/APIs. | ✅ Targeted test suites pass; final full suite is 69/69. | ✅ Exact snapshot replacement; two UUIDs; durable/live-loss and timestamp/material revision branches; graceful shutdown/channel-close and daemon socket cleanup; normal 1s/2s cadence plus overdue full reconciliation; stale versus active socket recovery. | ✅ `cargo fmt`, full tests, and `cargo clippy -- -D warnings` remain green; simplified runtime boolean/default clock after Clippy feedback. |
 
 ### Verification
 
 - `cargo metadata --locked --no-deps` — passed.
 - `cargo check --locked` — passed.
 - Targeted RED/GREEN suites: `cargo test --locked --test {snapshot,config,actor,service,ipc}` — passed.
-- `cargo test --locked` — **67 passed**, 0 failed; 0 doc tests.
+- `cargo test --locked` — **69 passed**, 0 failed; 0 doc tests.
 - `cargo fmt --check` and `cargo clippy --locked -- -D warnings` — passed.
 - No live i3, Kitty, Polybar, restore, workspace, or daemon command was executed.
 
@@ -163,6 +164,7 @@ publisher messages to its bounded queue.
 8. `2f0a40d` — `feat(reconciler): start managed daemon service` (217 changed lines).
 9. `5eb0cd4` — `feat(reconciler): reconcile liveness on schedule` (288 changed lines).
 10. `5c780a0` — `refactor(reconciler): simplify service runtime checks` (8 changed lines).
+11. `190d609` — `fix(reconciler): recover only stale runtime sockets` (55 changed lines).
 
 ### Remaining Next Unit
 
