@@ -1006,3 +1006,66 @@ transaction, and is a no-op only after that completion marker commits.
 ### Remaining Next Unit
 
 - [ ] 5.5 **N8d:** Historical-only actor/projection safety. P5 remains blocked.
+
+## N8d: Historical-Only Actor and Projection Safety
+
+**Status:** Task 5.5 / N8d is complete. Historical OpenCode metadata, parent
+relationships, and persisted source timestamps remain intent/display history only;
+they cannot create live state or become restore- or Polybar-visible without the
+existing independent validation flow.
+
+### Scope Delivered
+
+- Added a store-backed `restore_candidates` query and actor wrapper. Candidates
+  require a latest dead, restore-eligible binding plus restore-eligible
+  open/reopen intent, and are excluded when a live replacement exists.
+- Added a hermetic actor/store/projection fake that imports a historical parent
+  and child through the real cutover importer. It directly proves both rows have
+  no `binding` or `semantic_item`, while the child retains its historical parent
+  relationship and source timestamps only.
+- The fake advances actor time far beyond the imported timestamps and proves no
+  active binding, liveness candidate, priority row, restore candidate, or
+  snapshot slot is synthesized. Only a later `hello`, independently successful
+  collector validation, and accepted inventory promote the historical parent via
+  the normal live flow; the historical child stays absent from the live list.
+- An unclean loss after that later validated flow yields the expected restore
+  candidate, proving the empty historical result is not a hard-coded query
+  outcome.
+- N8d performs no N8e deletion, parent-dotfiles, gitlink/P5, or live cutover
+  work.
+
+### Files
+
+| File | Action | Purpose |
+|---|---|---|
+| `src/actor.rs` | Modified | Exposes restore candidates and adds the hermetic historical parent/child actor/projection test. |
+| `src/store.rs` | Modified | Selects only uncleanly lost, restore-eligible intents with no active replacement. |
+| `openspec/changes/rust-session-reconciler/tasks.md` | Modified | Marks N8d/task 5.5 complete. |
+| `openspec/changes/rust-session-reconciler/apply-progress.md` | Modified | Records cumulative N8d evidence. |
+
+### TDD Cycle Evidence
+
+| Task | Test File | Layer | Safety Net | RED | GREEN | TRIANGULATE | REFACTOR |
+|---|---|---|---|---|---|---|---|
+| 5.5 / N8d | `src/actor.rs` | Hermetic actor/store/projection integration (fake page reader + temp legacy SQLite) | ✅ `cargo test --locked --test actor`: 10/10 before N8d | ✅ Written first — targeted compile failed with `E0599` because `Actor::restore_candidates` did not exist. | ✅ Targeted historical safety test passed 1/1 after the minimum store query and actor wrapper. | ✅ Historical parent and child with retained metadata/timestamps stay inert after a far-future tick; later validated `hello` + live collector result + inventory promotes only the parent; a later unclean loss creates exactly one restore candidate. | ✅ `cargo fmt` followed by the targeted test stayed green; the query excludes active replacements and uses the latest dead binding deterministically. |
+
+### Verification
+
+- `cargo test --locked --lib actor::tests::historical_parent_and_child_remain_inert_until_a_new_live_binding_and_inventory_arrive` — **1 passed**, 0 failed.
+- `cargo test --locked` — **99 passed**, 0 failed; 0 doc tests.
+- `cargo fmt --check` — passed.
+- `cargo clippy --locked -- -D warnings` — passed.
+- `git diff --check` — passed before the implementation commit.
+- No live OpenCode database, daemon, systemd, i3, Kitty, Polybar, restore,
+  workspace, parent-dotfiles, or cutover command was accessed or run.
+
+### Commit Boundary
+
+1. `6dcf0d4` — `feat(reconciler): keep historical rows inert` (347 changed
+   lines; below the 800-line hard limit).
+2. This OpenSpec task/progress update is a separate local documentation commit.
+
+### Remaining Next Unit
+
+- [ ] 5.6 **N8e:** Legacy writer/package removal only. P5 remains blocked until
+  N8e is green; no parent or P5 work started.
