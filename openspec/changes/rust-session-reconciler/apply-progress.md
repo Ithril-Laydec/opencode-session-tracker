@@ -453,3 +453,61 @@ thin daemon-RPC consumer and no longer opens either tracker database.
 ### Remaining Next Unit
 
 - [ ] 4.2 **P2:** Parent Polybar snapshot-reader cutover only.
+
+## P2: Parent Polybar Snapshot Reader
+
+**Status:** Task 4.2 / P2 is complete. Polybar consumes only the reconciler's
+complete atomic snapshot; it neither reads SQLite nor waits for a trigger.
+
+### Scope Delivered
+
+- Replaced the legacy database query with a fail-closed schema-v1 reader for
+  `$XDG_RUNTIME_DIR/opencode-session-reconciler/polybar-snapshot.json`. It
+  validates the complete document shape, UUID generation, revision, slots 1–10,
+  colors, boolean degradation, and local wall-clock freshness (3 seconds old /
+  1 second future); every missing, unreadable, malformed, partial, stale, or
+  unknown-schema input renders `{}` with no retained state.
+- Design 9 now renders only snapshot slots: permission, idle, busy, and neutral
+  unknown have their own colors; degraded slots append `•` while retaining the
+  supplied color. Focus underlines and workspace-to-slot mapping are unchanged.
+- Replaced the inotify/trigger path and persistent debug log with an atomic
+  render lock, retained workspace subscriptions, and a one-second snapshot poll.
+  `config.ini` already runs the design script as a tail module, so no config
+  change was required.
+- Replaced SQLite fixtures with hermetic snapshot fixtures, mocked wall clocks,
+  and mocked `i3-msg`; no Polybar, i3, Kitty, restore, or daemon process ran.
+
+### Files
+
+| File | Action | Purpose |
+|---|---|---|
+| parent `system/polybar/polybar-session-states.sh` | Modified | Strict, stateless schema-v1 snapshot parser. |
+| parent `system/polybar/polybar-workspaces-designs.sh` | Modified | Snapshot colors, degradation marker, serialized render, and 1s poll. |
+| parent `system/polybar/tests/{polybar-session-states,polybar-workspaces-render,polybar-event-loop}.bats` | Replaced | Fixture, fake-time, and mocked-i3 reader/render/poll tests. |
+| parent `system/polybar/tests/fixtures/polybar-snapshots/*.json` | Added | Valid, replacement, stale, future, malformed, partial, and unknown-schema inputs. |
+| `tasks.md` | Updated | Marks P2/task 4.2 complete. |
+| `apply-progress.md` | Updated | Records cumulative P2 evidence. |
+
+### TDD Cycle Evidence
+
+| Task | Test File | Layer | Safety Net | RED | GREEN | TRIANGULATE | REFACTOR |
+|---|---|---|---|---|---|---|---|
+| 4.2 / P2 | `system/polybar/tests/{polybar-session-states,polybar-workspaces-render,polybar-event-loop}.bats` | Hermetic BATS (fixture files, fake wall clock, mocked `i3-msg`) | Legacy focused tests initially returned `{}` for valid snapshots and retained the obsolete trigger path. | ✅ Written first — valid snapshot, SQLite-free reader, generation replacement, freshness/schema rejection, color/degradation, and 1s poll assertions failed against the legacy reader. | ✅ Passed — targeted and recursive Polybar BATS suites pass 10/10 after the strict parser and poller. | ✅ Missing/unreadable, malformed/partial/unknown schema, stale/future, full replacement generation, all four colors, degraded marker, focus underline, no SQLite call, and no trigger path cover separate branches. | ✅ Removed legacy SQLite/`oc-env`/trigger/debug dependencies; added serialized output locking; Bash syntax and BATS remain green. |
+
+### Verification
+
+- `bash -n system/polybar/polybar-session-states.sh` — passed.
+- `bash -n system/polybar/polybar-workspaces-designs.sh` — passed.
+- `bats --jobs $(nproc) system/polybar/tests/polybar-session-states.bats system/polybar/tests/polybar-workspaces-render.bats system/polybar/tests/polybar-event-loop.bats` — **10 passed**, 0 failed.
+- `bats --jobs $(nproc) --recursive system/polybar/tests` — **10 passed**, 0 failed.
+- No live Polybar, i3, Kitty, restore, workspace, or daemon command was run.
+
+### P2 Commit Boundary
+
+1. Parent `0e03c8a` — `feat(polybar): read reconciler snapshots` (398 changed lines; parser, fixtures, and reader tests).
+2. Parent `2690187` — `feat(polybar): render reconciler snapshot state` (509 changed lines; rendering/polling and mocked desktop tests).
+
+### Remaining Next Unit
+
+- [ ] 4.3 **P3:** Parent i3 RPC consumers only; P2 makes no i3, service,
+  legacy-module-removal, gitlink, or runtime cutover changes.
