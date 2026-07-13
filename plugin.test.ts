@@ -607,75 +607,6 @@ describe.skip("findWorkspaceAncestor — finds workspace by X11 window id", () =
   })
 })
 
-// ── cleanupOnExit: process exit handler ──────────────────────────
-
-describe.skip("cleanupOnExit — terminal_open=0 on process exit", () => {
-  test("Test 1: sets terminal_open=0 for the given kitty_pid", () => {
-    const db = freshViewDb()
-    db.run(
-      `INSERT INTO session_status (session_id, project, terminal_open, kitty_pid)
-       VALUES ('ses-exit-1', '/test', 1, 111)`,
-    )
-
-    cleanupOnExit(db, 111)
-
-    const row = db
-      .query("SELECT terminal_open FROM session_status WHERE session_id='ses-exit-1'")
-      .get() as { terminal_open: number }
-    expect(row.terminal_open).toBe(0)
-  })
-
-  test("Test 2: sets terminal_open=0 for ALL sessions of the same kitty_pid", () => {
-    const db = freshViewDb()
-    db.run(
-      `INSERT INTO session_status (session_id, project, terminal_open, kitty_pid)
-       VALUES ('ses-exit-2a', '/test', 1, 222)`,
-    )
-    db.run(
-      `INSERT INTO session_status (session_id, project, terminal_open, kitty_pid)
-       VALUES ('ses-exit-2b', '/test', 1, 222)`,
-    )
-
-    cleanupOnExit(db, 222)
-
-    const rows = db
-      .query("SELECT terminal_open FROM session_status WHERE kitty_pid=222")
-      .all() as { terminal_open: number }[]
-    expect(rows.every((r) => r.terminal_open === 0)).toBe(true)
-  })
-
-  test("Test 3: does NOT affect sessions of a different kitty_pid", () => {
-    const db = freshViewDb()
-    db.run(
-      `INSERT INTO session_status (session_id, project, terminal_open, kitty_pid)
-       VALUES ('ses-exit-3a', '/test', 1, 111)`,
-    )
-    db.run(
-      `INSERT INTO session_status (session_id, project, terminal_open, kitty_pid)
-       VALUES ('ses-exit-3b', '/test', 1, 222)`,
-    )
-
-    cleanupOnExit(db, 111)
-
-    const rowA = db
-      .query("SELECT terminal_open FROM session_status WHERE session_id='ses-exit-3a'")
-      .get() as { terminal_open: number }
-    const rowB = db
-      .query("SELECT terminal_open FROM session_status WHERE session_id='ses-exit-3b'")
-      .get() as { terminal_open: number }
-    expect(rowA.terminal_open).toBe(0)
-    expect(rowB.terminal_open).toBe(1)
-  })
-
-  test("Test 4: does not throw when DB is closed", () => {
-    const db = new Database(":memory:")
-    runMigrations(db)
-    db.close()
-
-    expect(() => cleanupOnExit(db, 999)).not.toThrow()
-  })
-})
-
 // ── captureContext: workspace_i3 from session window, not focused ─
 
 /**
@@ -860,26 +791,6 @@ describe.skip("captureContext — workspace_i3 from session window (not focused)
       .get() as { workspace_i3: number | null }
     // No kitty pid → can't determine workspace → must not write a wrong value
     expect(row.workspace_i3).toBeNull()
-  })
-})
-
-// ── resolveProfile: pure env resolver ────────────────────────
-
-describe.skip("resolveProfile — reads OC_PROFILE from env", () => {
-  test("undefined OC_PROFILE → 'personal'", () => {
-    expect(resolveProfile({})).toBe("personal")
-  })
-
-  test("empty string OC_PROFILE → 'personal'", () => {
-    expect(resolveProfile({ OC_PROFILE: "" })).toBe("personal")
-  })
-
-  test("'work' → 'work'", () => {
-    expect(resolveProfile({ OC_PROFILE: "work" })).toBe("work")
-  })
-
-  test("'personal' → 'personal'", () => {
-    expect(resolveProfile({ OC_PROFILE: "personal" })).toBe("personal")
   })
 })
 
