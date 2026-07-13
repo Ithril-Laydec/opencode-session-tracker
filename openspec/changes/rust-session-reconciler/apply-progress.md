@@ -79,3 +79,90 @@
 The verification gates found missing uniqueness, ownership, and delayed-activation invariants; this corrective N1 commit restores them without starting N2. The N1 plan was 220 lines; the actual cumulative delta is 875 changed lines (874 additions, 1 deletion), and the user explicitly approved the exception beyond 800 lines for this required repair.
 
 N3's initial 678 changed lines omitted movement persistence. This 282-line corrective commit brings cumulative N3 review size to 960 changed lines; the user explicitly approved this separate small `size:exception` beyond 800. It repairs the verified gap without starting N4 or an actor loop.
+
+## N5: Actor, Snapshot, and Managed Runtime
+
+**Status:** N5 / task 2.3 is complete. The actor is the sole owner of durable
+binding, inventory, liveness, and projection transitions; IPC only hands parsed
+publisher messages to its bounded queue.
+
+### Disk-Full Recovery
+
+- Before changing the interrupted tree, a forensic copy was written to
+  `/tmp/opencode/session-tracker-n5-recovery/`: `git-diff.binary`, staged diff,
+  complete `git status`, the affected-file manifest, and preserving-path copies
+  of all 14 modified or untracked files. The copy was verified before recovery;
+  it is intentionally outside Git.
+- The zero-byte tracked `src/actor.rs` and `tests/service.rs` were restored only
+  from `HEAD`; the empty untracked `tests/snapshot.rs` was preserved, then safely
+  removed. No worktree-wide reset/clean or stash mutation occurred.
+- The remaining ten partial files were inspected individually. The partial
+  integration had a compile error (`Snapshot` used with `?`), incomplete durable
+  inventory/actor wiring, and no snapshot test. It was preserved in the forensic
+  copy, restored individually to `HEAD`, then rebuilt through strict vertical
+  RED→GREEN→REFACTOR slices.
+- The recovered baseline was green: `cargo test --locked` passed **54 tests**.
+
+### Scope Delivered
+
+- Atomic schema-v1 snapshots at the exact runtime path: complete replacement,
+  private mode `0600`, temp-file `sync_all`, atomic rename, directory sync, fresh
+  generation, timestamp refresh, and durable revision changes only when canonical
+  slot material changes.
+- UUIDv4 daemon-start generations plus XDG/explicit environment configuration and
+  a Tokio `main` entry point.
+- Actor-owned transactional activation, inventory metadata/semantics replacement,
+  validated locations, clean-goodbye restore suppression, definitive liveness
+  death, active-binding discovery, and durable projection revisions.
+- A 1,024-item Tokio queue: publishers drop on saturation and request traffic
+  reports `QUEUE_FULL`; scheduled reconciliation retains 2s inventory, 1s
+  liveness, 5s semantic degradation, and 30s liveness-removal contracts. An
+  overdue scheduler gap requests a full reconciliation.
+- Managed runtime lifecycle: initial/final complete projection, SIGTERM/SIGINT
+  shutdown, nonblocking publisher bridge, socket cleanup, and `spawn_blocking`
+  Linux `/proc`/xdotool/i3 liveness collection. Tests use fakes; no desktop
+  command was executed.
+
+### Files
+
+| File | Action | Purpose |
+|---|---|---|
+| `Cargo.toml`, `Cargo.lock` | Updated | Tokio runtime, UUIDv4, and SHA-256 dependencies. |
+| `src/{config,main,service}.rs` | Added/updated | Environment paths, startup generation, managed daemon, queue, signal lifecycle, scheduling, and liveness bridge. |
+| `src/{actor,store}.rs` | Updated | Sole durable actor transitions, inventory persistence, and material projection revisions. |
+| `src/snapshot.rs` | Updated | Atomic schema-v1 snapshot writer. |
+| `src/ipc.rs` | Updated | Publisher-to-actor callback handoff and graceful listener cleanup. |
+| `tests/{actor,config,ipc,service,snapshot}.rs` | Added/updated | Hermetic actor, runtime, queue, IPC, configuration, and snapshot contract coverage. |
+| `tasks.md` | Updated | Marks N5 complete after all checks passed. |
+
+### TDD Cycle Evidence
+
+| Task | Test File | Layer | Safety Net | RED | GREEN | TRIANGULATE | REFACTOR |
+|---|---|---|---|---|---|---|---|
+| 2.3 / N5 | `tests/{snapshot,config,actor,service,ipc}.rs` | Integration (temp SQLite, sockets, files, fake liveness) | ✅ recovered `cargo test --locked`: 54/54 before N5 | ✅ Snapshot writer, startup UUID, durable actor query/revision, lifecycle/daemon, IPC handoff, environment paths, and scheduled liveness each failed first on absent symbols/APIs. | ✅ Targeted test suites pass; final full suite is 67/67. | ✅ Exact snapshot replacement; two UUIDs; durable/live-loss and timestamp/material revision branches; graceful shutdown/channel-close and daemon socket cleanup; normal 1s/2s cadence plus overdue full reconciliation. | ✅ `cargo fmt`, full tests, and `cargo clippy -- -D warnings` remain green; simplified runtime boolean/default clock after Clippy feedback. |
+
+### Verification
+
+- `cargo metadata --locked --no-deps` — passed.
+- `cargo check --locked` — passed.
+- Targeted RED/GREEN suites: `cargo test --locked --test {snapshot,config,actor,service,ipc}` — passed.
+- `cargo test --locked` — **67 passed**, 0 failed; 0 doc tests.
+- `cargo fmt --check` and `cargo clippy --locked -- -D warnings` — passed.
+- No live i3, Kitty, Polybar, restore, workspace, or daemon command was executed.
+
+### N5 Commit Boundary
+
+1. `af0f723` — `feat(reconciler): reduce publisher commands into live slots` (399 changed lines; preserved).
+2. `9b3eb94` — `feat(reconciler): add bounded service scheduling` (200 changed lines; preserved).
+3. `0d67e46` — `feat(reconciler): write atomic snapshots` (228 changed lines).
+4. `3316a12` — `feat(reconciler): generate daemon startup identities` (161 changed lines).
+5. `219d897` — `feat(reconciler): persist actor projections` (712 changed lines; under the 800-line hard limit).
+6. `5afb42c` — `feat(reconciler): run graceful actor lifecycle` (306 changed lines).
+7. `f50e189` — `feat(reconciler): hand off publishers to actor` (68 changed lines).
+8. `2f0a40d` — `feat(reconciler): start managed daemon service` (217 changed lines).
+9. `5eb0cd4` — `feat(reconciler): reconcile liveness on schedule` (288 changed lines).
+10. `5c780a0` — `refactor(reconciler): simplify service runtime checks` (8 changed lines).
+
+### Remaining Next Unit
+
+- [ ] 3.1 **N6:** publisher implementation only; no N6 plugin/CLI/parent work was started by N5.
