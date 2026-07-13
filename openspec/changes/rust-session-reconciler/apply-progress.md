@@ -276,10 +276,13 @@ operation.
   and generation, stable OpenCode/optional Kitty process incarnations, and
   monotonically increasing sequences. A failed reconnect creates a fresh hello
   and inventory with newer sequence numbers rather than reusing a sequence.
-- Startup sends hello and a complete inventory, then reconciles every two
-  seconds. Inventories include sessions, parents, current status, pending
-  permissions/questions, and assistant-only message-cost refreshes. A failed
-  per-session message lookup omits its cost without withholding semantics.
+- A known CLI/environment session sends hello and a complete inventory at
+  startup, then reconciles every two seconds. When OpenCode starts without a
+  session argument, the first session event establishes the source and queues
+  hello plus inventory before that event hint. Inventories include sessions,
+  parents, current status, pending permissions/questions, and assistant-only
+  message-cost refreshes. A failed per-session message lookup omits its cost
+  without withholding semantics.
 - A capacity-128 best-effort queue coalesces inventories, drops event hints on
   saturation, uses 100/100/150 ms connect/write/reply bounds, and never awaits
   transport from an OpenCode hook. Accepted N5 replies with
@@ -294,12 +297,12 @@ operation.
 
 | Task | Test File | Layer | Safety Net | RED | GREEN | TRIANGULATE | REFACTOR |
 |---|---|---|---|---|---|---|---|
-| 3.1 / N6 | `plugin.test.ts` | Unit/integration (fake OpenCode client, transport, timer) | ✅ `bun test plugin.test.ts`: 51/51 before N6 | ✅ `buildInventoryPayload` import failed; publisher and hook-factory exports were absent. The accepted-inventory refresh assertion initially received two inventories instead of three. | ✅ 7 active N6 cases pass after inventory collection, queue/reply handling, and thin-hook cutover. | ✅ Assistant/non-assistant/missing/error costs; lifecycle plus 2s and daemon-requested inventory; reconnect ordering/monotonic sequence; saturation; daemon absence; hook delegation. | ✅ Removed all direct ownership code from `plugin.ts`; targeted tests and typecheck remain green. |
+| 3.1 / N6 | `plugin.test.ts` | Unit/integration (fake OpenCode client, transport, timer) | ✅ `bun test plugin.test.ts`: 51/51 before N6 | ✅ `buildInventoryPayload` import failed; publisher and hook-factory exports were absent. The accepted-inventory refresh assertion initially received two inventories instead of three; the lazy-source RED emitted undefined `session_id` fields. | ✅ 8 active N6 cases pass after inventory collection, queue/reply handling, lazy source binding, and thin-hook cutover. | ✅ Assistant/non-assistant/missing/error costs; lifecycle plus 2s and daemon-requested inventory; reconnect ordering/monotonic sequence; saturation; daemon absence; known and first-event source binding; hook delegation. | ✅ Removed all direct ownership code from `plugin.ts`; targeted tests and typecheck remain green. |
 
 ### Verification
 
-- `bun test plugin.test.ts` — **7 passed, 51 skipped, 0 failed**.
-- `bun test` — **169 passed, 59 skipped, 0 failed**.
+- `bun test plugin.test.ts` — **8 passed, 51 skipped, 0 failed**.
+- `bun test` — **170 passed, 59 skipped, 0 failed**.
 - `bun run typecheck` — passed.
 - Rust tests were not rerun: no Rust protocol source, fixture, or shared artifact changed.
 - No live i3, Kitty, Polybar, restore, workspace, or daemon command was run.
@@ -310,6 +313,7 @@ operation.
 2. `e449953` — `feat(publisher): send bounded daemon observations`.
 3. `0fcc12b` — `test(plugin): isolate legacy ownership coverage`.
 4. `aab0d69` — `feat(plugin): cut over to bounded publisher`.
+5. `512a8b0` — `fix(publisher): bind sessions from first event`.
 
 ### Remaining Next Unit
 
