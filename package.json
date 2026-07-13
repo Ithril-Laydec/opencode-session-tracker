@@ -1,7 +1,7 @@
 {
   "name": "opencode-session-tracker",
   "version": "0.1.0",
-  "description": "OpenCode plugin to track and manage session states (open/closed/reopen)",
+  "description": "OpenCode publisher and RPC CLI for the session-reconciler daemon",
   "main": "plugin.ts",
   "author": "Ithril-Laydec",
   "license": "MIT",
@@ -24,14 +24,10 @@
     "bin/kill-opencode",
     "bin/lib/cli.ts",
     "bin/lib/core.ts",
-    "bin/lib/db.ts",
     "bin/lib/details.ts",
     "bin/lib/rpc.ts",
-    "bin/lib/schema.ts",
-    "bin/lib/trigger.ts",
     "bin/lib/types.ts",
     "bin/lib/ui.ts",
-    "bin/lib/writers.ts",
     "README.md",
     "LICENSE",
     "CHANGELOG.md",
@@ -46,6 +42,8 @@
     "test": "bun test",
     "test:watch": "bun test --watch",
     "test:coverage": "bun test --coverage",
+    "test:contract": "bun test bin/sessions-track.test.ts bin/lib/legacy-removal.test.ts",
+    "pack:check": "npm pack --dry-run --json --ignore-scripts",
     "typecheck": "tsc --noEmit"
   },
   "keywords": [
