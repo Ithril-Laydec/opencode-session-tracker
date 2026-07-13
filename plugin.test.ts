@@ -16,6 +16,7 @@ import {
   setParentId,
 } from "./bin/lib/writers"
 import { buildInventoryPayload, createSessionObservationPublisher } from "./publisher"
+import { createSessionTrackerHooks } from "./plugin"
 
 // N8 removes these legacy ownership tests with their modules. N6 intentionally
 // leaves the modules present but keeps the cut-over publisher testable alone.
@@ -1086,7 +1087,7 @@ describe("N6 — bounded publisher lifecycle", () => {
     expect(sent.map((message) => message.kind)).toEqual([
       "hello", "inventory", "event", "hello", "inventory",
     ])
-    expect(sent.map((message) => message.publisher.seq)).toEqual([1, 2, 3, 1, 4])
+    expect(sent.map((message) => message.publisher.seq)).toEqual([1, 2, 3, 4, 5])
     expect(publisher.stats()).toEqual({
       dropped: 0,
       rejected: 0,
@@ -1143,5 +1144,53 @@ describe("N6 — bounded publisher lifecycle", () => {
     expect(deadlines).toEqual({ connectMs: 100, writeMs: 100, replyMs: 150 })
     release!()
     await publisher.flush()
+  })
+
+  test("contains daemon absence to the initial bounded retry instead of spinning", async () => {
+    let attempts = 0
+    const publisher = createSessionObservationPublisher({
+      client: {
+        session: {
+          list: async () => ({ data: [] }),
+          status: async () => ({ data: {} }),
+          messages: async () => ({ data: [] }),
+        },
+        permission: { list: async () => ({ data: [] }) },
+        question: { list: async () => ({ data: [] }) },
+      },
+      sessionId: "ses-root",
+      cwd: "/project",
+      identity: {
+        opencode: { boot_id: "00000000-0000-4000-8000-000000000001", pid: 101, starttime_ticks: 11 },
+        kitty: null,
+      },
+      timer: { setInterval: () => undefined, clearInterval: () => {} },
+      transport: { send: async () => { attempts++; throw new Error("socket refused") } },
+    })
+
+    publisher.start()
+    await publisher.flush()
+
+    expect(attempts).toBeLessThanOrEqual(3)
+    expect(publisher.stats().transportFailures).toBe(attempts)
+  })
+})
+
+describe("N6 — OpenCode hook boundary", () => {
+  test("starts a publisher once and delegates event and disposal hooks without awaiting transport", async () => {
+    const published: unknown[] = []
+    let stopped = false
+    const hooks = createSessionTrackerHooks({
+      start: () => published.push("started"),
+      publishEvent: (event: unknown) => published.push(event),
+      stop: () => { stopped = true },
+    })
+    const event = { type: "session.updated", properties: { info: { id: "ses-root" } } }
+
+    await hooks.event!({ event } as any)
+    await hooks.dispose!()
+
+    expect(published).toEqual(["started", event])
+    expect(stopped).toBe(true)
   })
 })

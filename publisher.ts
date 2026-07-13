@@ -135,7 +135,7 @@ export class SessionObservationPublisher {
   private readonly generation: string
   private readonly timer: PublisherTimer
   private readonly queueCapacity: number
-  private readonly hello: PublisherMessage
+  private hello: PublisherMessage
   private readonly queue: PublisherMessage[] = []
   private readonly statsValue: PublisherStats = {
     dropped: 0,
@@ -150,6 +150,8 @@ export class SessionObservationPublisher {
   private inventoryTask: Promise<void> | undefined
   private drainTask: Promise<void> | undefined
   private reconnectInventorySequence: number | undefined
+  private retryPending = false
+  private recoveryActive = false
 
   constructor(private readonly options: SessionObservationPublisherOptions) {
     const randomUuid = options.randomUuid ?? (() => crypto.randomUUID())
@@ -217,6 +219,7 @@ export class SessionObservationPublisher {
   }
 
   private enqueue(message: PublisherMessage): void {
+    this.retryPending = false
     if (message.kind === "inventory") {
       const existing = this.queue.findIndex((item) => item.kind === "inventory")
       if (existing >= 0) this.queue.splice(existing, 1)
@@ -274,7 +277,7 @@ export class SessionObservationPublisher {
     this.drainTask = task
     void task.finally(() => {
       if (this.drainTask === task) this.drainTask = undefined
-      if (this.queue.length > 0) this.startDrain()
+      if (this.queue.length > 0 && !this.retryPending) this.startDrain()
     })
   }
 
@@ -293,6 +296,7 @@ export class SessionObservationPublisher {
           if (reply.error?.code === "STALE_SOURCE") this.recover(message)
           continue
         }
+        if (message.kind === "inventory") this.recoveryActive = false
         if (reply.data?.inventory_requested === true) this.requestInventory()
       } catch {
         this.statsValue.transportFailures++
@@ -304,18 +308,15 @@ export class SessionObservationPublisher {
 
   private recover(message: PublisherMessage): void {
     if (message.kind === "goodbye") return
-    if (message.kind === "hello") {
-      this.queue.unshift(this.hello)
-      return
-    }
+    const requestInventory = !this.recoveryActive
+    this.recoveryActive = true
+    this.retryPending = true
     const goodbyes = this.queue.filter((item) => item.kind === "goodbye")
     this.queue.length = 0
+    this.hello = this.message("hello", {})
     this.queue.push(this.hello)
-    if (message.kind === "inventory") {
-      this.queue.push(message)
-    } else {
-      this.requestInventory(true)
-    }
+    if (requestInventory) this.requestInventory(true)
+    else this.inventoryRequested = false
     this.queue.push(...goodbyes)
   }
 }
