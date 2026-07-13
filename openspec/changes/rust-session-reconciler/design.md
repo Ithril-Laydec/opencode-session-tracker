@@ -578,3 +578,97 @@ the prior persistent per-event debug logging failure mode.
 ## Open Questions
 
 None. The user authorized completion of these contracts.
+
+---
+
+## Historical OpenCode Backfill Design (Additive Amendment)
+
+This section extends the original one-time legacy import; every binding,
+liveness, snapshot, RPC, CLI, systemd, and cross-repository cutover/rollback
+contract above remains unchanged. It is historical metadata import only, not a
+second authority or an alternative live-state path.
+
+### Persisted-source adapter and deterministic merge
+
+`import` gains a read-only OpenCode SQLite source adapter for
+`${XDG_DATA_HOME:-$HOME/.local/share}/opencode/opencode.db`, specifically its
+persisted `session` table (`id`, `parent_id`, `directory`, `title`, `cost`,
+`time_created`, `time_updated`). It opens with SQLite read-only flags, never
+`immutable` (so WAL contents are visible), holds a read transaction, validates
+the expected schema, and keyset-pages `(time_created, id)` in batches of 500.
+`client.session.list()` remains publisher inventory only and is never used as a
+cutover source.
+
+The importer first reads the legacy source. If it contains rows, its inclusive
+cutoff is `MIN(session_status.created_at)` normalized to UTC milliseconds. It
+then reads persisted OpenCode rows whose `time_created >= cutoff`, orders them
+by `(time_created, id)`, and deduplicates by session ID with the legacy row
+winning. An empty legacy source has no cutoff: the adapter does not scan
+OpenCode history, creates no historical rows, and later accepted inventories
+remain free to create normal live sessions.
+
+| OpenCode field | Historical destination / rule |
+|---|---|
+| `id` | `intent_session.session_id`; empty IDs fail the import. |
+| `title` | Display `title`, default `""`. |
+| `directory` | Display `project` and durable `cwd`, default `""` / `NULL`. |
+| `parent_id` | Nullable raw `parent_session_id`, with no FK so an excluded older parent is representable. |
+| `time_created`, `time_updated` | Nullable `source_created_unix_ms` / `source_updated_unix_ms`; initialize local listing timestamps from valid normalized values. |
+| `cost` | Finite non-negative display `cost`, otherwise `0`; never semantic evidence. |
+
+Migration v2 adds the nullable parent/source-time columns and an
+`import_source(marker_name, role, path, fingerprint)` record so a marker can
+identify both legacy and OpenCode inputs. Backfilled-only rows receive only safe
+defaults: `open`, priority `0`, profile `personal`, no preferred location, and
+`restore_eligible=0`. Legacy duplicates retain all original legacy intent,
+metadata, and restore preference. A later accepted inventory may refresh display
+metadata only, under the original validated-inventory rules.
+
+### Atomicity, marker, and failure handling
+
+The original legacy mapping and this historical merge run as one cutover
+transaction. After both read-only scans succeed, the sole reducer starts one
+new-DB `BEGIN IMMEDIATE`, applies the legacy rows and absent backfill rows with
+`ON CONFLICT(session_id) DO NOTHING`, records input fingerprints in
+`import_source`, then inserts `import_marker('cutover-backfill-v2')` last. The
+existing `legacy-session-tracker-v1` marker remains compatible evidence of the
+old import but never suppresses this v2 combined operation.
+
+Any source open/read/schema/conversion failure or new-DB write failure rolls
+back the complete transaction, leaves both source databases byte-for-byte
+untouched, creates neither v2 marker nor source records, and emits only the
+existing rate-limited error class. With a non-empty legacy source, a missing,
+unreadable, locked beyond retry, or incompatible OpenCode database is
+fail-closed: the daemon is not ready, exits nonzero for systemd retry, and does
+not complete a legacy-only import. Transient source-open/lock errors retry the
+whole operation three times at 100/250/500 ms. Once the v2 marker commits, a
+later startup is a no-op. The empty-legacy path is the deliberate exception: no
+historical cutoff exists, so it does not require opening the OpenCode source.
+
+### Historical-only safety and test seams
+
+The adapter returns immutable pages through a fakeable trait; it has no reducer,
+IPC, collector, or snapshot capability. A backfilled row creates no `binding`,
+`semantic_item`, publisher source, incarnation, liveness timestamp, restore
+candidate, X11 mark, or Polybar slot. Only the original validated association,
+collector, and accepted-inventory flow can create those projections.
+
+RED/GREEN tests use fake page readers plus temporary legacy/OpenCode/new SQLite
+databases to cover WAL-visible reads, paging, inclusive cutoff, ordering,
+legacy-wins dedupe, field defaults/coercion, excluded-parent representation,
+empty legacy, marker replay, full rollback, retries, unavailable/incompatible
+source fail-closed behavior, and unchanged source bytes. Actor/projection fakes
+prove a backfilled row remains non-live until independent validation. These are
+hermetic tests; they never start OpenCode, systemd, i3, Kitty, restore, or
+workspace scripts.
+
+### Required work-unit order
+
+Before the existing P5 gitlink/cutover unit, complete the assigned nested work
+in this order: **N8a** persisted source adapter and page-reader fakes; **N8b**
+cutoff/merge, schema, mapping, and atomic import; **N8c** marker, rollback,
+retry, and unavailable-source fail-closed behavior; **N8d** historical-only
+actor/projection safety; and **N8e** removal of remaining legacy writer paths
+and package/documentation references. P5 remains blocked until N8a–N8e are
+green. The original stop-first cutover and reverse-order rollback matrix then
+applies unchanged.

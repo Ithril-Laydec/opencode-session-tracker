@@ -8,7 +8,7 @@ Define sole ownership of durable intent, validated bindings, reconciliation, and
 
 ### Requirement: Durable Intent and Historical Metadata
 
-The reconciler MUST solely write its database and projection, separate durable intent from observations, and retain intent after liveness loss. Import MUST preserve exact durable fields: priority, archive/stash/reopen state, profile, cwd, and restore workspace/monitor preferences. It MAY also import historical `title` and `project` solely for CLI listing/filtering; inventories MAY refresh them. `title` and `project` MUST NOT establish liveness, semantics, or restore eligibility. It MUST NOT import `terminal_open`, timestamps, semantic state, live state, or window/PID data.
+The reconciler MUST solely write its database and projection, separate durable intent from observations, and retain intent after liveness loss. Import MUST preserve exact durable fields: priority, archive/stash/reopen state, profile, cwd, and restore workspace/monitor preferences. It MAY also import historical `title` and `project` solely for CLI listing/filtering; inventories MAY refresh them. `title` and `project` MUST NOT establish liveness, semantics, or restore eligibility. It MUST NOT import legacy tracker `terminal_open`, timestamps, semantic state, live facts, or window/PID data.
 
 #### Scenario: Import a legacy record
 - GIVEN a legacy record includes intent, title/project, and live observations
@@ -71,3 +71,38 @@ The reconciler MUST atomically publish `$XDG_RUNTIME_DIR/opencode-session-reconc
 - GIVEN readers retained a snapshot from an earlier daemon generation
 - WHEN a new generation publishes its first snapshot
 - THEN that complete snapshot replaces all reader state from the earlier generation
+
+### Requirement: Persisted OpenCode Historical Backfill
+
+At cutover, the reconciler MUST read the persisted OpenCode SQLite session store and use the earliest legacy `created_at` as an inclusive cutoff. It MUST backfill only persisted sessions absent from legacy whose `created_at` is at or after that cutoff, and MUST ignore older sessions. With no legacy rows, it MUST NOT bulk-import persisted history; accepted live publisher inventories MAY add currently observed sessions only during normal operation and MUST NOT serve as the historical backfill source. Backfilled rows MUST retain only ID, title, project/directory/cwd, parent relationship, authoritative persisted OpenCode `created_at`/`updated_at` as display/history metadata only, available cost metadata, and safe default intent. Those timestamps MUST NOT establish semantic freshness, liveness, semantic confirmation, restore eligibility, or Polybar visibility. If the persisted OpenCode SQLite source is unavailable or unreadable, cutover MUST fail closed atomically, leaving old and new state unchanged and writing no completion marker; a later explicit full retry MUST rerun the whole import. Repeated migration MUST be idempotent, and a legacy row MUST win when both sources have the same ID.
+
+#### Scenario: Backfill at the inclusive cutoff
+- GIVEN the earliest legacy `created_at` is C and persisted session S is absent from legacy with `created_at` C
+- WHEN cutover runs
+- THEN S is backfilled with historical metadata and safe default intent
+
+#### Scenario: Preserve legacy ownership
+- GIVEN legacy and persisted OpenCode both contain session ID S
+- WHEN cutover runs or is retried
+- THEN the legacy row remains authoritative and no duplicate or overwrite is created
+
+#### Scenario: Ignore pre-cutoff history
+- GIVEN persisted session S is absent from legacy and predates the earliest legacy `created_at`
+- WHEN cutover runs
+- THEN S is ignored
+
+#### Scenario: Do not bulk backfill empty legacy
+- GIVEN legacy has no rows, persisted history exists, and accepted live inventory observes S
+- WHEN normal operation processes that inventory
+- THEN persisted history is not bulk-imported and S MAY be added only as currently observed
+
+#### Scenario: Keep backfill non-live
+- GIVEN S was backfilled without independent validation
+- WHEN liveness, semantic, restore, or Polybar projection is evaluated
+- THEN S is not live, semantically confirmed, restore-eligible, or Polybar-visible
+
+#### Scenario: Fail closed and fully retry
+- GIVEN the persisted OpenCode SQLite source is unavailable or unreadable
+- WHEN cutover runs
+- THEN old and new state remain unchanged atomically and no completion marker is written
+- AND a later explicit full retry reruns the entire import when the source is available

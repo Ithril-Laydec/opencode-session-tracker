@@ -4,36 +4,30 @@
 
 | Field | Value |
 |---|---|
-| Estimated changed lines | 2,750–3,200 total; 190–250 per unit (P5 ≈100) |
-| 800-line batch risk | No; split any unit approaching 800 |
-| Chained PRs recommended | No — sequential local commits |
+| Estimated changed lines | 3,350–3,950 total; 120–260 per local commit |
+| 400-line budget risk | Low per commit; High if combined |
+| Chained PRs recommended | No — PRs are excluded; use local commits |
 | Delivery strategy | no-PR local work-unit commits |
 | Chain strategy | none |
-| Primary risk | desktop identity/cutover; use fakes and stop-first rollback |
+| Primary risk | cutover source completeness; use hermetic SQLite fakes |
 
 Decision needed before apply: No
 Chained PRs recommended: No
 Chain strategy: none
 400-line budget risk: Low
 
-Units `N*` are standalone `session-tracker` commits; `P*` are parent-dotfiles commits. Each is one green local review batch; tests stay with its behavior.
+`N*` are standalone `session-tracker` commits; `P*` are parent-dotfiles commits. Each is a green local review batch with its tests.
 
 ### Suggested Work Units
 
 | Unit | Scope | Lines |
 |---|---|---:|
-| N1 | Domain | 220 |
-| N2 | Store/import | 240 |
-| N3 | Collectors | 220 |
-| N4 | IPC/RPC | 230 |
-| N5 | Actor/snapshot | 240 |
-| N6 | Publisher | 220 |
-| N7 | CLI | 250 |
-| P1 | Priority TUI | 210 |
-| P2 | Polybar | 220 |
-| P3 | i3 consumers | 250 |
 | P4 | Units/install | 200 |
-| N8 | Legacy/docs | 220 |
+| N8a | Persisted OpenCode source | 180 |
+| N8b | Cutoff merge/import | 250 |
+| N8c | Failure/idempotency | 220 |
+| N8d | Historical safety | 170 |
+| N8e | Legacy removal/docs | 140 |
 | P5 | Gitlink/cutover | 100 |
 
 **TDD:** For every unit, write and run RED tests first, implement GREEN, then REFACTOR before its commit. Rust units run `cargo test`; TypeScript units run `bun test`.
@@ -63,11 +57,15 @@ Units `N*` are standalone `session-tracker` commits; `P*` are parent-dotfiles co
 
 ## Phase 5: Lifecycle, Removal, and Verification
 
-- [ ] 5.1 **P4:** RED install/unit parser mocks; GREEN `system/session-reconciler/systemd/{session-reconciler.service,oc-restore.service}`, `scripts/install.sh`, and `system/shell/bash_aliases`.
-- [ ] 5.2 **N8:** RED no-legacy-import checks; delete `bin/lib/{db.ts,schema.ts,writers.ts,trigger.ts}` and tests, then update `package.json` and `README.md` for daemon ownership.
-- [ ] 5.3 **P5:** Commit the parent gitlink update separately after N8; run `cargo test`, `cargo fmt --check`, `cargo clippy -- -D warnings`, `bun test`, `bun run typecheck`, and mocked BATS.
+- [ ] 5.1 **P4:** RED install/unit parser mocks; GREEN `system/session-reconciler/{systemd/**,scripts/install.sh}` and `system/shell/bash_aliases`, including restart after nonzero/not-ready startup. P4 may proceed now; do not cut over.
+- [ ] 5.2 **N8a:** RED fake page-reader tests in `src/import.rs`; GREEN read-only OpenCode `session` adapter using XDG path, WAL-visible transaction, and `(time_created,id)` pages of 500.
+- [ ] 5.3 **N8b:** RED cutoff/merge fixtures and temp DB tests; GREEN `src/{migration,store,import}.rs` schema metadata, inclusive cutoff, legacy-wins dedupe, defaults, and one atomic import.
+- [ ] 5.4 **N8c:** RED replay, malformed row, lock retry, and missing/unreadable/incompatible source tests; GREEN rollback, `cutover-backfill-v2` last-marker, three retries, and fail-closed no partial import.
+- [ ] 5.5 **N8d:** RED actor/projection fakes for a backfilled row; GREEN historical-only storage with no binding, semantic item, liveness, restore candidate, or snapshot slot before validation.
+- [ ] 5.6 **N8e:** RED no-legacy-writer/package tests; remove `bin/lib/{db.ts,schema.ts,writers.ts,trigger.ts}` and tests, then update `package.json` and `README.md` for daemon ownership.
+- [ ] 5.7 **P5:** After N8a–N8e, separately update the parent gitlink; run Rust/Bun checks and mocked BATS before any cutover.
 
 ## Manual Cutover and Rollback (Never Execute Automatically)
 
-- [ ] Cutover: stop/reload OpenCode; stop legacy Polybar/i3 writers and old autostart; deploy RPC-only consumers and verify no tracker DB is open; run `system/session-reconciler/scripts/install.sh` (build; install 0755 binary/0644 units; daemon-reload; enable/start; import); check `status`; start consumers, then reload OpenCode. No shadow mode or concurrent semantic writers.
+- [ ] Cutover: only after P4 and N8a–N8e are green, then P5; stop legacy writers, install/start the daemon, verify `status` and no tracker DB open, start consumers, and reload OpenCode. No shadow mode or concurrent semantic writers.
 - [ ] Rollback: stop OpenCode; stop/disable new consumers and daemon; restore parent commit/config and nested gitlink; restart legacy consumers/OpenCode against the untouched legacy DB. Never run live i3, Kitty, restore, or workspace scripts.
