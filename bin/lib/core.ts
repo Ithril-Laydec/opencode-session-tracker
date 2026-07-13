@@ -1,4 +1,5 @@
 import type { Session, VisualLine, ViewState, FilterOptions, DetailLine } from "./types"
+import type { RpcSessionRow } from "./rpc"
 
 /**
  * Normalize text: lowercase + remove accents
@@ -295,4 +296,39 @@ export function resolveFilterProject(opts: {
  */
 export function formatLaunchLine(info: { sessionId: string; cwd: string; profile: string }): string {
   return `${info.sessionId}\t${info.cwd}\t${info.profile}\n`
+}
+
+/** Converts the daemon's millisecond DTO into the legacy UTC display shape. */
+export function sessionFromRpcRow(row: RpcSessionRow): Session {
+  const formatTimestamp = (unixMilliseconds: number) =>
+    new Date(unixMilliseconds).toISOString().replace("T", " ").replace(/\.\d{3}Z$/, "")
+  return {
+    session_id: row.session_id,
+    project: row.project,
+    title: row.title,
+    status: row.status,
+    cost: row.cost,
+    created_at: formatTimestamp(row.created_at_unix_ms),
+    updated_at: formatTimestamp(row.updated_at_unix_ms),
+    priority: row.priority,
+    cwd: row.cwd,
+    branch: row.branch ?? undefined,
+    profile: row.profile,
+    effective_state: row.effective_state,
+    workspace: row.workspace,
+  }
+}
+
+/** Preserves the legacy listing grouping and descending update order. */
+export function sortSessionsForDisplay(rows: Session[]): Session[] {
+  const statusGroup = (status: Session["status"]): number => {
+    if (status === "open" || status === "reopen") return 0
+    if (status === "stash") return 1
+    return 2
+  }
+  return [...rows].sort((first, second) => {
+    const groupDifference = statusGroup(first.status) - statusGroup(second.status)
+    if (groupDifference !== 0) return groupDifference
+    return Date.parse(second.updated_at) - Date.parse(first.updated_at)
+  })
 }

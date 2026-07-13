@@ -1,4 +1,5 @@
 export type SessionStatus = "open" | "closed" | "reopen" | "stash"
+export type EffectiveState = "permission" | "question" | "idle" | "busy" | "unknown" | null
 
 export interface Session {
   session_id: string
@@ -13,6 +14,8 @@ export interface Session {
   cwd?: string
   branch?: string
   profile?: string
+  effective_state?: EffectiveState
+  workspace?: number | null
 }
 
 export interface DetailLine {

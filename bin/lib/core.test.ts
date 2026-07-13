@@ -15,8 +15,11 @@ import {
   findPrevSessionLine,
   formatLaunchLine,
   resolveFilterProject,
+  sessionFromRpcRow,
+  sortSessionsForDisplay,
 } from "./core"
 import type { Session, ViewState, DetailLine } from "./types"
+import type { RpcSessionRow } from "./rpc"
 
 // ── Test Data ───────────────────────────────────────────────
 const mockSessions: Session[] = [
@@ -634,5 +637,65 @@ describe("compressPath", () => {
     expect(compressPath("/some/path")).toBe("/some/path")
     
     process.env.HOME = originalHome
+  })
+})
+
+describe("daemon RPC row compatibility", () => {
+  test("converts the reconciler row DTO to the legacy UI session shape without losing cost or live metadata", () => {
+    const rpcRow: RpcSessionRow = {
+      session_id: "ses_rpc",
+      project: "/project",
+      cwd: "/project",
+      title: "Daemon row",
+      branch: "main",
+      cost: 2.5,
+      status: "open",
+      priority: 3,
+      profile: "gen",
+      created_at_unix_ms: 1_704_067_200_000,
+      updated_at_unix_ms: 1_704_067_201_000,
+      effective_state: "idle",
+      workspace: 13,
+    }
+
+    expect(sessionFromRpcRow(rpcRow)).toEqual({
+      session_id: "ses_rpc",
+      project: "/project",
+      title: "Daemon row",
+      status: "open",
+      cost: 2.5,
+      created_at: "2024-01-01 00:00:00",
+      updated_at: "2024-01-01 00:00:01",
+      priority: 3,
+      cwd: "/project",
+      branch: "main",
+      profile: "gen",
+      effective_state: "idle",
+      workspace: 13,
+    })
+  })
+
+  test("keeps the current status grouping and updated-descending order after daemon data arrives unordered", () => {
+    const olderOpen = sessionFromRpcRow({
+      session_id: "open-old",
+      project: "/project",
+      cwd: "/project",
+      title: "Older open",
+      branch: null,
+      cost: 0,
+      status: "open",
+      priority: 0,
+      profile: "personal",
+      created_at_unix_ms: 1_704_067_200_000,
+      updated_at_unix_ms: 1_704_067_200_000,
+      effective_state: null,
+      workspace: null,
+    })
+    const newerOpen = { ...olderOpen, session_id: "open-new", updated_at: "2024-01-01 00:00:02" }
+    const stash = { ...olderOpen, session_id: "stash", status: "stash" as const }
+    const closed = { ...olderOpen, session_id: "closed", status: "closed" as const }
+
+    expect(sortSessionsForDisplay([closed, olderOpen, stash, newerOpen]).map((row) => row.session_id))
+      .toEqual(["open-new", "open-old", "stash", "closed"])
   })
 })
