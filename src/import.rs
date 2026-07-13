@@ -11,7 +11,7 @@ const OPENCODE_PAGE_LIMIT: i64 = OPENCODE_PAGE_SIZE as i64;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OpenCodePageCursor {
-    pub time_created: i64,
+    pub time_created: Option<i64>,
     pub id: String,
 }
 
@@ -19,11 +19,11 @@ pub struct OpenCodePageCursor {
 pub struct OpenCodeSession {
     pub id: String,
     pub parent_id: Option<String>,
-    pub directory: String,
+    pub directory: Option<String>,
     pub title: String,
     pub cost: f64,
-    pub time_created: i64,
-    pub time_updated: i64,
+    pub time_created: Option<i64>,
+    pub time_updated: Option<i64>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -36,7 +36,29 @@ pub struct OpenCodeSessionPage {
 pub enum OpenCodeSourceError {
     MissingDataHome,
     Sqlite(rusqlite::Error),
-    IncompatibleSchema { reason: &'static str },
+    IncompatibleSchema {
+        table: &'static str,
+        column: Option<&'static str>,
+        violation: OpenCodeSchemaViolation,
+    },
+    InvalidField {
+        field: &'static str,
+        violation: OpenCodeFieldViolation,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OpenCodeSchemaViolation {
+    MissingTable,
+    MissingColumn,
+    WrongColumnContract,
+    MissingMigration,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OpenCodeFieldViolation {
+    ExpectedText,
+    ExpectedInteger,
 }
 
 impl From<rusqlite::Error> for OpenCodeSourceError {
@@ -74,12 +96,24 @@ impl OpenCodePageReader for OpenCodeSqlitePageReader {
         after: Option<&OpenCodePageCursor>,
     ) -> Result<OpenCodeSessionPage, OpenCodeSourceError> {
         let mut statement = match after {
-            Some(_) => self.connection.prepare(
+            Some(OpenCodePageCursor {
+                time_created: Some(_),
+                ..
+            }) => self.connection.prepare(
                 "SELECT id, parent_id, directory, title, cost, time_created, time_updated
                  FROM session
                  WHERE time_created > ?1 OR (time_created = ?1 AND id > ?2)
                  ORDER BY time_created ASC, id ASC
                  LIMIT ?3",
+            )?,
+            Some(OpenCodePageCursor {
+                time_created: None, ..
+            }) => self.connection.prepare(
+                "SELECT id, parent_id, directory, title, cost, time_created, time_updated
+                 FROM session
+                 WHERE time_created IS NOT NULL OR (time_created IS NULL AND id > ?1)
+                 ORDER BY time_created ASC, id ASC
+                 LIMIT ?2",
             )?,
             None => self.connection.prepare(
                 "SELECT id, parent_id, directory, title, cost, time_created, time_updated
@@ -88,14 +122,21 @@ impl OpenCodePageReader for OpenCodeSqlitePageReader {
                  LIMIT ?1",
             )?,
         };
-        let sessions = match after {
-            Some(cursor) => statement.query_map(
-                rusqlite::params![cursor.time_created, cursor.id, OPENCODE_PAGE_LIMIT],
-                decode_opencode_session,
-            )?,
-            None => statement.query_map([OPENCODE_PAGE_LIMIT], decode_opencode_session)?,
+        let mut rows = match after {
+            Some(OpenCodePageCursor {
+                time_created: Some(time_created),
+                id,
+            }) => statement.query(rusqlite::params![time_created, id, OPENCODE_PAGE_LIMIT])?,
+            Some(OpenCodePageCursor {
+                time_created: None,
+                id,
+            }) => statement.query(rusqlite::params![id, OPENCODE_PAGE_LIMIT])?,
+            None => statement.query([OPENCODE_PAGE_LIMIT])?,
+        };
+        let mut sessions = Vec::new();
+        while let Some(row) = rows.next()? {
+            sessions.push(decode_opencode_session(row)?);
         }
-        .collect::<Result<Vec<_>, _>>()?;
         let next_cursor = (sessions.len() == OPENCODE_PAGE_SIZE).then(|| {
             let session = sessions.last().expect("a full page has a final session");
             OpenCodePageCursor {
@@ -129,8 +170,15 @@ pub fn opencode_database_path(
 
 fn validate_opencode_source(connection: &Connection) -> Result<(), OpenCodeSourceError> {
     let migration_columns = table_columns(connection, "migration")?;
-    validate_column(&migration_columns, "id", "TEXT", false, true)?;
-    validate_column(&migration_columns, "time_completed", "INTEGER", true, false)?;
+    validate_column(&migration_columns, "migration", "id", "TEXT", false, true)?;
+    validate_column(
+        &migration_columns,
+        "migration",
+        "time_completed",
+        "INTEGER",
+        true,
+        false,
+    )?;
     let has_usage_migration = connection
         .query_row(
             "SELECT 1 FROM migration WHERE id = ?1",
@@ -141,18 +189,48 @@ fn validate_opencode_source(connection: &Connection) -> Result<(), OpenCodeSourc
         .is_some();
     if !has_usage_migration {
         return Err(OpenCodeSourceError::IncompatibleSchema {
-            reason: "missing session usage migration",
+            table: "migration",
+            column: None,
+            violation: OpenCodeSchemaViolation::MissingMigration,
         });
     }
 
     let session_columns = table_columns(connection, "session")?;
-    validate_column(&session_columns, "id", "TEXT", false, true)?;
-    validate_column(&session_columns, "parent_id", "TEXT", false, false)?;
-    validate_column(&session_columns, "directory", "TEXT", true, false)?;
-    validate_column(&session_columns, "title", "TEXT", true, false)?;
-    validate_column(&session_columns, "cost", "REAL", true, false)?;
-    validate_column(&session_columns, "time_created", "INTEGER", true, false)?;
-    validate_column(&session_columns, "time_updated", "INTEGER", true, false)
+    validate_column(&session_columns, "session", "id", "TEXT", false, true)?;
+    validate_column(
+        &session_columns,
+        "session",
+        "parent_id",
+        "TEXT",
+        false,
+        false,
+    )?;
+    validate_column(
+        &session_columns,
+        "session",
+        "directory",
+        "TEXT",
+        true,
+        false,
+    )?;
+    validate_column(&session_columns, "session", "title", "TEXT", true, false)?;
+    validate_column(&session_columns, "session", "cost", "REAL", true, false)?;
+    validate_column(
+        &session_columns,
+        "session",
+        "time_created",
+        "INTEGER",
+        true,
+        false,
+    )?;
+    validate_column(
+        &session_columns,
+        "session",
+        "time_updated",
+        "INTEGER",
+        true,
+        false,
+    )
 }
 
 #[derive(Debug)]
@@ -165,7 +243,7 @@ struct SourceColumn {
 
 fn table_columns(
     connection: &Connection,
-    table: &str,
+    table: &'static str,
 ) -> Result<Vec<SourceColumn>, OpenCodeSourceError> {
     let query = match table {
         "migration" => "PRAGMA table_info(migration)",
@@ -185,7 +263,9 @@ fn table_columns(
         .collect::<Result<Vec<_>, _>>()?;
     if columns.is_empty() {
         return Err(OpenCodeSourceError::IncompatibleSchema {
-            reason: "missing required source table",
+            table,
+            column: None,
+            violation: OpenCodeSchemaViolation::MissingTable,
         });
     }
     Ok(columns)
@@ -193,14 +273,17 @@ fn table_columns(
 
 fn validate_column(
     columns: &[SourceColumn],
-    name: &str,
+    table: &'static str,
+    name: &'static str,
     declared_type: &str,
     not_null: bool,
     primary_key: bool,
 ) -> Result<(), OpenCodeSourceError> {
     let Some(column) = columns.iter().find(|column| column.name == name) else {
         return Err(OpenCodeSourceError::IncompatibleSchema {
-            reason: "missing required source column",
+            table,
+            column: Some(name),
+            violation: OpenCodeSchemaViolation::MissingColumn,
         });
     };
     if !column.declared_type.eq_ignore_ascii_case(declared_type)
@@ -208,22 +291,80 @@ fn validate_column(
         || column.primary_key != primary_key
     {
         return Err(OpenCodeSourceError::IncompatibleSchema {
-            reason: "unexpected required source column contract",
+            table,
+            column: Some(name),
+            violation: OpenCodeSchemaViolation::WrongColumnContract,
         });
     }
     Ok(())
 }
 
-fn decode_opencode_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<OpenCodeSession> {
+fn decode_opencode_session(
+    row: &rusqlite::Row<'_>,
+) -> Result<OpenCodeSession, OpenCodeSourceError> {
     Ok(OpenCodeSession {
-        id: row.get(0)?,
-        parent_id: row.get(1)?,
-        directory: row.get(2)?,
-        title: row.get(3)?,
-        cost: row.get(4)?,
-        time_created: row.get(5)?,
-        time_updated: row.get(6)?,
+        id: decode_required_text(row, 0, "id")?,
+        parent_id: decode_optional_text(row, 1, "parent_id")?,
+        directory: decode_optional_text(row, 2, "directory")?,
+        title: decode_optional_text(row, 3, "title")?.unwrap_or_default(),
+        cost: decode_opencode_cost(row.get_ref(4)?),
+        time_created: decode_optional_unix_ms(row, 5, "time_created")?,
+        time_updated: decode_optional_unix_ms(row, 6, "time_updated")?,
     })
+}
+
+fn decode_required_text(
+    row: &rusqlite::Row<'_>,
+    index: usize,
+    field: &'static str,
+) -> Result<String, OpenCodeSourceError> {
+    decode_optional_text(row, index, field)?.ok_or(OpenCodeSourceError::InvalidField {
+        field,
+        violation: OpenCodeFieldViolation::ExpectedText,
+    })
+}
+
+fn decode_optional_text(
+    row: &rusqlite::Row<'_>,
+    index: usize,
+    field: &'static str,
+) -> Result<Option<String>, OpenCodeSourceError> {
+    match row.get_ref(index)? {
+        ValueRef::Null => Ok(None),
+        ValueRef::Text(value) => String::from_utf8(value.to_vec()).map(Some).map_err(|_| {
+            OpenCodeSourceError::InvalidField {
+                field,
+                violation: OpenCodeFieldViolation::ExpectedText,
+            }
+        }),
+        _ => Err(OpenCodeSourceError::InvalidField {
+            field,
+            violation: OpenCodeFieldViolation::ExpectedText,
+        }),
+    }
+}
+
+fn decode_optional_unix_ms(
+    row: &rusqlite::Row<'_>,
+    index: usize,
+    field: &'static str,
+) -> Result<Option<i64>, OpenCodeSourceError> {
+    match row.get_ref(index)? {
+        ValueRef::Null => Ok(None),
+        ValueRef::Integer(value) => Ok(Some(value)),
+        _ => Err(OpenCodeSourceError::InvalidField {
+            field,
+            violation: OpenCodeFieldViolation::ExpectedInteger,
+        }),
+    }
+}
+
+fn decode_opencode_cost(value: ValueRef<'_>) -> f64 {
+    match value {
+        ValueRef::Integer(cost) if cost >= 0 => cost as f64,
+        ValueRef::Real(cost) if cost.is_finite() && cost >= 0.0 => cost,
+        _ => 0.0,
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -370,9 +511,10 @@ mod tests {
 
     use crate::{
         import::{
-            import_legacy_intent, opencode_database_path, ImportError, ImportOutcome,
-            OpenCodePageCursor, OpenCodePageReader, OpenCodeSession, OpenCodeSessionPage,
-            OpenCodeSourceError, OpenCodeSqlitePageReader, LEGACY_IMPORT_MARKER,
+            decode_opencode_session, import_legacy_intent, opencode_database_path, ImportError,
+            ImportOutcome, OpenCodeFieldViolation, OpenCodePageCursor, OpenCodePageReader,
+            OpenCodeSchemaViolation, OpenCodeSession, OpenCodeSessionPage, OpenCodeSourceError,
+            OpenCodeSqlitePageReader, LEGACY_IMPORT_MARKER,
         },
         store::Store,
     };
@@ -412,25 +554,52 @@ mod tests {
         }
     }
 
-    fn create_opencode_source(path: &Path) -> Connection {
+    const VALID_OPENCODE_SESSION_SCHEMA: &str = "
+        CREATE TABLE session(
+            id TEXT PRIMARY KEY,
+            parent_id TEXT,
+            directory TEXT NOT NULL,
+            title TEXT NOT NULL,
+            cost REAL NOT NULL DEFAULT 0,
+            time_created INTEGER NOT NULL,
+            time_updated INTEGER NOT NULL
+        );";
+
+    fn create_opencode_source_with_session(path: &Path, session_schema: &str) -> Connection {
         let db = Connection::open(path).unwrap();
         db.execute_batch(
             "PRAGMA journal_mode=WAL;
              PRAGMA wal_autocheckpoint=0;
              CREATE TABLE migration(id TEXT PRIMARY KEY, time_completed INTEGER NOT NULL);
-             INSERT INTO migration VALUES ('20260510033149_session_usage', 1);
-             CREATE TABLE session(
-                 id TEXT PRIMARY KEY,
-                 parent_id TEXT,
-                 directory TEXT NOT NULL,
-                 title TEXT NOT NULL,
-                 cost REAL NOT NULL DEFAULT 0,
-                 time_created INTEGER NOT NULL,
-                 time_updated INTEGER NOT NULL
-             );",
+             INSERT INTO migration VALUES ('20260510033149_session_usage', 1);",
         )
         .unwrap();
+        db.execute_batch(session_schema).unwrap();
         db
+    }
+
+    fn create_opencode_source(path: &Path) -> Connection {
+        create_opencode_source_with_session(path, VALID_OPENCODE_SESSION_SCHEMA)
+    }
+
+    fn decode_raw_opencode_session(values: &str) -> Result<OpenCodeSession, OpenCodeSourceError> {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE raw_session(
+                id, parent_id, directory, title, cost, time_created, time_updated
+            );",
+        )
+        .unwrap();
+        db.execute_batch(&format!("INSERT INTO raw_session VALUES ({values});"))
+            .unwrap();
+        let mut statement = db
+            .prepare(
+                "SELECT id, parent_id, directory, title, cost, time_created, time_updated
+                 FROM raw_session",
+            )
+            .unwrap();
+        let mut rows = statement.query([])?;
+        decode_opencode_session(rows.next()?.expect("fixture has one row"))
     }
 
     struct FakeOpenCodePageReader {
@@ -451,18 +620,18 @@ mod tests {
     #[test]
     fn opencode_page_reader_boundary_accepts_a_deterministic_fake() {
         let cursor = OpenCodePageCursor {
-            time_created: 10,
+            time_created: Some(10),
             id: "ses-first".into(),
         };
         let expected = OpenCodeSessionPage {
             sessions: vec![OpenCodeSession {
                 id: "ses-second".into(),
                 parent_id: Some("ses-first".into()),
-                directory: "/work/second".into(),
+                directory: Some("/work/second".into()),
                 title: "Second".into(),
                 cost: 2.5,
-                time_created: 11,
-                time_updated: 12,
+                time_created: Some(11),
+                time_updated: Some(12),
             }],
             next_cursor: None,
         };
@@ -516,15 +685,15 @@ mod tests {
         assert_eq!(first.sessions.len(), 500);
         assert_eq!(first.sessions[0].id, "ses-0000");
         assert_eq!(first.sessions[1].parent_id.as_deref(), Some("ses-0000"));
-        assert_eq!(first.sessions[1].directory, "/work/1");
+        assert_eq!(first.sessions[1].directory.as_deref(), Some("/work/1"));
         assert_eq!(first.sessions[1].title, "Title 1");
         assert_eq!(first.sessions[1].cost, 0.1);
-        assert_eq!(first.sessions[1].time_created, 1000);
-        assert_eq!(first.sessions[1].time_updated, 2000);
+        assert_eq!(first.sessions[1].time_created, Some(1000));
+        assert_eq!(first.sessions[1].time_updated, Some(2000));
         assert_eq!(
             first.next_cursor,
             Some(crate::import::OpenCodePageCursor {
-                time_created: 1000,
+                time_created: Some(1000),
                 id: "ses-0499".into(),
             })
         );
@@ -552,20 +721,159 @@ mod tests {
     }
 
     #[test]
-    fn opencode_page_reader_reports_an_incompatible_schema_with_a_typed_error() {
-        let path = opencode_path("incompatible");
-        let db = Connection::open(&path).unwrap();
-        db.execute_batch(
-            "CREATE TABLE migration(id TEXT PRIMARY KEY, time_completed INTEGER NOT NULL);
-             CREATE TABLE session(id TEXT PRIMARY KEY, directory TEXT NOT NULL);",
+    fn opencode_page_reader_reports_exact_session_schema_contract_errors_after_version_validation()
+    {
+        for (name, session_schema, expected_column, expected_violation) in [
+            (
+                "missing",
+                "CREATE TABLE session(
+                    id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT NOT NULL,
+                    title TEXT NOT NULL, time_created INTEGER NOT NULL,
+                    time_updated INTEGER NOT NULL
+                );",
+                "cost",
+                OpenCodeSchemaViolation::MissingColumn,
+            ),
+            (
+                "wrong-type",
+                "CREATE TABLE session(
+                    id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT NOT NULL,
+                    title INTEGER NOT NULL, cost REAL NOT NULL DEFAULT 0,
+                    time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL
+                );",
+                "title",
+                OpenCodeSchemaViolation::WrongColumnContract,
+            ),
+            (
+                "wrong-nullability",
+                "CREATE TABLE session(
+                    id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT,
+                    title TEXT NOT NULL, cost REAL NOT NULL DEFAULT 0,
+                    time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL
+                );",
+                "directory",
+                OpenCodeSchemaViolation::WrongColumnContract,
+            ),
+            (
+                "wrong-primary-key",
+                "CREATE TABLE session(
+                    id TEXT NOT NULL, parent_id TEXT, directory TEXT NOT NULL,
+                    title TEXT NOT NULL, cost REAL NOT NULL DEFAULT 0,
+                    time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL
+                );",
+                "id",
+                OpenCodeSchemaViolation::WrongColumnContract,
+            ),
+        ] {
+            let path = opencode_path(name);
+            let db = create_opencode_source_with_session(&path, session_schema);
+            assert_eq!(
+                db.query_row(
+                    "SELECT id FROM migration WHERE id = '20260510033149_session_usage'",
+                    [],
+                    |row| row.get::<_, String>(0),
+                )
+                .unwrap(),
+                "20260510033149_session_usage"
+            );
+            drop(db);
+
+            let error = OpenCodeSqlitePageReader::open(&path).unwrap_err();
+            assert!(matches!(
+                error,
+                OpenCodeSourceError::IncompatibleSchema {
+                    table: "session",
+                    column: Some(column),
+                    violation,
+                } if column == expected_column && violation == expected_violation
+            ));
+            remove_opencode_fixture(&path);
+        }
+    }
+
+    #[test]
+    fn opencode_page_reader_decodes_design_defined_nulls_and_cost_coercions() {
+        assert_eq!(
+            decode_raw_opencode_session("'ses-null', NULL, NULL, NULL, NULL, NULL, NULL").unwrap(),
+            OpenCodeSession {
+                id: "ses-null".into(),
+                parent_id: None,
+                directory: None,
+                title: String::new(),
+                cost: 0.0,
+                time_created: None,
+                time_updated: None,
+            }
+        );
+        for cost in ["'not-a-number'", "X'00FF'", "-2", "1e999"] {
+            let decoded = decode_raw_opencode_session(&format!(
+                "'ses-cost', NULL, '/work', 'Title', {cost}, 10, 11"
+            ))
+            .unwrap();
+            assert_eq!(decoded.cost, 0.0, "cost fixture {cost}");
+        }
+    }
+
+    #[test]
+    fn opencode_page_reader_rejects_malformed_required_text_and_timestamp_values() {
+        for (field, values, violation) in [
+            (
+                "directory",
+                "'ses-dir', NULL, 42, 'Title', 1, 10, 11",
+                OpenCodeFieldViolation::ExpectedText,
+            ),
+            (
+                "title",
+                "'ses-title', NULL, '/work', 42, 1, 10, 11",
+                OpenCodeFieldViolation::ExpectedText,
+            ),
+            (
+                "time_created",
+                "'ses-created', NULL, '/work', 'Title', 1, 'not-a-time', 11",
+                OpenCodeFieldViolation::ExpectedInteger,
+            ),
+            (
+                "time_updated",
+                "'ses-updated', NULL, '/work', 'Title', 1, 10, 1.5",
+                OpenCodeFieldViolation::ExpectedInteger,
+            ),
+        ] {
+            let error = decode_raw_opencode_session(values).unwrap_err();
+            assert!(matches!(
+                error,
+                OpenCodeSourceError::InvalidField {
+                    field: actual_field,
+                    violation: actual_violation,
+                } if actual_field == field && actual_violation == violation
+            ));
+        }
+    }
+
+    #[test]
+    fn opencode_page_reader_cannot_mutate_its_read_only_source_connection() {
+        let path = opencode_path("read-only");
+        let db = create_opencode_source(&path);
+        db.execute(
+            "INSERT INTO session VALUES ('ses-source', NULL, '/work', 'Title', 1, 10, 11)",
+            [],
         )
         .unwrap();
-        drop(db);
 
-        match OpenCodeSqlitePageReader::open(&path) {
-            Err(OpenCodeSourceError::IncompatibleSchema { .. }) => {}
-            outcome => panic!("expected incompatible schema error, got {outcome:?}"),
-        }
+        let reader = OpenCodeSqlitePageReader::open(&path).unwrap();
+        let error = reader
+            .connection
+            .execute("DELETE FROM session WHERE id = 'ses-source'", [])
+            .unwrap_err();
+        assert!(error.to_string().contains("readonly"));
+        assert_eq!(
+            db.query_row("SELECT COUNT(*) FROM session", [], |row| row
+                .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+
+        drop(reader);
+        drop(db);
         remove_opencode_fixture(&path);
     }
 
@@ -594,9 +902,9 @@ mod tests {
                 .map(|session| (session.id.as_str(), session.cost, session.time_created))
                 .collect::<Vec<_>>(),
             vec![
-                ("ses-a", 2.0, 10),
-                ("ses-z", 3.5, 10),
-                ("ses-later", 4.0, 20)
+                ("ses-a", 2.0, Some(10)),
+                ("ses-z", 3.5, Some(10)),
+                ("ses-later", 4.0, Some(20))
             ]
         );
         assert_eq!(page.next_cursor, None);

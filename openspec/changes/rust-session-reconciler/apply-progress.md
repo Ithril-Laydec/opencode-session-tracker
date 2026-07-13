@@ -823,3 +823,60 @@ start or change a cutover import.
 - [ ] 5.3 **N8b:** Cutoff/merge fixtures and temp-destination tests; schema
   metadata, inclusive cutoff, legacy-wins dedupe, defaults, and one atomic
   import. P5 remains blocked.
+
+## N8a Gate Correction: Exact Source Contract and Field Decoding
+
+**Status:** The N8a adversarial-gate findings are corrected without amending
+`2fa3d7b`. This correction remains a persisted-source reader only; it neither
+starts nor changes the N8b cutover import.
+
+### Corrected Findings
+
+- Source-schema failures now carry exact typed context:
+  `IncompatibleSchema { table, column, violation }`. Hermetic fixtures install
+  the required `20260510033149_session_usage` migration row before independently
+  proving missing `cost`, wrong `title` type, nullable `directory`, and non-PK
+  `id` contracts reach their `session` column errors rather than stopping at the
+  migration gate.
+- Field decoding now follows the backfill table rather than relying on
+  `rusqlite` coercion: `directory=NULL` remains `None` for N8b's later
+  project=`""`/cwd=`NULL` mapping; `title=NULL` becomes `""`; and NULL,
+  text/blob, negative, or non-finite `cost` becomes display cost `0`.
+  Nullable `time_created`/`time_updated` remain `None`; non-integer timestamp
+  storage and non-text directory/title return
+  `InvalidField { field, violation }` with `ExpectedInteger` or `ExpectedText`.
+  No unstated numeric timestamp conversion is performed.
+- The page cursor preserves nullable source creation time and has a null-time
+  keyset branch while retaining the existing deterministic non-null
+  `(time_created,id)` 500-row WAL snapshot coverage.
+- A direct `DELETE` through the adapter's connection fails as read-only and the
+  temporary source row count remains unchanged. No user OpenCode database is
+  opened by any test.
+
+### TDD Cycle Evidence
+
+| Task | Test File | Layer | Safety Net | RED | GREEN | TRIANGULATE | REFACTOR |
+|---|---|---|---|---|---|---|---|
+| N8a gate correction | `src/import.rs` | Hermetic SQLite unit/integration (valid-migration source fixtures, raw-value fixtures, WAL fixture) | ✅ `cargo test --locked opencode_page_reader_`: 4/4 before correction. | ✅ Written first — missing typed schema/field variants and nullable DTO contracts failed with `E0432`, `E0026`, `E0599`, and type mismatches. | ✅ 7 targeted page-reader tests pass. | ✅ Valid migration plus four independent schema defects; NULL/default and malformed directory/title/cost/time values; direct failed write/source-count preservation; fake seam, XDG, WAL, 500-row paging, and ordering cover distinct paths. | ✅ Replaced string-only schema failures with table/column/violation enums and isolated text/time/cost decoders; full suite, fmt, and Clippy remain green. |
+
+### Verification
+
+- `cargo test --locked opencode_page_reader_` — **7 passed**, 0 failed.
+- `cargo test --locked` — **89 passed**, 0 failed; 0 doc tests.
+- `cargo fmt --check` and `cargo clippy --locked -- -D warnings` — passed.
+- All source fixtures are temporary SQLite databases or in-memory rows. No real
+  OpenCode database, daemon, systemd, i3, Kitty, restore, workspace, parent
+  repository, cutoff, merge, destination write, marker/retry, projection, or
+  deletion path was accessed.
+
+### Commit Boundary
+
+1. This separate nested correction commit contains only N8a adapter/tests and
+   its OpenSpec evidence. Its final hash is reported by the apply result; the
+   prior N8a commit is not amended.
+
+### Remaining Next Unit
+
+- [ ] 5.3 **N8b:** Cutoff/merge fixtures and temp-destination tests; schema
+  metadata, inclusive cutoff, legacy-wins dedupe, defaults, and one atomic
+  import. P5 remains blocked.
