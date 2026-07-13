@@ -537,6 +537,8 @@ mod tests {
     const BOOT_ID: &str = "550e8400-e29b-41d4-a716-446655440003";
     const HISTORY_PARENT: &str = "ses-history-parent";
     const HISTORY_CHILD: &str = "ses-history-child";
+    const HISTORICAL_SOURCE_CREATED_MS: i64 = 9_000_000_000_000;
+    const ACTOR_BEFORE_HISTORY_SECONDS: u64 = 9_999_999;
 
     static NEXT_LEGACY_DB: AtomicUsize = AtomicUsize::new(0);
 
@@ -648,12 +650,15 @@ mod tests {
     fn historical_parent_and_child_remain_inert_until_a_new_live_binding_and_inventory_arrive() {
         let legacy_path = legacy_path();
         create_legacy_cutoff(&legacy_path);
-        let cutoff_unix_ms = 1_704_067_200_000;
         let mut reader = FakePageReader {
             pages: VecDeque::from([OpenCodeSessionPage {
                 sessions: vec![
-                    historical_session(HISTORY_PARENT, None, cutoff_unix_ms),
-                    historical_session(HISTORY_CHILD, Some(HISTORY_PARENT), cutoff_unix_ms + 1),
+                    historical_session(HISTORY_PARENT, None, HISTORICAL_SOURCE_CREATED_MS),
+                    historical_session(
+                        HISTORY_CHILD,
+                        Some(HISTORY_PARENT),
+                        HISTORICAL_SOURCE_CREATED_MS + 1,
+                    ),
                 ],
                 next_cursor: None,
             }]),
@@ -706,20 +711,31 @@ mod tests {
                 .unwrap(),
             (
                 Some(HISTORY_PARENT.into()),
-                Some(cutoff_unix_ms + 1),
-                Some(cutoff_unix_ms + 10_000_000),
+                Some(HISTORICAL_SOURCE_CREATED_MS + 1),
+                Some(HISTORICAL_SOURCE_CREATED_MS + 10_000_000),
                 0,
             )
         );
 
+        let actor_before_history = time(ACTOR_BEFORE_HISTORY_SECONDS);
+        assert!(HISTORICAL_SOURCE_CREATED_MS > actor_before_history.unix_ms);
+        assert!(HISTORICAL_SOURCE_CREATED_MS as u64 > actor_before_history.monotonic_seconds);
+        assert!(
+            HISTORICAL_SOURCE_CREATED_MS + 10_000_000 > actor_before_history.unix_ms,
+            "both persisted timestamps must be far ahead of the actor wall clock"
+        );
         let mut actor = Actor::restore(store, "generation-a").unwrap();
-        actor.handle(Command::Tick, time(9_999_999)).unwrap();
+        actor.handle(Command::Tick, actor_before_history).unwrap();
 
         assert!(actor.active_bindings().is_empty());
         assert!(actor.liveness_candidates().is_empty());
         assert!(actor.list_priority(None, None).unwrap().is_empty());
         assert!(actor.restore_candidates().unwrap().is_empty());
-        assert!(actor.projection(time(9_999_999)).unwrap().slots.is_empty());
+        assert!(actor
+            .projection(actor_before_history)
+            .unwrap()
+            .slots
+            .is_empty());
 
         actor
             .handle(

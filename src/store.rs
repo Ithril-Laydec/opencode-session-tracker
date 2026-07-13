@@ -669,7 +669,7 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::{DisplayMetadata, Store, StoreError};
-    use crate::rpc::{IntentStatus, SessionRow};
+    use crate::rpc::{IntentStatus, RestoreCandidate, SessionRow};
     use rusqlite::params;
 
     fn add_binding(
@@ -710,6 +710,77 @@ mod tests {
             params![session_id, parent_id, semantic_status, pending_permission, pending_question],
         )
         .unwrap();
+    }
+
+    fn add_restore_binding(
+        store: &Store,
+        binding_id: i64,
+        session_id: &str,
+        state: &str,
+        restore_eligible: bool,
+    ) {
+        let db = store.test_connection();
+        let kitty_pid = binding_id + 100;
+        db.execute(
+            "INSERT OR IGNORE INTO publisher_source VALUES ('restore-publisher', 'generation', 1)",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO opencode_incarnation VALUES ('restore-boot', ?1, ?1, 'opencode')",
+            [binding_id],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO kitty_incarnation VALUES ('restore-boot', ?1, ?2, 'kitty')",
+            params![kitty_pid, binding_id],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO binding(binding_id, session_id, op_boot_id, op_pid, op_starttime_ticks,
+                kitty_boot_id, kitty_pid, kitty_starttime_ticks, publisher_id,
+                publisher_generation, association_generation, state, restore_eligible)
+             VALUES (?1, ?2, 'restore-boot', ?1, ?1, 'restore-boot', ?3, ?1,
+                'restore-publisher', 'generation', ?1, ?4, ?5)",
+            params![binding_id, session_id, kitty_pid, state, restore_eligible],
+        )
+        .unwrap();
+    }
+
+    fn add_restore_intent(
+        store: &mut Store,
+        session_id: &str,
+        status: &str,
+        restore_eligible: bool,
+    ) {
+        store.ensure_session(session_id, 10).unwrap();
+        store
+            .test_connection()
+            .execute(
+                "UPDATE intent_session SET status = ?1, profile = 'personal', cwd = ?2,
+                    title = ?3, preferred_restore_workspace = 13,
+                    preferred_restore_monitor = 'DP-1', restore_eligible = ?4
+                 WHERE session_id = ?5",
+                params![
+                    status,
+                    format!("/cwd/{session_id}"),
+                    format!("Title {session_id}"),
+                    restore_eligible,
+                    session_id,
+                ],
+            )
+            .unwrap();
+    }
+
+    fn restore_candidate(session_id: &str) -> RestoreCandidate {
+        RestoreCandidate {
+            session_id: session_id.into(),
+            cwd: format!("/cwd/{session_id}"),
+            profile: "personal".into(),
+            title: format!("Title {session_id}"),
+            preferred_restore_workspace: Some(13),
+            preferred_restore_monitor: Some("DP-1".into()),
+        }
     }
 
     #[test]
@@ -1065,6 +1136,43 @@ mod tests {
                 .map(|row| row.session_id.as_str())
                 .collect::<Vec<_>>(),
             vec!["ses-root-high", "ses-root-reopen"]
+        );
+    }
+
+    #[test]
+    fn restore_candidates_exclude_ineligible_statuses_and_live_same_session_replacements() {
+        let mut store = Store::in_memory(10).unwrap();
+        for (session_id, status, intent_eligible, binding_id, binding_eligible) in [
+            ("ses-dead-open", "open", true, 1, true),
+            ("ses-dead-reopen", "reopen", true, 2, true),
+            ("ses-closed", "closed", true, 3, true),
+            ("ses-stash", "stash", true, 4, true),
+            ("ses-disabled-intent", "open", false, 5, true),
+            ("ses-disabled-binding", "open", true, 6, false),
+        ] {
+            add_restore_intent(&mut store, session_id, status, intent_eligible);
+            add_restore_binding(&store, binding_id, session_id, "dead", binding_eligible);
+        }
+
+        add_restore_intent(&mut store, "ses-latest-eligible", "open", true);
+        add_restore_binding(&store, 7, "ses-latest-eligible", "dead", false);
+        add_restore_binding(&store, 8, "ses-latest-eligible", "dead", true);
+
+        add_restore_intent(&mut store, "ses-latest-disabled", "open", true);
+        add_restore_binding(&store, 9, "ses-latest-disabled", "dead", true);
+        add_restore_binding(&store, 10, "ses-latest-disabled", "dead", false);
+
+        add_restore_intent(&mut store, "ses-active-replacement", "open", true);
+        add_restore_binding(&store, 11, "ses-active-replacement", "dead", true);
+        add_restore_binding(&store, 12, "ses-active-replacement", "active", true);
+
+        assert_eq!(
+            store.restore_candidates().unwrap(),
+            vec![
+                restore_candidate("ses-dead-open"),
+                restore_candidate("ses-dead-reopen"),
+                restore_candidate("ses-latest-eligible"),
+            ]
         );
     }
 }
