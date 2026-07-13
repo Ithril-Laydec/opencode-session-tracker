@@ -624,3 +624,78 @@ coverage without reintroducing direct database behavior.
 ### Remaining Next Unit
 
 - [ ] 5.1 **P4:** Parent service units and installer only.
+
+## P4: Parent Service Units and Atomic Installer
+
+**Status:** Task 5.1 / P4 is complete. The parent now owns the exact disabled
+systemd user-unit definitions and the only installer that builds, installs,
+enables, and starts them. No live installation, systemctl command, daemon, or
+graphical-session script was run; every installer invocation used isolated
+HOME/PATH/cargo/systemctl/mv mocks.
+
+### Scope Delivered
+
+- `session-reconciler.service` is a foreground `Type=simple` user service,
+  ordered with and part of `graphical-session.target`. It uses
+  `Restart=on-failure` with `RestartSec=2`, a mode-0700
+  `opencode-session-reconciler` runtime directory, and exact runtime/data/log
+  environment values. Thus a daemon process that exits nonzero while not ready
+  is restarted by systemd after two seconds.
+- `oc-restore.service` is a distinct non-restarting `Type=oneshot` that is
+  ordered after and requires the daemon, and is also part of and wanted by the
+  graphical session target.
+- `install.sh` builds the nested locked release crate, stages a mode-0755 binary
+  and mode-0644 units before publishing anything, atomically replaces each
+  destination, and restores already-replaced artifacts if a later pre-systemd
+  publish fails. Only after all files are coherent does it plan
+  `daemon-reload`, enable both units, then start the daemon before restore.
+- The existing `st` alias still points at the nested CLI entrypoint. Its parent
+  file had unrelated changes and was intentionally neither modified nor staged.
+
+### Files
+
+| File | Action | Purpose |
+|---|---|---|
+| parent `system/session-reconciler/systemd/session-reconciler.service` | Added | Foreground daemon unit with graphical-session, runtime, restart, and XDG contract. |
+| parent `system/session-reconciler/systemd/oc-restore.service` | Added | Daemon-dependent, non-restarting restore oneshot. |
+| parent `system/session-reconciler/scripts/install.sh` | Added | Locked nested build, atomic install, mocked systemd action plan, and pre-manager rollback. |
+| parent `system/session-reconciler/tests/install.bats` | Added | Static unit-parser plus isolated installer, mode, ordering, idempotency, and rollback coverage. |
+| `tasks.md`, `apply-progress.md` | Updated | Mark P4 complete and record cumulative evidence. |
+
+### TDD Cycle Evidence
+
+| Task | Test File | Layer | Safety Net | RED | GREEN | TRIANGULATE | REFACTOR |
+|---|---|---|---|---|---|---|---|
+| 5.1 / P4 | parent `system/session-reconciler/tests/install.bats` | Hermetic BATS (static parser + fake cargo/systemctl/install/mv) | N/A — all P4 units, installer, and tests are new; existing `st` alias was read-only. | ✅ Written first — seven acceptance cases failed against absent unit/install paths; the existing alias regression already passed. | ✅ `bats system/session-reconciler/tests/install.bats`: 8/8 passed after the minimum unit and installer implementation. | ✅ Exact daemon/restore contracts, parser validation, release build/modes/action order, idempotent update, staging failure preservation, and partial-publish rollback exercise independent branches. | ✅ Clean — centralized artifact destinations and one EXIT rollback boundary keep staging/publish behavior small; focused BATS remained green. |
+
+### Verification
+
+- `bats system/session-reconciler/tests/install.bats` — **8 passed**, 0 failed.
+- `bash -n system/session-reconciler/scripts/install.sh` — passed.
+- `systemd-analyze verify --user` — passed against isolated copies with only
+  `ExecStart` neutralized for static parsing; it started no unit.
+- `git diff --check -- system/session-reconciler` — passed.
+- `bats --jobs $(nproc) --recursive system/ tests/` — P4 cases passed (8/8).
+  The wider current suite had 15 unrelated `system/wm` workspace-sync failures
+  and one explicit skip; P4 did not modify that subsystem.
+- No live installer, systemctl invocation, daemon, OpenCode session, i3, Kitty,
+  Polybar, restore, or workspace command was run.
+
+### Deferred Conflict
+
+The P4 unit correctly restarts a **nonzero** daemon exit after two seconds, but
+the existing nested `src/main.rs` prints configuration/service errors and then
+returns from `main`, which normally exits zero. Making not-ready daemon startup
+itself nonzero is nested runtime work outside P4's parent-unit boundary; do not
+silently fold it into N8/P5 or this task.
+
+### P4 Commit Boundary
+
+1. Parent implementation/tests and nested OpenSpec progress are separate local
+   commits. Their final hashes are reported by the apply result; the parent
+   gitlink remains unstaged and P5 remains blocked by N8a–N8e.
+
+### Remaining Next Unit
+
+- [ ] 5.2 **N8a:** Persisted OpenCode page-reader adapter only. P5 remains
+  blocked; no N8 or P5 implementation was started by P4.
