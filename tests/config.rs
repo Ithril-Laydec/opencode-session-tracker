@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use session_reconciler::config::{Config, Schedule};
+use session_reconciler::config::{fresh_generation, Config, Schedule};
 
 #[test]
 fn config_uses_the_exact_xdg_reconciler_paths_and_required_schedule() {
@@ -27,4 +27,17 @@ fn config_uses_the_exact_xdg_reconciler_paths_and_required_schedule() {
             removal_seconds: 30,
         }
     );
+}
+
+#[test]
+fn each_daemon_start_receives_a_distinct_uuid_v4_generation() {
+    let first = fresh_generation();
+    let second = fresh_generation();
+
+    assert_ne!(first, second);
+    for generation in [first, second] {
+        assert_eq!(generation.len(), 36);
+        assert_eq!(&generation[14..15], "4");
+        assert!(matches!(&generation[19..20], "8" | "9" | "a" | "b"));
+    }
 }

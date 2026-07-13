@@ -1,5 +1,7 @@
 use std::path::{Path, PathBuf};
 
+use uuid::Uuid;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Schedule {
     pub inventory_seconds: u64,
@@ -31,4 +33,8 @@ impl Config {
             },
         }
     }
+}
+
+pub fn fresh_generation() -> String {
+    Uuid::new_v4().to_string()
 }
