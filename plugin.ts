@@ -43,7 +43,7 @@ export const SessionTracker: Plugin = async ({ client, directory }) => {
     : undefined
   const sessionId = currentSessionId()
   const socket = resolvePublisherSocket(process.env)
-  if (!opencode || !sessionId || !socket) return {}
+  if (!opencode || !socket) return {}
 
   return createSessionTrackerHooks(createSessionObservationPublisher({
     client: client as any,

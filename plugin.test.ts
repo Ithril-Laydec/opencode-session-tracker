@@ -1174,6 +1174,40 @@ describe("N6 — bounded publisher lifecycle", () => {
     expect(attempts).toBeLessThanOrEqual(3)
     expect(publisher.stats().transportFailures).toBe(attempts)
   })
+
+  test("binds a new session from its first event before publishing its inventory", async () => {
+    const sent: any[] = []
+    const publisher = createSessionObservationPublisher({
+      client: {
+        session: {
+          list: async () => ({ data: [{ id: "ses-new", title: "New" }] }),
+          status: async () => ({ data: { "ses-new": { type: "idle" } } }),
+          messages: async () => ({ data: [] }),
+        },
+        permission: { list: async () => ({ data: [] }) },
+        question: { list: async () => ({ data: [] }) },
+      },
+      sessionId: undefined as any,
+      cwd: "/project",
+      identity: {
+        opencode: { boot_id: "00000000-0000-4000-8000-000000000001", pid: 101, starttime_ticks: 11 },
+        kitty: null,
+      },
+      timer: { setInterval: () => undefined, clearInterval: () => {} },
+      transport: { send: async (line: string) => {
+        sent.push(JSON.parse(line))
+        return { ok: true }
+      } },
+    })
+
+    publisher.start()
+    await publisher.flush()
+    publisher.publishEvent({ type: "session.created", properties: { info: { id: "ses-new" } } })
+    await publisher.flush()
+
+    expect(sent.map((message) => message.kind)).toEqual(["hello", "inventory", "event"])
+    expect(sent.map((message) => message.session_id)).toEqual(["ses-new", "ses-new", "ses-new"])
+  })
 })
 
 describe("N6 — OpenCode hook boundary", () => {

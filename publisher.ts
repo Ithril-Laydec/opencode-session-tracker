@@ -85,7 +85,7 @@ export type PublisherStats = {
 
 export type SessionObservationPublisherOptions = {
   client: OpenCodeInventoryClient
-  sessionId: string
+  sessionId?: string
   cwd: string
   profile?: string
   identity: { opencode: ProcessIncarnation; kitty: ProcessIncarnation | null }
@@ -135,7 +135,8 @@ export class SessionObservationPublisher {
   private readonly generation: string
   private readonly timer: PublisherTimer
   private readonly queueCapacity: number
-  private hello: PublisherMessage
+  private hello: PublisherMessage | undefined
+  private sessionId: string | undefined
   private readonly queue: PublisherMessage[] = []
   private readonly statsValue: PublisherStats = {
     dropped: 0,
@@ -152,6 +153,8 @@ export class SessionObservationPublisher {
   private reconnectInventorySequence: number | undefined
   private retryPending = false
   private recoveryActive = false
+  private initialInventoryPending = false
+  private readonly heldEvents: PublisherMessage[] = []
 
   constructor(private readonly options: SessionObservationPublisherOptions) {
     const randomUuid = options.randomUuid ?? (() => crypto.randomUUID())
@@ -159,14 +162,17 @@ export class SessionObservationPublisher {
     this.generation = randomUuid()
     this.timer = options.timer ?? realTimer
     this.queueCapacity = options.queueCapacity ?? 128
-    this.hello = this.message("hello", {})
+    this.sessionId = options.sessionId
+    if (this.sessionId) this.hello = this.message("hello", {})
   }
 
   start(): void {
     if (this.started) return
     this.started = true
-    this.enqueue(this.hello)
-    this.requestInventory()
+    if (this.hello) {
+      this.enqueue(this.hello)
+      this.requestInventory()
+    }
     this.interval = this.timer.setInterval(() => this.requestInventory(), 2_000)
   }
 
@@ -174,13 +180,21 @@ export class SessionObservationPublisher {
     if (!this.started) return
     this.started = false
     this.timer.clearInterval(this.interval)
+    if (!this.hello) return
     this.enqueue(this.message("goodbye", { disable_restore: true }))
   }
 
   publishEvent(event: unknown): void {
     const hint = eventHint(event)
     if (!hint) return
-    this.enqueue(this.message("event", { name: hint.name, session_id: hint.sessionId }))
+    if (!this.hello) this.activate(hint.sessionId)
+    const message = this.message("event", { name: hint.name, session_id: hint.sessionId })
+    if (this.initialInventoryPending) {
+      if (this.heldEvents.length === this.queueCapacity) this.statsValue.dropped++
+      else this.heldEvents.push(message)
+      return
+    }
+    this.enqueue(message)
   }
 
   stats(): PublisherStats {
@@ -205,7 +219,7 @@ export class SessionObservationPublisher {
       publisher: { id: this.publisherId, generation: this.generation, seq: sequence },
       opencode: this.options.identity.opencode,
       kitty: this.options.identity.kitty,
-      session_id: this.options.sessionId,
+      session_id: this.sessionId!,
       profile: this.options.profile ?? "personal",
       cwd: this.options.cwd,
       payload,
@@ -241,9 +255,15 @@ export class SessionObservationPublisher {
       this.queue.push(message)
     }
     this.startDrain()
+    if (message.kind === "inventory" && this.initialInventoryPending) {
+      this.initialInventoryPending = false
+      const held = this.heldEvents.splice(0)
+      for (const event of held) this.enqueue(event)
+    }
   }
 
   private requestInventory(reconnect = false): void {
+    if (!this.hello) return
     if (reconnect && this.reconnectInventorySequence === undefined) {
       this.reconnectInventorySequence = this.takeSequence()
     }
@@ -318,6 +338,14 @@ export class SessionObservationPublisher {
     if (requestInventory) this.requestInventory(true)
     else this.inventoryRequested = false
     this.queue.push(...goodbyes)
+  }
+
+  private activate(sessionId: string): void {
+    this.sessionId = sessionId
+    this.hello = this.message("hello", {})
+    this.initialInventoryPending = true
+    this.enqueue(this.hello)
+    this.requestInventory(true)
   }
 }
 
