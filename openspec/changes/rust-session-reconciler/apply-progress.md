@@ -1069,3 +1069,61 @@ existing independent validation flow.
 
 - [ ] 5.6 **N8e:** Legacy writer/package removal only. P5 remains blocked until
   N8e is green; no parent or P5 work started.
+
+## N8d Gate Correction: Clock Inertness and Restore-Candidate Matrix
+
+**Status:** The failed N8d gate is corrected without amending the prior N8d
+commits or beginning N8e. The correction adds runtime proof only; the existing
+actor and store behavior required no production implementation change.
+
+### Corrected Findings
+
+- The historical parent/child fake now persists `created` and `updated` source
+  timestamps at `9,000,000,000,000+` milliseconds, far beyond both the actor's
+  9,999,999-second monotonic clock and 9,999,999,000-millisecond wall clock.
+  A tick at those actor clocks still produces no binding, liveness candidate,
+  list-priority row, restore candidate, or snapshot slot; later independent
+  hello/collector/inventory validation remains the only promotion path.
+- Store-level runtime coverage now verifies `restore_candidates` excludes
+  `closed`, `stash`, intent-disabled, binding-disabled, latest-disabled, and
+  active same-session replacement rows. It returns only open/reopen eligible
+  rows, in deterministic session-ID order, including a same-session pair where
+  only the latest dead binding is eligible.
+- No source, schema, actor, store, parent, N8e deletion, package, gitlink, P5,
+  or live cutover behavior changed.
+
+### Files
+
+| File | Action | Purpose |
+|---|---|---|
+| `src/actor.rs` | Modified | Makes the source-time-versus-actor-clock precondition explicit in the historical safety fake. |
+| `src/store.rs` | Modified | Adds a hermetic runtime exclusion and latest-dead selection matrix for the existing restore-candidate query. |
+| `openspec/changes/rust-session-reconciler/apply-progress.md` | Modified | Records this N8d corrective TDD evidence. |
+
+### TDD Cycle Evidence
+
+| Task | Test File | Layer | Safety Net | RED | GREEN | TRIANGULATE | REFACTOR |
+|---|---|---|---|---|---|---|---|
+| 5.5 / N8d gate correction | `src/{actor,store}.rs` | Hermetic actor/store integration (fake page reader + temp SQLite) | ✅ `cargo test --locked --lib actor::tests`: 1/1; `cargo test --locked --lib store::tests`: 4/4 before correction | ✅ Tests written first. Coverage-only correction: the existing implementation was already green, so no behavior defect or production edit was exposed. | ✅ Both targeted runtime cases passed with the existing actor/store behavior. | ✅ Source created/updated times beyond both actor clocks; closed/stash; disabled intent/binding; latest enabled versus latest disabled dead associations; active same-session replacement; deterministic multi-candidate ordering. | ✅ `cargo fmt` and both targeted tests stayed green; helpers isolate only the binding/intent state needed for the query matrix. |
+
+### Verification
+
+- `cargo test --locked --lib actor::tests::historical_parent_and_child_remain_inert_until_a_new_live_binding_and_inventory_arrive` — **1 passed**, 0 failed.
+- `cargo test --locked --lib store::tests::restore_candidates_exclude_ineligible_statuses_and_live_same_session_replacements` — **1 passed**, 0 failed.
+- `cargo test --locked` — **100 passed**, 0 failed; 0 doc tests.
+- `cargo fmt --check` — passed.
+- `cargo clippy --locked -- -D warnings` — passed.
+- `git diff --check` — passed before the correction commit.
+- No live OpenCode database, daemon, systemd, i3, Kitty, Polybar, restore,
+  workspace, parent-dotfiles, N8e, or cutover command was accessed or run.
+
+### Commit Boundary
+
+1. `48ecec6` — `test(reconciler): close historical safety gaps` (140 changed
+   lines: 132 additions, 8 deletions; below the 800-line hard limit).
+2. This OpenSpec TDD-progress update is a separate local documentation commit.
+
+### Remaining Next Unit
+
+- [ ] 5.6 **N8e:** Legacy writer/package removal only. P5 remains blocked until
+  N8e is green; no N8e, parent, or P5 work started.
