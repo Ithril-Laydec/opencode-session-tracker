@@ -162,7 +162,7 @@ impl CommandRunner for SystemCommandRunner {
                     AdapterError::Unavailable
                 }
             })?;
-        if !output.status.success() && !(program == "xdotool" && output.status.code() == Some(1)) {
+        if !(output.status.success() || (program == "xdotool" && output.status.code() == Some(1))) {
             return Err(AdapterError::Unavailable);
         }
         String::from_utf8(output.stdout).map_err(|_| AdapterError::Unavailable)
@@ -178,6 +178,12 @@ impl SystemClock {
         Self {
             started: Instant::now(),
         }
+    }
+}
+
+impl Default for SystemClock {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
