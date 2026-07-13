@@ -18,7 +18,7 @@ use tokio::{
 };
 
 use crate::{
-    actor::{Actor, ActorError, Command, Timestamp},
+    actor::{Actor, ActorError, Command, InventoryRequest, Timestamp},
     collectors::{
         proc::{AdapterError, LinuxProc},
         CollectorOutcome, CommandRunner, LivenessCollector,
@@ -122,6 +122,17 @@ pub trait LivenessSource: Clone + Send + 'static {
     ) -> CollectorOutcome<crate::domain::Location>;
 }
 
+pub trait InventoryRequester {
+    fn request(&self, requests: &[InventoryRequest]);
+}
+
+#[derive(Clone, Copy)]
+struct NoopInventoryRequester;
+
+impl InventoryRequester for NoopInventoryRequester {
+    fn request(&self, _requests: &[InventoryRequest]) {}
+}
+
 #[derive(Clone, Copy)]
 struct NoopLivenessSource;
 
@@ -218,30 +229,37 @@ where
         clock,
         snapshot_path,
         NoopLivenessSource,
+        NoopInventoryRequester,
         shutdown,
     )
     .await
 }
 
-async fn run_until_shutdown_with_liveness<C, L, F>(
+async fn run_until_shutdown_with_liveness<C, L, R, F>(
     mut actor: Actor,
     mut receiver: Receiver<Command>,
     clock: &C,
     snapshot_path: &Path,
     liveness: L,
+    inventory: R,
     shutdown: F,
 ) -> Result<(), ServiceError>
 where
     C: Clock,
     L: LivenessSource,
+    R: InventoryRequester,
     F: Future<Output = ()>,
 {
     let mut schedule = ReconciliationSchedule::new();
     let initial = clock.now();
-    if schedule.due(initial.monotonic_seconds).liveness {
-        reconcile_liveness(&mut actor, liveness.clone(), initial).await?;
-    }
-    actor.handle(Command::Tick, initial)?;
+    reconcile_due(
+        &mut actor,
+        liveness.clone(),
+        &inventory,
+        schedule.due(initial.monotonic_seconds),
+        initial,
+    )
+    .await?;
     write_snapshot(&mut actor, snapshot_path, initial)?;
 
     let mut tick = tokio::time::interval(Duration::from_secs(1));
@@ -261,15 +279,34 @@ where
             _ = tick.tick() => {
                 let now = clock.now();
                 let due = schedule.due(now.monotonic_seconds);
-                if due.liveness {
-                    reconcile_liveness(&mut actor, liveness.clone(), now).await?;
-                }
-                actor.handle(Command::Tick, now)?;
+                reconcile_due(&mut actor, liveness.clone(), &inventory, due, now).await?;
                 write_snapshot(&mut actor, snapshot_path, now)?;
             },
         }
     }
     write_snapshot(&mut actor, snapshot_path, clock.now())?;
+    Ok(())
+}
+
+pub async fn reconcile_due<L, R>(
+    actor: &mut Actor,
+    liveness: L,
+    inventory: &R,
+    due: ReconciliationRequest,
+    now: Timestamp,
+) -> Result<(), ServiceError>
+where
+    L: LivenessSource,
+    R: InventoryRequester,
+{
+    if due.liveness {
+        reconcile_liveness(actor, liveness, now).await?;
+    }
+    if due.inventory {
+        actor.handle(Command::InventoryDue, now)?;
+        inventory.request(actor.inventory_requests());
+    }
+    actor.handle(Command::Tick, now)?;
     Ok(())
 }
 
@@ -322,6 +359,7 @@ where
         &clock,
         &config.snapshot_path,
         SystemLivenessSource,
+        NoopInventoryRequester,
         shutdown,
     )
     .await;

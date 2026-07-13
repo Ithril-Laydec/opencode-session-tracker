@@ -160,6 +160,67 @@ fn absent_or_transient_association_validation_keeps_publisher_semantics_hidden()
 }
 
 #[test]
+fn inventory_due_tracks_a_pending_complete_inventory_without_fabricating_semantics() {
+    let mut actor = Actor::new(Store::in_memory(0).unwrap(), "generation-a");
+    actor
+        .handle(
+            Command::Publisher(publisher(PublisherKind::Hello, 1, json!({}))),
+            time(0),
+        )
+        .unwrap();
+    actor
+        .handle(
+            Command::Liveness {
+                binding: binding(),
+                outcome: CollectorOutcome::Live(Location::new(3, "DP-1")),
+            },
+            time(1),
+        )
+        .unwrap();
+
+    actor.handle(Command::InventoryDue, time(2)).unwrap();
+
+    assert_eq!(actor.inventory_requests().len(), 1);
+    assert_eq!(
+        actor.projection(time(6)).unwrap().slots,
+        std::collections::BTreeMap::from([(
+            "3".into(),
+            Slot {
+                color: Color::Unknown,
+                degraded: true,
+            },
+        )])
+    );
+
+    actor
+        .handle(
+            Command::Publisher(publisher(
+                PublisherKind::Inventory,
+                2,
+                json!({
+                    "sessions": [{"id": "ses-root", "parent_id": null, "status": "idle"}],
+                    "pending_permissions": [],
+                    "pending_questions": [],
+                }),
+            )),
+            time(7),
+        )
+        .unwrap();
+
+    assert!(actor.inventory_requests().is_empty());
+    assert_eq!(
+        actor.projection(time(7)).unwrap().slots,
+        std::collections::BTreeMap::from([(
+            "3".into(),
+            Slot {
+                color: Color::Idle,
+                degraded: false,
+            },
+        )])
+    );
+}
+
+#[test]
 fn reducer_keeps_a_live_slot_but_marks_it_degraded_after_five_seconds() {
     let mut actor = Actor::new(Store::in_memory(0).unwrap(), "generation-a");
 

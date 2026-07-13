@@ -1,18 +1,22 @@
 use std::{
     fs,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
 };
 
 use session_reconciler::{
-    actor::{Actor, Command, Timestamp},
+    actor::{Actor, Command, InventoryRequest, Timestamp},
     collectors::CollectorOutcome,
     config::{Config, Schedule},
     domain::{BindingId, Location, ProcessIdentity},
     ipc::{ProcessDto, PublisherEnvelope, PublisherIdentity, PublisherKind},
     service::{
-        command_channel, reconcile_liveness, run_daemon_until_shutdown, run_until_shutdown, Clock,
-        LivenessSource, QueueResult, ReconciliationSchedule, ACTOR_QUEUE_CAPACITY,
+        command_channel, reconcile_due, reconcile_liveness, run_daemon_until_shutdown,
+        run_until_shutdown, Clock, InventoryRequester, LivenessSource, QueueResult,
+        ReconciliationRequest, ReconciliationSchedule, ACTOR_QUEUE_CAPACITY,
     },
     store::Store,
 };
@@ -68,6 +72,15 @@ struct LiveLiveness;
 impl LivenessSource for LiveLiveness {
     fn collect(&self, _binding: &BindingId) -> CollectorOutcome<Location> {
         CollectorOutcome::Live(Location::new(13, "DP-1"))
+    }
+}
+
+#[derive(Clone, Default)]
+struct RecordingInventoryRequester(Arc<Mutex<Vec<InventoryRequest>>>);
+
+impl InventoryRequester for RecordingInventoryRequester {
+    fn request(&self, requests: &[InventoryRequest]) {
+        self.0.lock().unwrap().extend_from_slice(requests);
     }
 }
 
@@ -366,4 +379,53 @@ async fn scheduled_liveness_promotes_a_pending_hello_only_after_a_live_collector
             .len(),
         1
     );
+}
+
+#[tokio::test]
+async fn inventory_due_is_dispatched_as_a_complete_inventory_request_for_each_active_publisher() {
+    let mut actor = Actor::new(Store::in_memory(0).unwrap(), "generation-a");
+    actor
+        .handle(
+            Command::Publisher(publisher(PublisherKind::Hello, 1, serde_json::json!({}))),
+            Timestamp {
+                monotonic_seconds: 0,
+                unix_ms: 0,
+            },
+        )
+        .unwrap();
+    actor
+        .handle(
+            Command::Liveness {
+                binding: binding(),
+                outcome: CollectorOutcome::Live(Location::new(3, "DP-1")),
+            },
+            Timestamp {
+                monotonic_seconds: 1,
+                unix_ms: 1_000,
+            },
+        )
+        .unwrap();
+    let requests = RecordingInventoryRequester::default();
+
+    reconcile_due(
+        &mut actor,
+        LiveLiveness,
+        &requests,
+        ReconciliationRequest {
+            full: false,
+            inventory: true,
+            liveness: false,
+        },
+        Timestamp {
+            monotonic_seconds: 2,
+            unix_ms: 2_000,
+        },
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(actor.inventory_requests().len(), 1);
+    let dispatched = requests.0.lock().unwrap();
+    assert_eq!(dispatched.len(), 1);
+    assert_eq!(dispatched[0].binding, binding());
 }

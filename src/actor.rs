@@ -26,7 +26,14 @@ pub enum Command {
         binding: BindingId,
         outcome: CollectorOutcome<Location>,
     },
+    InventoryDue,
     Tick,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct InventoryRequest {
+    pub binding: BindingId,
+    pub source: PublisherSource,
 }
 
 #[derive(Debug)]
@@ -48,6 +55,8 @@ pub struct Actor {
     daemon_generation: String,
     bindings: Vec<BindingId>,
     pending: Vec<PendingAssociation>,
+    active_sources: Vec<InventoryRequest>,
+    inventory_due: Vec<InventoryRequest>,
 }
 
 #[derive(Clone)]
@@ -66,6 +75,8 @@ impl Actor {
             daemon_generation: daemon_generation.into(),
             bindings: Vec::new(),
             pending: Vec::new(),
+            active_sources: Vec::new(),
+            inventory_due: Vec::new(),
         }
     }
 
@@ -105,6 +116,16 @@ impl Actor {
                 }
                 Ok(())
             }
+            Command::InventoryDue => {
+                for association in &self.active_sources {
+                    if self.reducer.state(&association.binding) == Some(BindingState::Active)
+                        && !self.inventory_due.contains(association)
+                    {
+                        self.inventory_due.push(association.clone());
+                    }
+                }
+                Ok(())
+            }
             Command::Tick => {
                 self.reducer.expire_liveness(now.monotonic_seconds);
                 for binding in &self.bindings {
@@ -112,6 +133,9 @@ impl Actor {
                         self.store.set_binding_state(binding, BindingState::Dead)?;
                     }
                 }
+                self.inventory_due.retain(|association| {
+                    self.reducer.state(&association.binding) == Some(BindingState::Active)
+                });
                 Ok(())
             }
         }
@@ -188,6 +212,10 @@ impl Actor {
             }
         }
         candidates
+    }
+
+    pub fn inventory_requests(&self) -> &[InventoryRequest] {
+        &self.inventory_due
     }
 
     fn handle_publisher(
@@ -271,6 +299,8 @@ impl Actor {
                         &records,
                         now.unix_ms,
                     )?;
+                    self.inventory_due
+                        .retain(|request| request.binding != binding || request.source != source);
                 }
             }
             PublisherKind::Goodbye => {
@@ -352,8 +382,21 @@ impl Actor {
                 )?;
                 self.store
                     .set_binding_location(&association.binding, &location)?;
+                let active = InventoryRequest {
+                    binding: association.binding.clone(),
+                    source: association.source.clone(),
+                };
                 if !self.bindings.contains(&association.binding) {
                     self.bindings.push(association.binding);
+                }
+                if let Some(existing) = self
+                    .active_sources
+                    .iter_mut()
+                    .find(|existing| existing.binding == active.binding)
+                {
+                    *existing = active;
+                } else {
+                    self.active_sources.push(active);
                 }
                 self.pending.remove(index);
                 Ok(())
