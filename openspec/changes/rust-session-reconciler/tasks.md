@@ -48,7 +48,7 @@ Units `N*` are standalone `session-tracker` commits; `P*` are parent-dotfiles co
 
 - [x] 2.1 **N4 corrective:** RED Unix-socket/RPC DTO tests; GREEN bounded NDJSON, publisher dedupe, strict generic request/reply envelopes, and all RPC requests.
 - [x] 2.2 **N4 corrective gate:** Test and retain validated-live-root `list_priority` SQL `status IN ('open','reopen')`; reject unbound/dead/child/closed/stash before priority ordering.
-- [x] 2.3 **N5:** RED reducer/restart tests; GREEN `src/main.rs`, `src/config.rs`, `src/service.rs`, `src/actor.rs`, `src/snapshot.rs` sole writer, queue policy, reconciliation, snapshots.
+- [x] 2.3 **N5:** Corrected after the failed gate — RED reducer/restart tests; GREEN collector-validated association promotion, inventory due/consume contract, restart/overdue reconciliation, lifecycle, and snapshots.
 
 ## Phase 3: Nested Consumer Cutover
 

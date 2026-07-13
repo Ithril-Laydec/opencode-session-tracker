@@ -169,3 +169,51 @@ publisher messages to its bounded queue.
 ### Remaining Next Unit
 
 - [ ] 3.1 **N6:** publisher implementation only; no N6 plugin/CLI/parent work was started by N5.
+
+## N5 Gate Correction: Validation, Inventory, and Restart
+
+**Status:** The failed N5 gate is corrected. This section supersedes the prior
+N5 completion claim only for the gate findings; the disk-full recovery evidence
+above remains the audit trail.
+
+### Corrected Findings
+
+- `hello` now records only an in-memory pending association. It cannot write an
+  active binding, restore eligibility, inventory semantics, or projection until
+  the exact OpenCode/Kitty/window collector result is `Live`.
+- The 1-second collector pass validates both pending and active associations.
+  Definitive absence removes a pending association or marks a durable candidate
+  dead; transient collection failure remains hidden and is retried.
+- The 2-second schedule now executes `Command::InventoryDue`, retains one exact
+  complete-inventory request per active publisher association, and clears it only
+  after an accepted complete inventory. N6 remains the push publisher/transport
+  consumer of this N5 request state; no plugin work was added.
+- `Actor::restore` loads only durable active associations as hidden candidates.
+  Startup and overdue full reconciliation validate them before any projection;
+  valid candidates rebuild after a new inventory, while absent candidates become
+  dead and remain hidden.
+- Graceful daemon shutdown stops socket acceptance before the final snapshot.
+  An `EADDRINUSE` path performs a v1 `status` request with 200ms connect/read/
+  write bounds; only a nonresponsive runtime socket is removed.
+
+### TDD Cycle Evidence
+
+| Task | Test File | Layer | Safety Net | RED | GREEN | TRIANGULATE | REFACTOR |
+|---|---|---|---|---|---|---|---|
+| 2.3 / N5 gate correction | `tests/{actor,service,ipc}.rs` | Integration (temp SQLite, fake collectors, Unix sockets) | ✅ prior N5 `cargo test --locked`: 69/69 | ✅ Unvalidated hello asserted active and failed; scheduled promotion asserted empty and failed; inventory-due and restore APIs were absent; v1 status listener API was absent. | ✅ 77/77 final suite passes. | ✅ Live versus absent/transient association outcomes; missing versus accepted complete inventory; valid versus absent restart; normal versus overdue reconcile; stale versus status-responsive runtime socket. | ✅ Extracted durable association query and actor restore; formatter and Clippy remain clean. |
+
+### Verification
+
+- `cargo metadata --locked --no-deps`, `cargo check --locked` — passed.
+- Targeted RED/GREEN: `cargo test --locked --test {actor,service,ipc}` — passed.
+- `cargo test --locked` — **77 passed**, 0 failed; 0 doc tests.
+- `cargo fmt --check` and `cargo clippy --locked -- -D warnings` — passed.
+- No live i3, Kitty, Polybar, restore, workspace, or daemon command was executed.
+
+### Correction Commit Boundary
+
+1. `568df50` — `fix(reconciler): validate hello before activation` (175 changed lines).
+2. `9914dc3` — `fix(reconciler): validate pending associations on schedule` (76 changed lines).
+3. `288910a` — `feat(reconciler): dispatch scheduled inventory requests` (232 changed lines).
+4. `6628039` — `fix(reconciler): revalidate durable bindings after restart` (209 changed lines).
+5. `e9adcac` — `fix(reconciler): stop cleanly before final projection` (233 changed lines).
