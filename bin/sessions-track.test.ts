@@ -1,0 +1,117 @@
+import { afterEach, describe, expect, test } from "bun:test"
+import { mkdtemp, rm } from "node:fs/promises"
+import { createServer, type Server } from "node:net"
+import { tmpdir } from "node:os"
+import { join } from "node:path"
+import { stripAnsi } from "./lib/ui"
+
+const projectRoot = join(import.meta.dir, "..")
+const temporaryDirectories: string[] = []
+
+afterEach(async () => {
+  await Promise.all(temporaryDirectories.splice(0).map((directory) => rm(directory, { force: true, recursive: true })))
+})
+
+async function temporaryDirectory(): Promise<string> {
+  const directory = await mkdtemp(join(tmpdir(), "sessions-track-cli-"))
+  temporaryDirectories.push(directory)
+  return directory
+}
+
+async function listen(server: Server, socketPath: string): Promise<void> {
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject)
+    server.listen(socketPath, () => {
+      server.off("error", reject)
+      resolve()
+    })
+  })
+}
+
+async function close(server: Server): Promise<void> {
+  await new Promise<void>((resolve, reject) => {
+    server.close((error) => error ? reject(error) : resolve())
+  })
+}
+
+describe("sessions-track executable", () => {
+  test("uses the fake reconciler daemon for --list instead of opening a tracker database", async () => {
+    const runtimeDirectory = await temporaryDirectory()
+    const homeDirectory = await temporaryDirectory()
+    const socketPath = join(runtimeDirectory, "reconciler.sock")
+    const requests: Array<Record<string, unknown>> = []
+    const server = createServer((socket) => {
+      socket.setEncoding("utf8")
+      socket.once("data", (line: string) => {
+        const request = JSON.parse(line) as Record<string, unknown>
+        requests.push(request)
+        socket.end(`${JSON.stringify({
+          v: 1,
+          kind: "reply",
+          request_id: request.request_id,
+          ok: true,
+          data: [{
+            session_id: "ses_process",
+            project: "/project",
+            cwd: "/project",
+            title: "Process session",
+            branch: "main",
+            cost: 1.25,
+            status: "open",
+            priority: 0,
+            profile: "personal",
+            created_at_unix_ms: 1_704_067_200_000,
+            updated_at_unix_ms: 1_704_067_201_000,
+            effective_state: "idle",
+            workspace: 3,
+          }],
+        })}\n`)
+      })
+    })
+    await listen(server, socketPath)
+
+    try {
+      const child = Bun.spawn({
+        cmd: [process.execPath, "bin/sessions-track", "--list", "--all"],
+        cwd: projectRoot,
+        env: { ...process.env, HOME: homeDirectory, SESSION_RECONCILER_RUNTIME_DIR: runtimeDirectory },
+        stdout: "pipe",
+        stderr: "pipe",
+      })
+      const [exitCode, stdout, stderr] = await Promise.all([
+        child.exited,
+        new Response(child.stdout).text(),
+        new Response(child.stderr).text(),
+      ])
+
+      expect(exitCode).toBe(0)
+      expect(requests).toHaveLength(1)
+      expect(requests[0].op).toBe("list")
+      expect(requests[0].args).toEqual({ project: null })
+      expect(stripAnsi(stdout)).toContain("Process session")
+      expect(stripAnsi(stdout)).toContain("$1.25")
+      expect(stderr).toBe("")
+    } finally {
+      await close(server)
+    }
+  })
+
+  test("st prints the exact help without requiring a TTY or a daemon", async () => {
+    const child = Bun.spawn({
+      cmd: ["bash", "bin/st", "--help"],
+      cwd: projectRoot,
+      env: { ...process.env, PATH: `${join(projectRoot, "bin")}:${process.env.PATH ?? ""}` },
+      stdout: "pipe",
+      stderr: "pipe",
+    })
+    const [exitCode, stdout, stderr] = await Promise.all([
+      child.exited,
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+    ])
+
+    expect(exitCode).toBe(0)
+    expect(stripAnsi(stdout)).toContain("sessions-track - Track OpenCode session states")
+    expect(stderr).toBe("")
+  })
+})

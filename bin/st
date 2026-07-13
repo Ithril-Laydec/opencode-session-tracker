@@ -4,6 +4,13 @@
 
 set -euo pipefail
 
+# Help is pure CLI output: preserve it even when no controlling TTY or daemon exists.
+for arg in "$@"; do
+  if [ "$arg" = "--help" ] || [ "$arg" = "-h" ]; then
+    exec sessions-track "$@"
+  fi
+done
+
 LAUNCH_FILE=$(mktemp "${TMPDIR:-/tmp}/st-launch.XXXXXX")
 trap 'rm -f "$LAUNCH_FILE"' EXIT
 
