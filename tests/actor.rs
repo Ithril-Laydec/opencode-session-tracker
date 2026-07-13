@@ -1,3 +1,9 @@
+use std::{
+    fs,
+    path::PathBuf,
+    sync::atomic::{AtomicUsize, Ordering},
+};
+
 use serde_json::json;
 use session_reconciler::{
     actor::{Actor, Command, Timestamp},
@@ -14,6 +20,8 @@ const PUBLISHER_ID: &str = "550e8400-e29b-41d4-a716-446655440001";
 const PUBLISHER_GENERATION: &str = "550e8400-e29b-41d4-a716-446655440002";
 const BOOT_ID: &str = "550e8400-e29b-41d4-a716-446655440003";
 
+static NEXT_DB: AtomicUsize = AtomicUsize::new(0);
+
 fn time(monotonic_seconds: u64) -> Timestamp {
     Timestamp {
         monotonic_seconds,
@@ -27,6 +35,47 @@ fn binding() -> BindingId {
         ProcessIdentity::new(BOOT_ID, 10, 100),
         ProcessIdentity::new(BOOT_ID, 20, 200),
     )
+}
+
+fn database_path(name: &str) -> PathBuf {
+    let number = NEXT_DB.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!(
+        "session-reconciler-actor-{name}-{}-{number}.db",
+        std::process::id()
+    ))
+}
+
+fn persist_active_binding(path: &PathBuf) {
+    let mut actor = Actor::new(Store::open(path, 0).unwrap(), "generation-a");
+    actor
+        .handle(
+            Command::Publisher(publisher(PublisherKind::Hello, 1, json!({}))),
+            time(0),
+        )
+        .unwrap();
+    actor
+        .handle(
+            Command::Liveness {
+                binding: binding(),
+                outcome: CollectorOutcome::Live(Location::new(3, "DP-1")),
+            },
+            time(1),
+        )
+        .unwrap();
+    actor
+        .handle(
+            Command::Publisher(publisher(
+                PublisherKind::Inventory,
+                2,
+                json!({
+                    "sessions": [{"id": "ses-root", "parent_id": null, "status": "idle"}],
+                    "pending_permissions": [],
+                    "pending_questions": [],
+                }),
+            )),
+            time(1),
+        )
+        .unwrap();
 }
 
 fn publisher(kind: PublisherKind, sequence: u64, payload: serde_json::Value) -> PublisherEnvelope {
@@ -218,6 +267,80 @@ fn inventory_due_tracks_a_pending_complete_inventory_without_fabricating_semanti
             },
         )])
     );
+}
+
+#[test]
+fn restart_revalidates_the_durable_association_before_rebuilding_its_projection() {
+    let path = database_path("restart-valid");
+    persist_active_binding(&path);
+
+    let mut restarted = Actor::restore(Store::open(&path, 2_000).unwrap(), "generation-b").unwrap();
+
+    assert!(restarted.active_bindings().is_empty());
+    assert!(restarted.projection(time(2)).unwrap().slots.is_empty());
+    restarted
+        .handle(
+            Command::Liveness {
+                binding: binding(),
+                outcome: CollectorOutcome::Live(Location::new(3, "DP-1")),
+            },
+            time(2),
+        )
+        .unwrap();
+    restarted
+        .handle(
+            Command::Publisher(publisher(
+                PublisherKind::Inventory,
+                3,
+                json!({
+                    "sessions": [{"id": "ses-root", "parent_id": null, "status": "idle"}],
+                    "pending_permissions": [],
+                    "pending_questions": [],
+                }),
+            )),
+            time(2),
+        )
+        .unwrap();
+
+    assert_eq!(
+        restarted.projection(time(2)).unwrap().slots,
+        std::collections::BTreeMap::from([(
+            "3".into(),
+            Slot {
+                color: Color::Idle,
+                degraded: false,
+            },
+        )])
+    );
+    drop(restarted);
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn restart_marks_a_definitively_missing_durable_association_dead_without_projecting_it() {
+    let path = database_path("restart-absent");
+    persist_active_binding(&path);
+    let mut restarted = Actor::restore(Store::open(&path, 2_000).unwrap(), "generation-b").unwrap();
+
+    restarted
+        .handle(
+            Command::Liveness {
+                binding: binding(),
+                outcome: CollectorOutcome::Absent,
+            },
+            time(2),
+        )
+        .unwrap();
+
+    assert!(restarted.active_bindings().is_empty());
+    assert!(restarted.projection(time(2)).unwrap().slots.is_empty());
+    drop(restarted);
+    assert!(Store::open(&path, 2_000)
+        .unwrap()
+        .active_associations()
+        .unwrap()
+        .is_empty());
+    fs::remove_file(path).unwrap();
 }
 
 #[test]

@@ -52,6 +52,14 @@ pub struct ProjectionState {
     pub material_hash: String,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ActiveAssociation {
+    pub binding: BindingId,
+    pub source: PublisherSource,
+    pub profile: String,
+    pub cwd: String,
+}
+
 impl Store {
     pub fn open(path: impl AsRef<Path>, now_unix_ms: i64) -> StoreResult<Self> {
         let mut connection = Connection::open(path)?;
@@ -225,7 +233,7 @@ impl Store {
             params![source.id, source.generation],
         )?;
         let retained = transaction.execute(
-            "UPDATE binding SET restore_eligible = 1
+            "UPDATE binding SET restore_eligible = restore_eligible
              WHERE state = 'active' AND session_id = ?1
                AND op_boot_id = ?2 AND op_pid = ?3 AND op_starttime_ticks = ?4
                AND kitty_boot_id = ?5 AND kitty_pid = ?6 AND kitty_starttime_ticks = ?7
@@ -286,13 +294,51 @@ impl Store {
                     generation,
                 ],
             )?;
+            transaction.execute(
+                "UPDATE intent_session SET restore_eligible = 1, updated_unix_ms = ?1 WHERE session_id = ?2",
+                params![now_unix_ms, binding.session_id],
+            )?;
         }
-        transaction.execute(
-            "UPDATE intent_session SET restore_eligible = 1, updated_unix_ms = ?1 WHERE session_id = ?2",
-            params![now_unix_ms, binding.session_id],
-        )?;
         transaction.commit()?;
         Ok(())
+    }
+
+    pub fn active_associations(&self) -> StoreResult<Vec<ActiveAssociation>> {
+        let mut statement = self.connection.prepare(
+            "SELECT binding.session_id, binding.op_boot_id, binding.op_pid,
+                    binding.op_starttime_ticks, binding.kitty_boot_id, binding.kitty_pid,
+                    binding.kitty_starttime_ticks, binding.publisher_id,
+                    binding.publisher_generation, intent.profile, COALESCE(intent.cwd, '')
+             FROM binding JOIN intent_session AS intent ON intent.session_id = binding.session_id
+             WHERE binding.state = 'active'",
+        )?;
+        let associations = statement
+            .query_map([], |row| {
+                Ok(ActiveAssociation {
+                    binding: BindingId::new(
+                        row.get::<_, String>(0)?,
+                        crate::domain::ProcessIdentity::new(
+                            row.get::<_, String>(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                        ),
+                        crate::domain::ProcessIdentity::new(
+                            row.get::<_, String>(4)?,
+                            row.get(5)?,
+                            row.get(6)?,
+                        ),
+                    ),
+                    source: PublisherSource::new(
+                        row.get::<_, String>(7)?,
+                        row.get::<_, String>(8)?,
+                    ),
+                    profile: row.get(9)?,
+                    cwd: row.get(10)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(Into::into);
+        associations
     }
 
     pub fn replace_inventory(

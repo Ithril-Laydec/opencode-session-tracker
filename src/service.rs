@@ -344,10 +344,10 @@ where
         std::fs::create_dir_all(parent)?;
     }
     let clock = SystemClock::new();
-    let actor = Actor::new(
+    let actor = Actor::restore(
         Store::open(&config.data_path, clock.now().unix_ms)?,
         fresh_generation(),
-    );
+    )?;
     let (sender, receiver) = command_channel();
     let ipc = IpcServer::bind(IpcConfig::for_runtime(&config.runtime_dir))?;
     ipc.set_nonblocking(true)?;

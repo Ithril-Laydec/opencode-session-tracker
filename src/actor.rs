@@ -80,6 +80,28 @@ impl Actor {
         }
     }
 
+    pub fn restore(store: Store, daemon_generation: impl Into<String>) -> Result<Self, ActorError> {
+        let pending = store
+            .active_associations()?
+            .into_iter()
+            .map(|association| PendingAssociation {
+                binding: association.binding,
+                source: association.source,
+                profile: association.profile,
+                cwd: association.cwd,
+            })
+            .collect();
+        Ok(Self {
+            store,
+            reducer: DomainReducer::default(),
+            daemon_generation: daemon_generation.into(),
+            bindings: Vec::new(),
+            pending,
+            active_sources: Vec::new(),
+            inventory_due: Vec::new(),
+        })
+    }
+
     pub fn handle(&mut self, command: Command, now: Timestamp) -> Result<(), ActorError> {
         match command {
             Command::Publisher(message) => self.handle_publisher(message, now),
@@ -341,7 +363,9 @@ impl Actor {
         match outcome {
             CollectorOutcome::TransientError => Ok(()),
             CollectorOutcome::Absent => {
-                self.pending.remove(index);
+                let association = self.pending.remove(index);
+                self.store
+                    .set_binding_state(&association.binding, BindingState::Dead)?;
                 Ok(())
             }
             CollectorOutcome::Live(location) => {
