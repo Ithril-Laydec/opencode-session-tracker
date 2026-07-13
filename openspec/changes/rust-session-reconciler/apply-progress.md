@@ -115,9 +115,10 @@ publisher messages to its bounded queue.
   validated locations, clean-goodbye restore suppression, definitive liveness
   death, active-binding discovery, and durable projection revisions.
 - A 1,024-item Tokio queue: publishers drop on saturation and request traffic
-  reports `QUEUE_FULL`; scheduled reconciliation retains 2s inventory, 1s
-  liveness, 5s semantic degradation, and 30s liveness-removal contracts. An
-  overdue scheduler gap requests a full reconciliation.
+  reports `QUEUE_FULL`; the scheduler exposes 2s inventory and 1s liveness
+  cadence while the actor enforces 5s semantic degradation and 30s
+  liveness-removal. An overdue scheduler gap immediately performs liveness
+  reconciliation before the next projection; N6 owns publisher inventory emission.
 - Managed runtime lifecycle: initial/final complete projection, SIGTERM/SIGINT
   shutdown, nonblocking publisher bridge, socket cleanup, and `spawn_blocking`
   Linux `/proc`/xdotool/i3 liveness collection. Tests use fakes; no desktop
