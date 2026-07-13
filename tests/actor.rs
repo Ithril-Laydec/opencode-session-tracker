@@ -4,6 +4,7 @@ use session_reconciler::{
     collectors::CollectorOutcome,
     domain::{BindingId, Color, Location, ProcessIdentity},
     ipc::{ProcessDto, PublisherEnvelope, PublisherIdentity, PublisherKind},
+    rpc::EffectiveState,
     snapshot::Slot,
     store::Store,
 };
@@ -90,7 +91,7 @@ fn reducer_projects_a_validated_inventory_at_its_live_logical_slot() {
         .unwrap();
 
     assert_eq!(
-        actor.projection(time(1)).slots,
+        actor.projection(time(1)).unwrap().slots,
         std::collections::BTreeMap::from([(
             "3".into(),
             Slot {
@@ -136,7 +137,7 @@ fn reducer_keeps_a_live_slot_but_marks_it_degraded_after_five_seconds() {
         .unwrap();
 
     assert_eq!(
-        actor.projection(time(6)).slots,
+        actor.projection(time(6)).unwrap().slots,
         std::collections::BTreeMap::from([(
             "3".into(),
             Slot {
@@ -145,4 +146,147 @@ fn reducer_keeps_a_live_slot_but_marks_it_degraded_after_five_seconds() {
             },
         )])
     );
+}
+
+#[test]
+fn accepted_inventory_and_validated_location_are_durable_for_daemon_queries() {
+    let mut actor = Actor::new(Store::in_memory(0).unwrap(), "generation-a");
+    actor
+        .handle(
+            Command::Publisher(publisher(PublisherKind::Hello, 1, json!({}))),
+            time(0),
+        )
+        .unwrap();
+    actor
+        .handle(
+            Command::Liveness {
+                binding: binding(),
+                outcome: CollectorOutcome::Live(Location::new(13, "DP-1")),
+            },
+            time(1),
+        )
+        .unwrap();
+    actor
+        .handle(
+            Command::Publisher(publisher(
+                PublisherKind::Inventory,
+                2,
+                json!({
+                    "sessions": [{
+                        "id": "ses-root",
+                        "parent_id": null,
+                        "status": "idle",
+                        "title": "Root title",
+                        "project": "/project",
+                        "cwd": "/project",
+                        "branch": "main",
+                        "cost": 1.25,
+                    }],
+                    "pending_permissions": [],
+                    "pending_questions": [],
+                }),
+            )),
+            time(1),
+        )
+        .unwrap();
+
+    let rows = actor.list_priority(None, None).unwrap();
+
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].session_id, "ses-root");
+    assert_eq!(rows[0].title, "Root title");
+    assert_eq!(rows[0].workspace, Some(13));
+    assert_eq!(rows[0].effective_state, Some(EffectiveState::Idle));
+}
+
+#[test]
+fn definitive_liveness_loss_removes_the_durable_live_query_row_and_projection() {
+    let mut actor = Actor::new(Store::in_memory(0).unwrap(), "generation-a");
+    actor
+        .handle(
+            Command::Publisher(publisher(PublisherKind::Hello, 1, json!({}))),
+            time(0),
+        )
+        .unwrap();
+    actor
+        .handle(
+            Command::Liveness {
+                binding: binding(),
+                outcome: CollectorOutcome::Live(Location::new(3, "DP-1")),
+            },
+            time(1),
+        )
+        .unwrap();
+    actor
+        .handle(
+            Command::Publisher(publisher(
+                PublisherKind::Inventory,
+                2,
+                json!({
+                    "sessions": [{"id": "ses-root", "parent_id": null, "status": "busy"}],
+                    "pending_permissions": [],
+                    "pending_questions": [],
+                }),
+            )),
+            time(1),
+        )
+        .unwrap();
+    actor
+        .handle(
+            Command::Liveness {
+                binding: binding(),
+                outcome: CollectorOutcome::Absent,
+            },
+            time(2),
+        )
+        .unwrap();
+
+    assert!(actor.list_priority(None, None).unwrap().is_empty());
+    assert!(actor.projection(time(2)).unwrap().slots.is_empty());
+}
+
+#[test]
+fn projection_revision_changes_only_for_material_slots_and_survives_timestamp_only_publications() {
+    let mut actor = Actor::new(Store::in_memory(0).unwrap(), "generation-a");
+    actor
+        .handle(
+            Command::Publisher(publisher(PublisherKind::Hello, 1, json!({}))),
+            time(0),
+        )
+        .unwrap();
+    actor
+        .handle(
+            Command::Liveness {
+                binding: binding(),
+                outcome: CollectorOutcome::Live(Location::new(3, "DP-1")),
+            },
+            time(1),
+        )
+        .unwrap();
+    actor
+        .handle(
+            Command::Publisher(publisher(
+                PublisherKind::Inventory,
+                2,
+                json!({
+                    "sessions": [{"id": "ses-root", "parent_id": null, "status": "busy"}],
+                    "pending_permissions": [],
+                    "pending_questions": [],
+                }),
+            )),
+            time(1),
+        )
+        .unwrap();
+
+    let first = actor.projection(time(1)).unwrap();
+    let timestamp_only = actor.projection(time(2)).unwrap();
+    actor.handle(Command::Tick, time(31)).unwrap();
+    let removed = actor.projection(time(31)).unwrap();
+
+    assert_eq!(first.revision, 1);
+    assert_eq!(timestamp_only.revision, 1);
+    assert_eq!(timestamp_only.generated_at_unix_ms, 2_000);
+    assert_eq!(removed.revision, 2);
+    assert!(removed.slots.is_empty());
+    assert_eq!(actor.persisted_revision().unwrap(), 2);
 }

@@ -1,9 +1,9 @@
 use std::path::Path;
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
 use crate::{
-    domain::Location,
+    domain::{BindingId, BindingState, Location, PublisherSource},
     migration::migrate,
     rpc::{EffectiveState, IntentStatus, SessionRow},
 };
@@ -35,6 +35,23 @@ pub struct DisplayMetadata<'a> {
     pub cost: Option<f64>,
 }
 
+pub struct SemanticRecord<'a> {
+    pub session_id: &'a str,
+    pub parent_session_id: Option<&'a str>,
+    pub status: &'a str,
+    pub pending_permission: bool,
+    pub pending_question: bool,
+    pub profile: &'a str,
+    pub cwd: &'a str,
+    pub display: DisplayMetadata<'a>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ProjectionState {
+    pub revision: u64,
+    pub material_hash: String,
+}
+
 impl Store {
     pub fn open(path: impl AsRef<Path>, now_unix_ms: i64) -> StoreResult<Self> {
         let mut connection = Connection::open(path)?;
@@ -52,6 +69,20 @@ impl Store {
         self.connection.execute(
             "INSERT INTO intent_session(session_id, created_unix_ms, updated_unix_ms) VALUES (?1, ?2, ?2) ON CONFLICT(session_id) DO NOTHING",
             params![session_id, now_unix_ms],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_session_context(
+        &mut self,
+        session_id: &str,
+        profile: &str,
+        cwd: &str,
+        now_unix_ms: i64,
+    ) -> StoreResult<()> {
+        self.connection.execute(
+            "UPDATE intent_session SET profile = ?1, cwd = ?2, updated_unix_ms = ?3 WHERE session_id = ?4",
+            params![profile, cwd, now_unix_ms, session_id],
         )?;
         Ok(())
     }
@@ -136,6 +167,335 @@ impl Store {
                     workspace
                         .zip(monitor)
                         .map(|(workspace, monitor)| Location { workspace, monitor })
+                })
+            })
+            .map_err(Into::into)
+    }
+
+    pub fn binding_is_revoked(&self, binding: &BindingId) -> StoreResult<bool> {
+        self.connection
+            .query_row(
+                "SELECT 1 FROM binding WHERE session_id = ?1
+                 AND op_boot_id = ?2 AND op_pid = ?3 AND op_starttime_ticks = ?4
+                 AND kitty_boot_id = ?5 AND kitty_pid = ?6 AND kitty_starttime_ticks = ?7
+                 AND state = 'superseded'",
+                params![
+                    binding.session_id,
+                    binding.opencode.boot_id,
+                    binding.opencode.pid,
+                    binding.opencode.starttime_ticks,
+                    binding.kitty.boot_id,
+                    binding.kitty.pid,
+                    binding.kitty.starttime_ticks,
+                ],
+                |_| Ok(()),
+            )
+            .optional()
+            .map(|row| row.is_some())
+            .map_err(Into::into)
+    }
+
+    pub fn activate_binding(
+        &mut self,
+        binding: &BindingId,
+        source: &PublisherSource,
+        now_unix_ms: i64,
+    ) -> StoreResult<()> {
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        transaction.execute(
+            "INSERT OR IGNORE INTO opencode_incarnation VALUES (?1, ?2, ?3, 'opencode')",
+            params![
+                binding.opencode.boot_id,
+                binding.opencode.pid,
+                binding.opencode.starttime_ticks
+            ],
+        )?;
+        transaction.execute(
+            "INSERT OR IGNORE INTO kitty_incarnation VALUES (?1, ?2, ?3, 'kitty')",
+            params![
+                binding.kitty.boot_id,
+                binding.kitty.pid,
+                binding.kitty.starttime_ticks
+            ],
+        )?;
+        transaction.execute(
+            "INSERT OR IGNORE INTO publisher_source(publisher_id, publisher_generation) VALUES (?1, ?2)",
+            params![source.id, source.generation],
+        )?;
+        let retained = transaction.execute(
+            "UPDATE binding SET restore_eligible = 1
+             WHERE state = 'active' AND session_id = ?1
+               AND op_boot_id = ?2 AND op_pid = ?3 AND op_starttime_ticks = ?4
+               AND kitty_boot_id = ?5 AND kitty_pid = ?6 AND kitty_starttime_ticks = ?7
+               AND publisher_id = ?8 AND publisher_generation = ?9",
+            params![
+                binding.session_id,
+                binding.opencode.boot_id,
+                binding.opencode.pid,
+                binding.opencode.starttime_ticks,
+                binding.kitty.boot_id,
+                binding.kitty.pid,
+                binding.kitty.starttime_ticks,
+                source.id,
+                source.generation,
+            ],
+        )?;
+        if retained == 0 {
+            transaction.execute(
+                "UPDATE binding SET state = 'superseded', restore_eligible = 0
+                 WHERE state = 'active' AND (session_id = ?1
+                    OR (op_boot_id = ?2 AND op_pid = ?3 AND op_starttime_ticks = ?4)
+                    OR (kitty_boot_id = ?5 AND kitty_pid = ?6 AND kitty_starttime_ticks = ?7))",
+                params![
+                    binding.session_id,
+                    binding.opencode.boot_id,
+                    binding.opencode.pid,
+                    binding.opencode.starttime_ticks,
+                    binding.kitty.boot_id,
+                    binding.kitty.pid,
+                    binding.kitty.starttime_ticks,
+                ],
+            )?;
+            transaction.execute(
+                "UPDATE intent_session SET restore_eligible = 0
+                 WHERE session_id IN (SELECT session_id FROM binding WHERE state = 'superseded')",
+                [],
+            )?;
+            let generation = transaction.query_row(
+                "SELECT COALESCE(MAX(association_generation), 0) + 1 FROM binding",
+                [],
+                |row| row.get::<_, i64>(0),
+            )?;
+            transaction.execute(
+                "INSERT INTO binding(session_id, op_boot_id, op_pid, op_starttime_ticks,
+                   kitty_boot_id, kitty_pid, kitty_starttime_ticks, publisher_id,
+                   publisher_generation, association_generation, state, restore_eligible)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'active', 1)",
+                params![
+                    binding.session_id,
+                    binding.opencode.boot_id,
+                    binding.opencode.pid,
+                    binding.opencode.starttime_ticks,
+                    binding.kitty.boot_id,
+                    binding.kitty.pid,
+                    binding.kitty.starttime_ticks,
+                    source.id,
+                    source.generation,
+                    generation,
+                ],
+            )?;
+        }
+        transaction.execute(
+            "UPDATE intent_session SET restore_eligible = 1, updated_unix_ms = ?1 WHERE session_id = ?2",
+            params![now_unix_ms, binding.session_id],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    pub fn replace_inventory(
+        &mut self,
+        binding: &BindingId,
+        source: &PublisherSource,
+        sequence: u64,
+        records: &[SemanticRecord<'_>],
+        now_unix_ms: i64,
+    ) -> StoreResult<()> {
+        if records.iter().any(|record| {
+            record
+                .display
+                .cost
+                .is_some_and(|cost| !cost.is_finite() || cost < 0.0)
+        }) {
+            return Err(StoreError::InvalidDisplayCost);
+        }
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for record in records {
+            transaction.execute(
+                "INSERT INTO intent_session(session_id, profile, cwd, created_unix_ms, updated_unix_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?4) ON CONFLICT(session_id) DO NOTHING",
+                params![record.session_id, record.profile, record.cwd, now_unix_ms],
+            )?;
+            transaction.execute(
+                "UPDATE intent_session SET profile = ?1, cwd = ?2,
+                 title = CASE WHEN ?3 THEN ?4 ELSE title END,
+                 project = CASE WHEN ?5 THEN ?6 ELSE project END,
+                 branch = CASE WHEN ?7 THEN ?8 ELSE branch END,
+                 cost = CASE WHEN ?9 THEN ?10 ELSE cost END,
+                 updated_unix_ms = ?11 WHERE session_id = ?12",
+                params![
+                    record.profile,
+                    record.cwd,
+                    record.display.title.is_some(),
+                    record.display.title,
+                    record.display.project.is_some(),
+                    record.display.project,
+                    record.display.branch.is_some(),
+                    record.display.branch,
+                    record.display.cost.is_some(),
+                    record.display.cost,
+                    now_unix_ms,
+                    record.session_id,
+                ],
+            )?;
+        }
+        transaction.execute(
+            "DELETE FROM semantic_item WHERE publisher_id = ?1 AND publisher_generation = ?2",
+            params![source.id, source.generation],
+        )?;
+        for record in records {
+            transaction.execute(
+                "INSERT INTO semantic_item(publisher_id, publisher_generation, session_id,
+                   parent_session_id, status, pending_permission, pending_question, inventory_seq)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    source.id,
+                    source.generation,
+                    record.session_id,
+                    record.parent_session_id,
+                    record.status,
+                    record.pending_permission,
+                    record.pending_question,
+                    sequence,
+                ],
+            )?;
+        }
+        let updated = transaction.execute(
+            "UPDATE binding SET inventory_seq = ?1 WHERE state = 'active' AND session_id = ?2
+               AND op_boot_id = ?3 AND op_pid = ?4 AND op_starttime_ticks = ?5
+               AND kitty_boot_id = ?6 AND kitty_pid = ?7 AND kitty_starttime_ticks = ?8
+               AND publisher_id = ?9 AND publisher_generation = ?10",
+            params![
+                sequence,
+                binding.session_id,
+                binding.opencode.boot_id,
+                binding.opencode.pid,
+                binding.opencode.starttime_ticks,
+                binding.kitty.boot_id,
+                binding.kitty.pid,
+                binding.kitty.starttime_ticks,
+                source.id,
+                source.generation,
+            ],
+        )?;
+        if updated == 0 {
+            return Err(StoreError::SessionNotFound);
+        }
+        transaction.execute(
+            "UPDATE publisher_source SET max_accepted_seq = ?1
+             WHERE publisher_id = ?2 AND publisher_generation = ?3",
+            params![sequence, source.id, source.generation],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    pub fn set_binding_location(
+        &mut self,
+        binding: &BindingId,
+        location: &Location,
+    ) -> StoreResult<()> {
+        self.connection.execute(
+            "UPDATE binding SET workspace = ?1, monitor = ?2 WHERE state = 'active'
+             AND session_id = ?3 AND op_boot_id = ?4 AND op_pid = ?5 AND op_starttime_ticks = ?6
+             AND kitty_boot_id = ?7 AND kitty_pid = ?8 AND kitty_starttime_ticks = ?9",
+            params![
+                location.workspace,
+                location.monitor,
+                binding.session_id,
+                binding.opencode.boot_id,
+                binding.opencode.pid,
+                binding.opencode.starttime_ticks,
+                binding.kitty.boot_id,
+                binding.kitty.pid,
+                binding.kitty.starttime_ticks,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_binding_state(
+        &mut self,
+        binding: &BindingId,
+        state: BindingState,
+    ) -> StoreResult<()> {
+        let state = match state {
+            BindingState::Active => "active",
+            BindingState::Superseded => "superseded",
+            BindingState::Dead => "dead",
+        };
+        self.connection.execute(
+            "UPDATE binding SET state = ?1 WHERE session_id = ?2 AND op_boot_id = ?3
+             AND op_pid = ?4 AND op_starttime_ticks = ?5 AND kitty_boot_id = ?6
+             AND kitty_pid = ?7 AND kitty_starttime_ticks = ?8 AND state = 'active'",
+            params![
+                state,
+                binding.session_id,
+                binding.opencode.boot_id,
+                binding.opencode.pid,
+                binding.opencode.starttime_ticks,
+                binding.kitty.boot_id,
+                binding.kitty.pid,
+                binding.kitty.starttime_ticks,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_restore_eligible(&mut self, binding: &BindingId, eligible: bool) -> StoreResult<()> {
+        self.connection.execute(
+            "UPDATE binding SET restore_eligible = ?1 WHERE state = 'active' AND session_id = ?2
+             AND op_boot_id = ?3 AND op_pid = ?4 AND op_starttime_ticks = ?5
+             AND kitty_boot_id = ?6 AND kitty_pid = ?7 AND kitty_starttime_ticks = ?8",
+            params![
+                eligible,
+                binding.session_id,
+                binding.opencode.boot_id,
+                binding.opencode.pid,
+                binding.opencode.starttime_ticks,
+                binding.kitty.boot_id,
+                binding.kitty.pid,
+                binding.kitty.starttime_ticks,
+            ],
+        )?;
+        self.connection.execute(
+            "UPDATE intent_session SET restore_eligible = ?1 WHERE session_id = ?2",
+            params![eligible, binding.session_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn commit_projection(&mut self, revision: u64, material_hash: &str) -> StoreResult<()> {
+        self.connection.execute(
+            "INSERT INTO projection_meta(id, revision, material_hash) VALUES (1, ?1, ?2)
+             ON CONFLICT(id) DO UPDATE SET revision = excluded.revision,
+                material_hash = excluded.material_hash",
+            params![revision, material_hash],
+        )?;
+        Ok(())
+    }
+
+    pub fn projection_state(&self) -> StoreResult<ProjectionState> {
+        self.connection
+            .query_row(
+                "SELECT revision, material_hash FROM projection_meta WHERE id = 1",
+                [],
+                |row| {
+                    Ok(ProjectionState {
+                        revision: row.get(0)?,
+                        material_hash: row.get(1)?,
+                    })
+                },
+            )
+            .optional()
+            .map(|state| {
+                state.unwrap_or(ProjectionState {
+                    revision: 0,
+                    material_hash: String::new(),
                 })
             })
             .map_err(Into::into)

@@ -1,16 +1,17 @@
 use std::collections::BTreeMap;
 
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use crate::{
     collectors::{apply_liveness, CollectorOutcome},
     domain::{
-        root_color, ActivationResult, BindingId, Color, DomainReducer, Location, ObservationResult,
-        ProcessIdentity, PublisherSource, SemanticItem, SemanticStatus,
+        root_color, ActivationResult, BindingId, BindingState, Color, DomainReducer, Location,
+        ObservationResult, ProcessIdentity, PublisherSource, SemanticItem, SemanticStatus,
     },
     ipc::{GoodbyePayload, InventoryPayload, InventoryStatus, PublisherEnvelope, PublisherKind},
     snapshot::{Slot, Snapshot},
-    store::{Store, StoreError},
+    store::{DisplayMetadata, SemanticRecord, Store, StoreError},
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -68,18 +69,38 @@ impl Actor {
                     &binding,
                     now.monotonic_seconds,
                     now.unix_ms,
-                    outcome,
+                    outcome.clone(),
                 )?;
+                match outcome {
+                    CollectorOutcome::Live(location)
+                        if self.reducer.state(&binding) == Some(BindingState::Active) =>
+                    {
+                        self.store.set_binding_location(&binding, &location)?;
+                    }
+                    CollectorOutcome::Absent
+                        if self.reducer.state(&binding) == Some(BindingState::Dead) =>
+                    {
+                        self.store.set_binding_state(&binding, BindingState::Dead)?;
+                    }
+                    CollectorOutcome::Live(_)
+                    | CollectorOutcome::Absent
+                    | CollectorOutcome::TransientError => {}
+                }
                 Ok(())
             }
             Command::Tick => {
                 self.reducer.expire_liveness(now.monotonic_seconds);
+                for binding in &self.bindings {
+                    if self.reducer.state(binding) == Some(BindingState::Dead) {
+                        self.store.set_binding_state(binding, BindingState::Dead)?;
+                    }
+                }
                 Ok(())
             }
         }
     }
 
-    pub fn projection(&self, now: Timestamp) -> Snapshot {
+    pub fn projection(&mut self, now: Timestamp) -> Result<Snapshot, ActorError> {
         let mut slots = BTreeMap::new();
         for binding in &self.bindings {
             let (Some(location), Some(projection)) = (
@@ -102,12 +123,36 @@ impl Actor {
                     degraded: projection.degraded,
                 });
         }
-        Snapshot {
+        let material_hash = canonical_slot_hash(&slots);
+        let state = self.store.projection_state()?;
+        let revision = if state.material_hash == material_hash {
+            state.revision
+        } else {
+            let revision = state.revision.checked_add(1).unwrap_or(state.revision);
+            self.store.commit_projection(revision, &material_hash)?;
+            revision
+        };
+        Ok(Snapshot {
             daemon_generation: self.daemon_generation.clone(),
-            revision: 0,
+            revision,
             generated_at_unix_ms: now.unix_ms,
             slots,
-        }
+        })
+    }
+
+    pub fn list_priority(
+        &self,
+        project: Option<&str>,
+        cwd: Option<&str>,
+    ) -> Result<Vec<crate::rpc::SessionRow>, ActorError> {
+        self.store.list_priority(project, cwd).map_err(Into::into)
+    }
+
+    pub fn persisted_revision(&self) -> Result<u64, ActorError> {
+        self.store
+            .projection_state()
+            .map(|state| state.revision)
+            .map_err(Into::into)
     }
 
     fn handle_publisher(
@@ -124,13 +169,24 @@ impl Actor {
             PublisherKind::Hello => {
                 self.store
                     .ensure_session(&binding.session_id, now.unix_ms)?;
+                self.store.set_session_context(
+                    &binding.session_id,
+                    &message.profile,
+                    &message.cwd,
+                    now.unix_ms,
+                )?;
+                if self.store.binding_is_revoked(&binding)? {
+                    return Err(ActorError::StaleSource);
+                }
                 if self
                     .reducer
-                    .activate(binding.clone(), source, now.monotonic_seconds)
+                    .activate(binding.clone(), source.clone(), now.monotonic_seconds)
                     == ActivationResult::Revoked
                 {
                     return Err(ActorError::StaleSource);
                 }
+                self.store
+                    .activate_binding(&binding, &source, now.unix_ms)?;
                 if !self.bindings.contains(&binding) {
                     self.bindings.push(binding);
                 }
@@ -160,15 +216,43 @@ impl Actor {
                         )
                     })
                     .collect::<Vec<_>>();
+                let records = inventory
+                    .sessions
+                    .iter()
+                    .map(|session| SemanticRecord {
+                        session_id: &session.id,
+                        parent_session_id: session.parent_id.as_deref(),
+                        status: inventory_status_name(&session.status),
+                        pending_permission: inventory.pending_permissions.contains(&session.id),
+                        pending_question: inventory.pending_questions.contains(&session.id),
+                        profile: &message.profile,
+                        cwd: session.cwd.as_deref().unwrap_or(&message.cwd),
+                        display: DisplayMetadata {
+                            title: session.title.as_deref(),
+                            project: session.project.as_deref(),
+                            branch: session.branch.as_deref(),
+                            cost: session.cost,
+                        },
+                    })
+                    .collect::<Vec<_>>();
                 let result = self.reducer.accept_inventory(
                     &binding,
-                    source,
+                    source.clone(),
                     message.publisher.seq,
                     root_color(&items, &binding.session_id),
                     now.monotonic_seconds,
                 );
                 if result == ObservationResult::StaleSource {
                     return Err(ActorError::StaleSource);
+                }
+                if result == ObservationResult::Accepted {
+                    self.store.replace_inventory(
+                        &binding,
+                        &source,
+                        message.publisher.seq,
+                        &records,
+                        now.unix_ms,
+                    )?;
                 }
             }
             PublisherKind::Goodbye => {
@@ -181,6 +265,7 @@ impl Actor {
                 {
                     return Err(ActorError::StaleSource);
                 }
+                self.store.set_restore_eligible(&binding, false)?;
             }
         }
         Ok(())
@@ -222,6 +307,15 @@ fn semantic_status(status: &InventoryStatus) -> SemanticStatus {
     }
 }
 
+fn inventory_status_name(status: &InventoryStatus) -> &'static str {
+    match status {
+        InventoryStatus::Idle => "idle",
+        InventoryStatus::Busy => "busy",
+        InventoryStatus::Retry => "retry",
+        InventoryStatus::Other => "other",
+    }
+}
+
 fn color_rank(color: Color) -> u8 {
     match color {
         Color::Permission => 3,
@@ -229,4 +323,23 @@ fn color_rank(color: Color) -> u8 {
         Color::Busy => 1,
         Color::Unknown => 0,
     }
+}
+
+fn canonical_slot_hash(slots: &BTreeMap<String, Slot>) -> String {
+    let mut material = String::new();
+    for (slot, value) in slots {
+        let color = match value.color {
+            Color::Permission => "permission",
+            Color::Idle => "idle",
+            Color::Busy => "busy",
+            Color::Unknown => "unknown",
+        };
+        material.push_str(slot);
+        material.push(':');
+        material.push_str(color);
+        material.push(':');
+        material.push_str(if value.degraded { "true" } else { "false" });
+        material.push(';');
+    }
+    format!("{:x}", Sha256::digest(material.as_bytes()))
 }
