@@ -160,7 +160,7 @@ describe("sessions-track executable", () => {
     expect(stderr).toBe("sessions-track: reconciler daemon unavailable\n")
   })
 
-  test("package contract includes daemon CLI runtime modules and runs packed help from an isolated tree", async () => {
+  test("package contract includes runtime modules and resolves packed entrypoints from an isolated tree", async () => {
     const packDirectory = await temporaryDirectory()
     const installDirectory = await temporaryDirectory()
     const dryRun = await runCommand(["npm", "pack", "--dry-run", "--json", "--ignore-scripts"], projectRoot)
@@ -168,6 +168,7 @@ describe("sessions-track executable", () => {
     expect(dryRun.exitCode).toBe(0)
     const manifest = JSON.parse(dryRun.stdout) as Array<{ files: Array<{ path: string }> }>
     const paths = manifest[0].files.map((file) => file.path)
+    expect(paths).toContain("publisher.ts")
     expect(paths).toContain("bin/lib/cli.ts")
     expect(paths).toContain("bin/lib/rpc.ts")
 
@@ -192,5 +193,12 @@ describe("sessions-track executable", () => {
     expect(help.exitCode).toBe(0)
     expect(stripAnsi(help.stdout)).toContain("sessions-track - Track OpenCode session states")
     expect(help.stderr).toBe("")
+
+    const plugin = await runCommand(
+      [process.execPath, "-e", "await import('./plugin.ts')"],
+      join(installDirectory, "package"),
+    )
+    expect(plugin.exitCode).toBe(0)
+    expect(plugin.stderr).toBe("")
   })
 })

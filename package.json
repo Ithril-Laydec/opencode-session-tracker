@@ -18,6 +18,7 @@
   },
   "files": [
     "plugin.ts",
+    "publisher.ts",
     "bin/sessions-track",
     "bin/st",
     "bin/kill-opencode",
@@ -25,7 +26,6 @@
     "bin/lib/core.ts",
     "bin/lib/db.ts",
     "bin/lib/details.ts",
-    "bin/lib/migrate.ts",
     "bin/lib/rpc.ts",
     "bin/lib/schema.ts",
     "bin/lib/trigger.ts",
