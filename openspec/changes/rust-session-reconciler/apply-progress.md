@@ -758,3 +758,68 @@ not-ready restart and atomic staging; all other P4 evidence remains intact.
 
 - [ ] 5.2 **N8a:** Persisted OpenCode page-reader adapter only. P5 remains
   blocked; no N8 or P5 implementation was started by this correction.
+
+## N8a: Persisted OpenCode Source Adapter
+
+**Status:** Task 5.2 / N8a is complete. `src/import.rs` now owns a read-only,
+fakeable adapter for OpenCode's persisted SQLite `session` source; it does not
+start or change a cutover import.
+
+### Scope Delivered
+
+- Added `OpenCodePageReader` plus immutable page, cursor, and source-session
+  DTOs so N8b can consume a fake reader without opening an OpenCode database.
+- Resolves exactly `${XDG_DATA_HOME:-$HOME/.local/share}/opencode/opencode.db`.
+  The source opens with SQLite read-only flags (not `immutable`), begins one
+  read transaction before validation/page reads, and rolls it back on release;
+  committed WAL rows stay visible while all pages share one stable snapshot.
+- Validates the current OpenCode source contract before reading: the `migration`
+  journal shape and `20260510033149_session_usage` entry, plus the required
+  `session` column names, declared types, nullability, and primary-key shape.
+  Missing/incompatible paths return typed source errors; N8c owns exhaustive
+  retry and fail-closed cutover behavior.
+- Decodes only the future historical fields: ID, nullable parent, directory
+  (for later project/cwd mapping), title, cost, and created/updated milliseconds.
+  Keyset pages use ascending `(time_created, id)` ordering and an exact 500-row
+  limit.
+
+### Files
+
+| File | Action | Purpose |
+|---|---|---|
+| `src/import.rs` | Modified | Read-only OpenCode SQLite page-reader boundary, compatibility validation, stable pagination, and hermetic tests. |
+| `openspec/changes/rust-session-reconciler/tasks.md` | Modified | Marks N8a complete. |
+| `openspec/changes/rust-session-reconciler/apply-progress.md` | Modified | Records cumulative N8a evidence. |
+
+### TDD Cycle Evidence
+
+| Task | Test File | Layer | Safety Net | RED | GREEN | TRIANGULATE | REFACTOR |
+|---|---|---|---|---|---|---|---|
+| 5.2 / N8a | `src/import.rs` | Hermetic SQLite unit/integration (fake reader + temp WAL fixture) | ✅ `cargo test --locked import::tests`: 5/5 before N8a. | ✅ Written first — `cargo test --locked opencode_page_reader_` failed with `E0432`/`E0422` for the absent path resolver, reader trait/adapter, typed error, cursor, and schema-version constant. | ✅ Four targeted page-reader tests pass after the minimum source adapter. | ✅ Fake reader cursor seam; XDG-over-home and home fallback; missing data root; migration/schema incompatibility; 502 same-time rows; a post-snapshot WAL insert; timestamp-then-ID ordering; nullable parent and numeric cost decoding. | ✅ Replaced duplicated literal limits with one 500-row bound while retaining green targeted tests. |
+
+### Verification
+
+- `cargo test --locked opencode_page_reader_` — **4 passed**, 0 failed.
+- `cargo test --locked` — **86 passed**, 0 failed; 0 doc tests.
+- `cargo fmt --check` and `cargo clippy --locked -- -D warnings` — passed.
+- All source databases were isolated temporary SQLite fixtures. No user OpenCode
+  database, daemon, OpenCode process, systemd, i3, Kitty, restore, or workspace
+  script was accessed or run.
+
+### Intentional Boundary
+
+- N8a performs no legacy cutoff, source merge, destination-store mutation,
+  marker/retry behavior, actor/projection change, legacy deletion, parent
+  repository edit, or runtime cutover. Those remain N8b–N8e/P5.
+
+### Commit Boundary
+
+1. This nested local commit contains only the read-only source adapter, its
+   tests, and its OpenSpec completion record. Its final hash is reported by the
+   apply result because a commit cannot embed its own hash in this file.
+
+### Remaining Next Unit
+
+- [ ] 5.3 **N8b:** Cutoff/merge fixtures and temp-destination tests; schema
+  metadata, inclusive cutoff, legacy-wins dedupe, defaults, and one atomic
+  import. P5 remains blocked.
