@@ -16,6 +16,7 @@ import {
   recordUserInput,
   setParentId,
 } from "./bin/lib/writers"
+import { buildInventoryPayload } from "./publisher"
 
 // ── DB helpers ───────────────────────────────────────────────
 
@@ -866,5 +867,86 @@ describe("resolveProfile — reads OC_PROFILE from env", () => {
 
   test("'personal' → 'personal'", () => {
     expect(resolveProfile({ OC_PROFILE: "personal" })).toBe("personal")
+  })
+})
+
+describe("N6 — complete semantic inventory", () => {
+  test("publishes session graph, semantic status, pending prompts, and assistant-only cost", async () => {
+    const payload = await buildInventoryPayload({
+      session: {
+        list: async () => ({
+          data: [
+            { id: "ses-root", directory: "/project", title: "Root" },
+            { id: "ses-child", parentID: "ses-root", directory: "/project", title: "Child" },
+          ],
+        }),
+        status: async () => ({
+          data: {
+            "ses-root": { type: "idle" },
+            "ses-child": { type: "busy" },
+          },
+        }),
+        messages: async ({ path }: { path: { id: string } }) => ({
+          data: path.id === "ses-root"
+            ? [
+                { info: { role: "assistant", cost: 1.25 } },
+                { info: { role: "user", cost: 99 } },
+                { info: { role: "assistant" } },
+              ]
+            : [{ info: { role: "assistant", cost: 0.75 } }],
+        }),
+      },
+      permission: { list: async () => ({ data: [{ sessionID: "ses-child" }] }) },
+      question: { list: async () => ({ data: [{ sessionID: "ses-root" }] }) },
+    }, "/fallback")
+
+    expect(payload).toEqual({
+      sessions: [
+        {
+          id: "ses-root",
+          parent_id: null,
+          status: "idle",
+          title: "Root",
+          project: "/project",
+          cwd: "/project",
+          cost: 1.25,
+        },
+        {
+          id: "ses-child",
+          parent_id: "ses-root",
+          status: "busy",
+          title: "Child",
+          project: "/project",
+          cwd: "/project",
+          cost: 0.75,
+        },
+      ],
+      pending_permissions: ["ses-child"],
+      pending_questions: ["ses-root"],
+    })
+  })
+
+  test("omits only a failed session cost while retaining its complete semantic row", async () => {
+    const payload = await buildInventoryPayload({
+      session: {
+        list: async () => ({ data: [{ id: "ses-unavailable", title: "Still semantic" }] }),
+        status: async () => ({ data: { "ses-unavailable": { type: "retry" } } }),
+        messages: async () => { throw new Error("temporary OpenCode API failure") },
+      },
+      permission: { list: async () => ({ data: [] }) },
+      question: { list: async () => ({ data: [] }) },
+    }, "/fallback")
+
+    expect(payload).toEqual({
+      sessions: [{
+        id: "ses-unavailable",
+        parent_id: null,
+        status: "retry",
+        title: "Still semantic",
+        cwd: "/fallback",
+      }],
+      pending_permissions: [],
+      pending_questions: [],
+    })
   })
 })
