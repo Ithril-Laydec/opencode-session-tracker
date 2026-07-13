@@ -317,5 +317,76 @@ operation.
 
 ### Remaining Next Unit
 
-- [ ] 3.2 **N7:** fake-RPC/golden CLI compatibility only; do not add new
-  publisher, parent-dotfiles, or legacy-module-removal scope.
+- [x] 3.2 **N7:** completed below; no publisher, parent-dotfiles, or
+  legacy-module-removal scope was added.
+
+## N7: Daemon RPC CLI Consumer
+
+**Status:** Task 3.2 / N7 is complete. `sessions-track` and `st` now consume
+the reconciler exclusively through bounded daemon RPC; they never fall back to
+either tracker database or stale state.
+
+### Scope Delivered
+
+- Added a short-lived v1 Unix NDJSON RPC client with a 2-second operation bound,
+  strict reply correlation, explicit runtime socket resolution, and a typed
+  `DaemonUnavailableError`.
+- Preserved the exact CLI help golden, filter precedence, status grouping and
+  update ordering, prefix diagnostics, exit statuses, ANSI list/UI output, and
+  seven-column cost rendering. RPC DTO mapping retains cost, profile, branch,
+  effective state, and workspace metadata.
+- Replaced all `sessions-track` direct tracker-DB usage with RPC `list`,
+  `match_prefix`, `set_status`, `list_priority`, `set_priority`, and
+  `prepare_launch` operations. Interactive search, Tab status updates, details,
+  priority movement, refresh, filters, launch confirmation, and terminal
+  cleanup remain compatible; filtered selections target their actual RPC row.
+- Kept `details.ts` as the existing read-only OpenCode message-detail adapter;
+  it is not a tracker-state fallback. Existing `ui.ts` cost formatting remains
+  the compatibility surface: zero is seven blanks, otherwise the right-aligned
+  `$${cost.toFixed(2)}` field is cyan for active rows and dim otherwise.
+- `st` now executes help directly so `st --help` remains exact and succeeds
+  without a controlling TTY or running daemon. Its normal launch wrapper,
+  `/dev/tty`, OSC 7, profile/launcher selection, and child exit propagation are
+  unchanged.
+
+### Files
+
+| File | Action | Purpose |
+|---|---|---|
+| `bin/lib/rpc.ts` | Added | Bounded Unix RPC client, DTOs, errors, and runtime socket resolution. |
+| `bin/lib/rpc.test.ts` | Added | Fake Unix-daemon request/reply, unavailable, and runtime-path tests. |
+| `bin/lib/cli.ts` | Added | Testable daemon-backed command and interactive compatibility flow. |
+| `bin/lib/cli.test.ts` | Added | Fake-RPC/golden coverage for help, output, filters, status, launch, TUI, priority, and unavailable paths. |
+| `bin/lib/{core.ts,types.ts}` | Updated | Pure daemon-row conversion, deterministic display ordering, and live metadata types. |
+| `bin/lib/core.test.ts` | Updated | RPC DTO conversion and list-order regression coverage. |
+| `bin/sessions-track` | Replaced | Thin process/TTY/launch adapter with no tracker SQLite import. |
+| `bin/sessions-track.test.ts` | Added | Process-level fake-daemon, `st --help`, and fail-closed no-fallback coverage. |
+| `bin/st` | Updated | Help fast path retains exact output without a TTY/daemon. |
+
+### TDD Cycle Evidence
+
+| Task | Test File | Layer | Safety Net | RED | GREEN | TRIANGULATE | REFACTOR |
+|---|---|---|---|---|---|---|---|
+| 3.2 / N7 | `bin/lib/{cli,rpc,core}.test.ts`, `bin/sessions-track.test.ts` | Unit/integration (fake RPC + Unix socket + child process) | ✅ Existing `core`, `ui`, and `details` suites: 105/105 before modifications. | ✅ Help import failed on absent `cli`; fake RPC tests failed on absent RPC client; status/interactive tests failed on unsupported interactive mode; filtered Tab RED selected the hidden unfiltered row; executable RED exited 1 by looking for the legacy DB. | ✅ Fake daemon list/status/priority/launch, exact help/list golden, TTY lifecycle, process-level socket RPC, and explicit unavailable diagnostics pass. | ✅ `--all` overrides `--project`; zero/nonzero cost, ordered status groups, no/multiple prefix diagnostics, filtered selected row, socket absence, explicit/XDG paths, direct `st --help`, and launch profile propagation cover distinct branches. | ✅ Extracted pure RPC-row conversion/order into `core`, reset priority scrolling on mode transitions, and retained the existing pure UI/detail seams; all targeted and full suites remain green. |
+
+### Verification
+
+- `bun test` — **189 passed, 59 skipped, 0 failed**.
+- `bun run typecheck` — passed.
+- `cargo test --locked --test rpc` — **2 passed, 0 failed** safe Rust RPC contract net.
+- `cargo test --locked` — **79 passed, 0 failed** (executed during N7; no Rust source changed afterward).
+- No daemon, i3, Kitty, Polybar, restore, workspace, or parent-dotfiles script was started.
+
+### N7 Commit Boundary
+
+1. `d6a8eb7` — `feat(cli): add daemon list compatibility` (316 changed lines).
+2. `6f148cb` — `feat(cli): add reconciler RPC client` (337 changed lines).
+3. `4fae29e` — `feat(core): map reconciler session rows` (102 changed lines).
+4. `bc1be7c` — `feat(cli): add interactive daemon flow` (625 changed lines).
+5. `3031f8e` — `feat(cli): switch executable to daemon RPC` (740 changed lines).
+6. `c56a4d9` — `test(cli): cover daemon executable paths` (124 changed lines).
+7. `9dbae41` — `fix(cli): preserve filtered RPC selection` (67 changed lines).
+
+### Remaining Next Unit
+
+- [ ] 4.1 **P1:** Parent priority-manager fake-RPC consumer cutover only.

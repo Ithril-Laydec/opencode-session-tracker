@@ -53,7 +53,7 @@ Units `N*` are standalone `session-tracker` commits; `P*` are parent-dotfiles co
 ## Phase 3: Nested Consumer Cutover
 
 - [x] 3.1 **N6:** RED `plugin.test.ts`; GREEN `plugin.ts` bounded publisher, hello/inventory/goodbye, 2s reconciliation, and assistant-only cost refresh without DB/desktop writes.
-- [ ] 3.2 **N7:** RED fake-RPC/golden tests; GREEN `bin/sessions-track`, `bin/st`, and `bin/lib/{core.ts,ui.ts,types.ts,details.ts,rpc.ts}` compatibility, launch flow, no fallback.
+- [x] 3.2 **N7:** RED fake-RPC/golden tests; GREEN `bin/sessions-track`, `bin/st`, and `bin/lib/{core.ts,ui.ts,types.ts,details.ts,rpc.ts}` compatibility, launch flow, no fallback.
 
 ## Phase 4: Parent Consumers
 
