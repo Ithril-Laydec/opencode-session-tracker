@@ -47,6 +47,15 @@ pub struct Actor {
     reducer: DomainReducer,
     daemon_generation: String,
     bindings: Vec<BindingId>,
+    pending: Vec<PendingAssociation>,
+}
+
+#[derive(Clone)]
+struct PendingAssociation {
+    binding: BindingId,
+    source: PublisherSource,
+    profile: String,
+    cwd: String,
 }
 
 impl Actor {
@@ -56,6 +65,7 @@ impl Actor {
             reducer: DomainReducer::default(),
             daemon_generation: daemon_generation.into(),
             bindings: Vec::new(),
+            pending: Vec::new(),
         }
     }
 
@@ -63,6 +73,13 @@ impl Actor {
         match command {
             Command::Publisher(message) => self.handle_publisher(message, now),
             Command::Liveness { binding, outcome } => {
+                if let Some(index) = self
+                    .pending
+                    .iter()
+                    .rposition(|pending| pending.binding == binding)
+                {
+                    return self.validate_pending(index, outcome, now);
+                }
                 apply_liveness(
                     &mut self.reducer,
                     &mut self.store,
@@ -175,29 +192,12 @@ impl Actor {
         let source = source_from(&message);
         match message.kind {
             PublisherKind::Hello => {
-                self.store
-                    .ensure_session(&binding.session_id, now.unix_ms)?;
-                self.store.set_session_context(
-                    &binding.session_id,
-                    &message.profile,
-                    &message.cwd,
-                    now.unix_ms,
-                )?;
-                if self.store.binding_is_revoked(&binding)? {
-                    return Err(ActorError::StaleSource);
-                }
-                if self
-                    .reducer
-                    .activate(binding.clone(), source.clone(), now.monotonic_seconds)
-                    == ActivationResult::Revoked
-                {
-                    return Err(ActorError::StaleSource);
-                }
-                self.store
-                    .activate_binding(&binding, &source, now.unix_ms)?;
-                if !self.bindings.contains(&binding) {
-                    self.bindings.push(binding);
-                }
+                self.remember_pending(PendingAssociation {
+                    binding,
+                    source,
+                    profile: message.profile,
+                    cwd: message.cwd,
+                });
             }
             PublisherKind::Event => {
                 if self
@@ -277,6 +277,78 @@ impl Actor {
             }
         }
         Ok(())
+    }
+
+    fn remember_pending(&mut self, association: PendingAssociation) {
+        self.pending.retain(|pending| {
+            pending.binding != association.binding || pending.source == association.source
+        });
+        if let Some(existing) = self.pending.iter_mut().find(|pending| {
+            pending.binding == association.binding && pending.source == association.source
+        }) {
+            *existing = association;
+        } else {
+            self.pending.push(association);
+        }
+    }
+
+    fn validate_pending(
+        &mut self,
+        index: usize,
+        outcome: CollectorOutcome<Location>,
+        now: Timestamp,
+    ) -> Result<(), ActorError> {
+        match outcome {
+            CollectorOutcome::TransientError => Ok(()),
+            CollectorOutcome::Absent => {
+                self.pending.remove(index);
+                Ok(())
+            }
+            CollectorOutcome::Live(location) => {
+                let association = self.pending[index].clone();
+                if self.store.binding_is_revoked(&association.binding)? {
+                    self.pending.remove(index);
+                    return Err(ActorError::StaleSource);
+                }
+                if self.reducer.activate(
+                    association.binding.clone(),
+                    association.source.clone(),
+                    now.monotonic_seconds,
+                ) == ActivationResult::Revoked
+                {
+                    self.pending.remove(index);
+                    return Err(ActorError::StaleSource);
+                }
+                self.store
+                    .ensure_session(&association.binding.session_id, now.unix_ms)?;
+                self.store.set_session_context(
+                    &association.binding.session_id,
+                    &association.profile,
+                    &association.cwd,
+                    now.unix_ms,
+                )?;
+                self.store.activate_binding(
+                    &association.binding,
+                    &association.source,
+                    now.unix_ms,
+                )?;
+                apply_liveness(
+                    &mut self.reducer,
+                    &mut self.store,
+                    &association.binding,
+                    now.monotonic_seconds,
+                    now.unix_ms,
+                    CollectorOutcome::Live(location.clone()),
+                )?;
+                self.store
+                    .set_binding_location(&association.binding, &location)?;
+                if !self.bindings.contains(&association.binding) {
+                    self.bindings.push(association.binding);
+                }
+                self.pending.remove(index);
+                Ok(())
+            }
+        }
     }
 }
 

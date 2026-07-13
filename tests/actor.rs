@@ -103,6 +103,63 @@ fn reducer_projects_a_validated_inventory_at_its_live_logical_slot() {
 }
 
 #[test]
+fn hello_is_not_active_or_projectable_until_a_collector_validates_its_binding() {
+    let mut actor = Actor::new(Store::in_memory(0).unwrap(), "generation-a");
+
+    actor
+        .handle(
+            Command::Publisher(publisher(PublisherKind::Hello, 1, json!({}))),
+            time(0),
+        )
+        .unwrap();
+
+    assert!(actor.active_bindings().is_empty());
+    assert!(actor.projection(time(0)).unwrap().slots.is_empty());
+}
+
+#[test]
+fn absent_or_transient_association_validation_keeps_publisher_semantics_hidden() {
+    for outcome in [CollectorOutcome::Absent, CollectorOutcome::TransientError] {
+        let mut actor = Actor::new(Store::in_memory(0).unwrap(), "generation-a");
+        actor
+            .handle(
+                Command::Publisher(publisher(PublisherKind::Hello, 1, json!({}))),
+                time(0),
+            )
+            .unwrap();
+        actor
+            .handle(
+                Command::Liveness {
+                    binding: binding(),
+                    outcome,
+                },
+                time(1),
+            )
+            .unwrap();
+
+        let result = actor.handle(
+            Command::Publisher(publisher(
+                PublisherKind::Inventory,
+                2,
+                json!({
+                    "sessions": [{"id": "ses-root", "parent_id": null, "status": "idle"}],
+                    "pending_permissions": [],
+                    "pending_questions": [],
+                }),
+            )),
+            time(1),
+        );
+
+        assert!(matches!(
+            result,
+            Err(session_reconciler::actor::ActorError::StaleSource)
+        ));
+        assert!(actor.active_bindings().is_empty());
+        assert!(actor.projection(time(1)).unwrap().slots.is_empty());
+    }
+}
+
+#[test]
 fn reducer_keeps_a_live_slot_but_marks_it_degraded_after_five_seconds() {
     let mut actor = Actor::new(Store::in_memory(0).unwrap(), "generation-a");
 
