@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Daemon-only contract coverage**: Package and runtime-graph tests reject retired
+  tracker writers while verifying packed RPC CLI and publisher entrypoints.
 - **Row highlight**: Subtle full-width background highlight on the selected row for better visual tracking
 - **Search functionality**: Press `/` to search sessions by title or project (case-insensitive)
 - **Comprehensive test suite**: 59 tests covering core logic, UI, and database operations
@@ -17,6 +19,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **TypeScript types**: Full type safety with explicit types throughout
 
 ### Changed
+- **Rust reconciler ownership**: The OpenCode plugin is now a bounded observation
+  publisher and `sessions-track`/`st` are daemon RPC consumers. The Rust daemon
+  exclusively owns session state, SQLite writes, historical backfill, and snapshot
+  projection.
+- **Historical safety**: Read-only legacy/OpenCode backfill preserves durable intent
+  and historical metadata without promoting imported rows to live state.
+- **Installation remains explicit**: This package does not automatically install,
+  enable, start, or cut over the daemon.
 - **Default filter is now the current directory**: The CLI shows only the current directory's sessions by default (interactive and `--list`). Use the new `--all`/`-a` flag to show all projects; press `a` in interactive mode to toggle. `--current`/`-c` is kept as a backward-compatible alias of the default.
 - **Refactored CLI**: Separated business logic, UI, and database concerns into modules
 - **Improved separator calculation**: Separators now recalculate correctly after search
@@ -26,6 +36,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Question tool waiting state**: Sessions where the agent uses OpenCode's native `question` tool now surface as waiting-for-user (same as permission prompts — waiting state with priority) instead of staying busy. Hooks the `question.asked` / `question.v2.asked` events and routes them through the same fact-writer as `permission.asked`.
 - **Search filter bug**: Fixed issue where clearing search query didn't show results
 - **Separator indexing**: Fixed separators appearing at wrong positions in filtered views
+
+### Removed
+- **Legacy tracker ownership**: Removed the TypeScript tracker database wrapper,
+  schema/view, SQLite fact writers, Polybar trigger, and their obsolete tests.
 
 ## [0.1.0] - 2026-07-06
 
