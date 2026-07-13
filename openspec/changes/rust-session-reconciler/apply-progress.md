@@ -1127,3 +1127,63 @@ actor and store behavior required no production implementation change.
 
 - [ ] 5.6 **N8e:** Legacy writer/package removal only. P5 remains blocked until
   N8e is green; no N8e, parent, or P5 work started.
+
+## N8e: Legacy Writer Removal and Daemon-Only Package Contract
+
+**Status:** Task 5.6 / N8e is complete. The TypeScript package is now solely a
+bounded OpenCode publisher and daemon-RPC CLI consumer; it contains no tracker
+SQLite writer, schema/view, trigger, `wait_state`, or `terminal_open` ownership.
+
+### Scope Delivered
+
+- Removed `bin/lib/{db,schema,writers,trigger}.ts`, their direct-ownership tests,
+  the skipped legacy migration test, and all dead skipped plugin ownership tests.
+  The active publisher suite remains in `plugin.test.ts` with no skips.
+- Removed the obsolete `terminal_open` UI DTO field. The only TypeScript SQLite
+  use left is `details.ts`, which opens the separate OpenCode database read-only
+  for message details.
+- Added a package/runtime contract that rejects removed artifacts, verifies the
+  packed publisher/RPC graph, and scans every shipped runtime source for tracker
+  DB, writer, trigger, wait-state, and terminal-open ownership references.
+- Updated the npm allowlist, daemon-contract scripts, README, architecture,
+  changelog, and contributor guide. Documentation records historical backfill as
+  Rust read-only compatibility and states that install/cutover are not automatic.
+- No parent repository, P5 gitlink, manual/runtime cutover, or live desktop
+  command was started.
+
+### TDD Cycle Evidence
+
+| Task | Test File | Layer | Safety Net | RED | GREEN | TRIANGULATE | REFACTOR |
+|---|---|---|---|---|---|---|---|
+| 5.6 / N8e | `bin/lib/legacy-removal.test.ts`, `plugin.test.ts`, `bin/sessions-track.test.ts` | Package/runtime integration + fake daemon | ✅ Targeted legacy and replacement baseline: 69 passed, 59 skipped. | ✅ Written first — both new checks failed: npm's manifest still shipped `bin/lib/db.ts`, and the legacy file still existed. | ✅ 14 focused publisher/CLI/package/runtime tests pass after removal. | ✅ Independent packed-manifest/runtime-source checks, plus existing isolated packed CLI/plugin import and fake-daemon CLI coverage. | ✅ Retained the eight active publisher cases while removing 59 skipped legacy cases; narrowed package allowlist to shipped runtime modules. |
+
+### Verification
+
+- `bun test` — **135 passed**, 0 failed, 0 skipped.
+- `bun run typecheck` — passed.
+- `bun run test:contract` and `bun run pack:check` — passed; the 17-file package
+  includes publisher/RPC runtime modules and excludes all retired artifacts.
+- `cargo test --locked` — **100 passed**, 0 failed; `cargo fmt --check` and
+  `cargo clippy --locked -- -D warnings` — passed.
+- Explicit runtime-file search found no `session-tracker.db`, SQLite writer,
+  trigger, `wait_state`, `terminal_open`, or legacy-module import reference.
+  Remaining legacy-path mentions are restricted to read-only Rust import and
+  compatibility documentation; `details.ts` alone retains read-only OpenCode DB
+  access for message details.
+- No live daemon, OpenCode, systemd, i3, Kitty, Polybar, restore, workspace, or
+  cutover command was executed.
+
+### Commit Boundary
+
+1. `34f3891` — remove legacy tracker writers (720 changes).
+2. `ee3ca38` — remove legacy tracker schema (742 changes).
+3. `626d147` and `4fde2ac` — remove dead plugin tests while retaining active
+   publisher coverage (182 and 794 changes).
+4. `a5cf040` — add the daemon-only package/runtime contract (82 changes).
+5. `b0bb75a`, `b6e1653`, and `b5de9f7` — update daemon ownership and contributor
+   documentation (all below 800 changes).
+
+### Remaining Next Unit
+
+- [ ] 5.7 **P5:** Parent gitlink/cutover preparation remains separate. Do not
+  execute a manual cutover automatically.
