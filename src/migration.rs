@@ -27,6 +27,11 @@ const V2_DDL: &str = "
 ALTER TABLE intent_session ADD COLUMN parent_session_id TEXT;
 ALTER TABLE intent_session ADD COLUMN source_created_unix_ms INTEGER;
 ALTER TABLE intent_session ADD COLUMN source_updated_unix_ms INTEGER;
+CREATE TABLE import_source(marker_name TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN ('legacy','opencode')), path TEXT NOT NULL, fingerprint TEXT, PRIMARY KEY(marker_name, role));
+";
+
+const IMPORT_SOURCE_DDL: &str = "
+CREATE TABLE IF NOT EXISTS import_source(marker_name TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN ('legacy','opencode')), path TEXT NOT NULL, fingerprint TEXT, PRIMARY KEY(marker_name, role));
 ";
 
 pub fn migrate(connection: &mut Connection, applied_unix_ms: i64) -> rusqlite::Result<()> {
@@ -71,7 +76,12 @@ pub fn migrate(connection: &mut Connection, applied_unix_ms: i64) -> rusqlite::R
             )?;
             transaction.commit()
         }
-        Some(VERSION) => Ok(()),
+        Some(VERSION) => {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            transaction.execute_batch(IMPORT_SOURCE_DDL)?;
+            transaction.commit()
+        }
         _ => Err(rusqlite::Error::InvalidQuery),
     }
 }

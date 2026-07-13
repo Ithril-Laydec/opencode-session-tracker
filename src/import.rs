@@ -1,15 +1,22 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
+    fs::File,
+    io::Read,
     path::{Path, PathBuf},
 };
 
-use rusqlite::{types::ValueRef, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
+use rusqlite::{
+    types::ValueRef, Connection, ErrorCode, OpenFlags, OptionalExtension, TransactionBehavior,
+};
+use sha2::{Digest, Sha256};
 
 use crate::store::{Store, StoreError};
 
 pub const LEGACY_IMPORT_MARKER: &str = "legacy-session-tracker-v1";
+pub const CUTOVER_BACKFILL_MARKER: &str = "cutover-backfill-v2";
 pub const OPENCODE_SESSION_USAGE_MIGRATION: &str = "20260510033149_session_usage";
 pub const OPENCODE_PAGE_SIZE: usize = 500;
+pub const CUTOVER_RETRY_DELAYS_MS: [u64; 3] = [100, 250, 500];
 const OPENCODE_PAGE_LIMIT: i64 = OPENCODE_PAGE_SIZE as i64;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -38,6 +45,7 @@ pub struct OpenCodeSessionPage {
 #[derive(Debug)]
 pub enum OpenCodeSourceError {
     MissingDataHome,
+    Io(std::io::Error),
     Sqlite(rusqlite::Error),
     IncompatibleSchema {
         table: &'static str,
@@ -75,6 +83,58 @@ pub trait OpenCodePageReader {
         &mut self,
         after: Option<&OpenCodePageCursor>,
     ) -> Result<OpenCodeSessionPage, OpenCodeSourceError>;
+}
+
+impl<R: OpenCodePageReader + ?Sized> OpenCodePageReader for &mut R {
+    fn read_page(
+        &mut self,
+        after: Option<&OpenCodePageCursor>,
+    ) -> Result<OpenCodeSessionPage, OpenCodeSourceError> {
+        (**self).read_page(after)
+    }
+}
+
+pub trait CutoverOpenCodeSource {
+    type Reader: OpenCodePageReader;
+
+    fn open(&mut self) -> Result<Self::Reader, OpenCodeSourceError>;
+    fn path(&self) -> &Path;
+    fn fingerprint(&self) -> Result<Option<String>, OpenCodeSourceError>;
+}
+
+pub trait BackoffSleeper {
+    fn sleep_ms(&mut self, delay_ms: u64);
+}
+
+pub struct SystemBackoffSleeper;
+
+impl BackoffSleeper for SystemBackoffSleeper {
+    fn sleep_ms(&mut self, delay_ms: u64) {
+        std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+    }
+}
+
+struct InjectedCutoverOpenCodeSource<'a, R> {
+    reader: Option<&'a mut R>,
+}
+
+impl<'a, R: OpenCodePageReader> CutoverOpenCodeSource for InjectedCutoverOpenCodeSource<'a, R> {
+    type Reader = &'a mut R;
+
+    fn open(&mut self) -> Result<Self::Reader, OpenCodeSourceError> {
+        Ok(self
+            .reader
+            .take()
+            .expect("injected cutover source may be opened once"))
+    }
+
+    fn path(&self) -> &Path {
+        Path::new("<injected-opencode-source>")
+    }
+
+    fn fingerprint(&self) -> Result<Option<String>, OpenCodeSourceError> {
+        Ok(None)
+    }
 }
 
 #[derive(Debug)]
@@ -157,6 +217,34 @@ impl OpenCodePageReader for OpenCodeSqlitePageReader {
 impl Drop for OpenCodeSqlitePageReader {
     fn drop(&mut self) {
         let _ = self.connection.execute_batch("ROLLBACK");
+    }
+}
+
+pub struct SqliteCutoverOpenCodeSource {
+    path: PathBuf,
+}
+
+impl SqliteCutoverOpenCodeSource {
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self { path: path.into() }
+    }
+}
+
+impl CutoverOpenCodeSource for SqliteCutoverOpenCodeSource {
+    type Reader = OpenCodeSqlitePageReader;
+
+    fn open(&mut self) -> Result<Self::Reader, OpenCodeSourceError> {
+        OpenCodeSqlitePageReader::open(&self.path)
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn fingerprint(&self) -> Result<Option<String>, OpenCodeSourceError> {
+        file_sha256(&self.path)
+            .map(Some)
+            .map_err(OpenCodeSourceError::Io)
     }
 }
 
@@ -379,6 +467,7 @@ pub enum ImportOutcome {
 #[derive(Debug)]
 pub enum ImportError {
     Legacy(rusqlite::Error),
+    LegacyIo(std::io::Error),
     OpenCode(OpenCodeSourceError),
     Store(StoreError),
     InvalidStatus(String),
@@ -400,6 +489,31 @@ impl From<OpenCodeSourceError> for ImportError {
     fn from(error: OpenCodeSourceError) -> Self {
         Self::OpenCode(error)
     }
+}
+
+impl ImportError {
+    fn is_transient_sqlite_busy(&self) -> bool {
+        match self {
+            Self::Legacy(error) => is_sqlite_busy(error),
+            Self::OpenCode(OpenCodeSourceError::Sqlite(error)) => is_sqlite_busy(error),
+            Self::Store(StoreError::Sql(error)) => is_sqlite_busy(error),
+            Self::LegacyIo(_)
+            | Self::OpenCode(OpenCodeSourceError::MissingDataHome)
+            | Self::OpenCode(OpenCodeSourceError::Io(_))
+            | Self::OpenCode(OpenCodeSourceError::IncompatibleSchema { .. })
+            | Self::OpenCode(OpenCodeSourceError::InvalidField { .. })
+            | Self::Store(StoreError::InvalidDisplayCost | StoreError::SessionNotFound)
+            | Self::InvalidStatus(_) => false,
+        }
+    }
+}
+
+fn is_sqlite_busy(error: &rusqlite::Error) -> bool {
+    matches!(
+        error,
+        rusqlite::Error::SqliteFailure(error, _)
+            if matches!(error.code, ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked)
+    )
 }
 
 struct LegacyIntent {
@@ -468,35 +582,89 @@ pub fn import_cutover_backfill<R: OpenCodePageReader>(
     legacy_path: &Path,
     reader: &mut R,
     now_unix_ms: i64,
-) -> Result<(), ImportError> {
+) -> Result<ImportOutcome, ImportError> {
+    if store.import_marker_exists(CUTOVER_BACKFILL_MARKER)? {
+        return Ok(ImportOutcome::AlreadyImported);
+    }
+    let mut source = InjectedCutoverOpenCodeSource {
+        reader: Some(reader),
+    };
+    import_cutover_backfill_attempt(store, legacy_path, &mut source, now_unix_ms)
+}
+
+pub fn import_cutover_backfill_from_paths<S: BackoffSleeper>(
+    store: &mut Store,
+    legacy_path: &Path,
+    opencode_path: &Path,
+    sleeper: &mut S,
+    now_unix_ms: i64,
+) -> Result<ImportOutcome, ImportError> {
+    let mut source = SqliteCutoverOpenCodeSource::new(opencode_path);
+    import_cutover_backfill_with_retry(store, legacy_path, &mut source, sleeper, now_unix_ms)
+}
+
+pub fn import_cutover_backfill_with_retry<S, B>(
+    store: &mut Store,
+    legacy_path: &Path,
+    source: &mut S,
+    sleeper: &mut B,
+    now_unix_ms: i64,
+) -> Result<ImportOutcome, ImportError>
+where
+    S: CutoverOpenCodeSource,
+    B: BackoffSleeper,
+{
+    if store.import_marker_exists(CUTOVER_BACKFILL_MARKER)? {
+        return Ok(ImportOutcome::AlreadyImported);
+    }
+    for delay_ms in CUTOVER_RETRY_DELAYS_MS {
+        match import_cutover_backfill_attempt(store, legacy_path, source, now_unix_ms) {
+            Ok(outcome) => return Ok(outcome),
+            Err(error) if error.is_transient_sqlite_busy() => sleeper.sleep_ms(delay_ms),
+            Err(error) => return Err(error),
+        }
+    }
+    import_cutover_backfill_attempt(store, legacy_path, source, now_unix_ms)
+}
+
+fn import_cutover_backfill_attempt<S: CutoverOpenCodeSource>(
+    store: &mut Store,
+    legacy_path: &Path,
+    source: &mut S,
+    now_unix_ms: i64,
+) -> Result<ImportOutcome, ImportError> {
     let legacy = Connection::open_with_flags(legacy_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let (legacy_intents, cutoff_unix_ms) = read_cutover_legacy_intents(&legacy)?;
-    let Some(cutoff_unix_ms) = cutoff_unix_ms else {
-        return Ok(());
-    };
+    let legacy_fingerprint = file_sha256(legacy_path).map_err(ImportError::LegacyIo)?;
 
     let legacy_ids = legacy_intents
         .iter()
         .map(|intent| intent.session_id.clone())
         .collect::<BTreeSet<_>>();
     let mut source_sessions = BTreeMap::new();
-    let mut cursor = None;
-    loop {
-        let page = reader.read_page(cursor.as_ref())?;
-        for session in page.sessions {
-            if session
-                .time_created
-                .is_some_and(|time_created| time_created >= cutoff_unix_ms)
-                && !legacy_ids.contains(&session.id)
-            {
-                source_sessions.entry(session.id.clone()).or_insert(session);
+    let source_fingerprint = if let Some(cutoff_unix_ms) = cutoff_unix_ms {
+        let mut reader = source.open()?;
+        let mut cursor = None;
+        loop {
+            let page = reader.read_page(cursor.as_ref())?;
+            for session in page.sessions {
+                if session
+                    .time_created
+                    .is_some_and(|time_created| time_created >= cutoff_unix_ms)
+                    && !legacy_ids.contains(&session.id)
+                {
+                    source_sessions.entry(session.id.clone()).or_insert(session);
+                }
             }
+            let Some(next_cursor) = page.next_cursor else {
+                break;
+            };
+            cursor = Some(next_cursor);
         }
-        let Some(next_cursor) = page.next_cursor else {
-            break;
-        };
-        cursor = Some(next_cursor);
-    }
+        source.fingerprint()?
+    } else {
+        None
+    };
     drop(legacy);
 
     let transaction = store
@@ -509,8 +677,66 @@ pub fn import_cutover_backfill<R: OpenCodePageReader>(
     for session in source_sessions.into_values() {
         insert_historical_session(&transaction, &session, now_unix_ms)?;
     }
+    insert_import_source(
+        &transaction,
+        "legacy",
+        legacy_path,
+        Some(legacy_fingerprint.as_str()),
+    )?;
+    insert_import_source(
+        &transaction,
+        "opencode",
+        source.path(),
+        source_fingerprint.as_deref(),
+    )?;
+    transaction
+        .execute(
+            "INSERT INTO import_marker(name, source_path, source_sha256, completed_unix_ms)
+             VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![
+                CUTOVER_BACKFILL_MARKER,
+                legacy_path.to_string_lossy(),
+                legacy_fingerprint,
+                now_unix_ms,
+            ],
+        )
+        .map_err(StoreError::from)?;
     transaction.commit().map_err(StoreError::from)?;
+    Ok(ImportOutcome::Imported)
+}
+
+fn insert_import_source(
+    transaction: &rusqlite::Transaction<'_>,
+    role: &str,
+    path: &Path,
+    fingerprint: Option<&str>,
+) -> Result<(), ImportError> {
+    transaction
+        .execute(
+            "INSERT INTO import_source(marker_name, role, path, fingerprint)
+             VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![
+                CUTOVER_BACKFILL_MARKER,
+                role,
+                path.to_string_lossy(),
+                fingerprint,
+            ],
+        )
+        .map_err(StoreError::from)?;
     Ok(())
+}
+
+fn file_sha256(path: &Path) -> Result<String, std::io::Error> {
+    let mut file = File::open(path)?;
+    let mut digest = Sha256::new();
+    let mut buffer = [0_u8; 8_192];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            return Ok(format!("{:x}", digest.finalize()));
+        }
+        digest.update(&buffer[..read]);
+    }
 }
 
 fn insert_legacy_intent(
@@ -681,6 +907,7 @@ fn legacy_cost(value: ValueRef<'_>) -> f64 {
 #[cfg(test)]
 mod tests {
     use std::{
+        collections::VecDeque,
         env, fs,
         path::{Path, PathBuf},
     };
@@ -689,11 +916,12 @@ mod tests {
 
     use crate::{
         import::{
-            decode_opencode_session, import_cutover_backfill, import_legacy_intent,
-            opencode_database_path, ImportError, ImportOutcome, OpenCodeFieldViolation,
-            OpenCodePageCursor, OpenCodePageReader, OpenCodeSchemaViolation, OpenCodeSession,
-            OpenCodeSessionPage, OpenCodeSourceError, OpenCodeSqlitePageReader,
-            LEGACY_IMPORT_MARKER,
+            decode_opencode_session, import_cutover_backfill, import_cutover_backfill_from_paths,
+            import_cutover_backfill_with_retry, import_legacy_intent, opencode_database_path,
+            BackoffSleeper, CutoverOpenCodeSource, ImportError, ImportOutcome,
+            OpenCodeFieldViolation, OpenCodePageCursor, OpenCodePageReader,
+            OpenCodeSchemaViolation, OpenCodeSession, OpenCodeSessionPage, OpenCodeSourceError,
+            OpenCodeSqlitePageReader, CUTOVER_BACKFILL_MARKER, LEGACY_IMPORT_MARKER,
         },
         store::Store,
     };
@@ -840,6 +1068,485 @@ mod tests {
             self.requested_after.push(after.cloned());
             Ok(self.pages.remove(0))
         }
+    }
+
+    struct TestOpenCodePageReader {
+        responses: VecDeque<Result<OpenCodeSessionPage, OpenCodeSourceError>>,
+    }
+
+    impl OpenCodePageReader for TestOpenCodePageReader {
+        fn read_page(
+            &mut self,
+            _after: Option<&OpenCodePageCursor>,
+        ) -> Result<OpenCodeSessionPage, OpenCodeSourceError> {
+            self.responses
+                .pop_front()
+                .expect("test source must provide a response")
+        }
+    }
+
+    struct TestCutoverOpenCodeSource {
+        path: PathBuf,
+        fingerprint: Option<String>,
+        outcomes: VecDeque<Result<TestOpenCodePageReader, OpenCodeSourceError>>,
+        open_count: usize,
+    }
+
+    impl CutoverOpenCodeSource for TestCutoverOpenCodeSource {
+        type Reader = TestOpenCodePageReader;
+
+        fn open(&mut self) -> Result<Self::Reader, OpenCodeSourceError> {
+            self.open_count += 1;
+            self.outcomes
+                .pop_front()
+                .expect("test source must provide an open outcome")
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+
+        fn fingerprint(&self) -> Result<Option<String>, OpenCodeSourceError> {
+            Ok(self.fingerprint.clone())
+        }
+    }
+
+    #[derive(Default)]
+    struct FakeBackoffSleeper {
+        delays_ms: Vec<u64>,
+    }
+
+    impl BackoffSleeper for FakeBackoffSleeper {
+        fn sleep_ms(&mut self, delay_ms: u64) {
+            self.delays_ms.push(delay_ms);
+        }
+    }
+
+    fn cutover_source_session(id: &str, created_unix_ms: i64) -> OpenCodeSession {
+        OpenCodeSession {
+            id: id.into(),
+            parent_id: None,
+            directory: Some("/source/project".into()),
+            title: "Source title".into(),
+            cost: 2.5,
+            time_created: Some(created_unix_ms),
+            time_updated: Some(created_unix_ms + 1),
+        }
+    }
+
+    fn seed_cutover_legacy(path: &PathBuf, session_id: &str) -> i64 {
+        let cutoff = 1_704_067_200_000;
+        let db = create_cutover_legacy(path);
+        db.execute(
+            "INSERT INTO session_status VALUES (
+                ?1, '/legacy/project', 'Legacy title', 'open', 1, 1,
+                1, 99, 'old-mark', 13, '/legacy/cwd', 'legacy-branch', 'personal',
+                'live-fact', '2024-01-01T00:00:00Z'
+            )",
+            [session_id],
+        )
+        .unwrap();
+        drop(db);
+        cutoff
+    }
+
+    fn cutover_counts(store: &Store) -> (i64, i64, i64) {
+        store
+            .test_connection()
+            .query_row(
+                "SELECT
+                    (SELECT COUNT(*) FROM intent_session),
+                    (SELECT COUNT(*) FROM import_source WHERE marker_name = ?1),
+                    (SELECT COUNT(*) FROM import_marker WHERE name = ?1)",
+                [CUTOVER_BACKFILL_MARKER],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap()
+    }
+
+    fn seed_opencode_source(path: &Path, session_id: &str, created_unix_ms: i64) -> Connection {
+        let db = create_opencode_source(path);
+        db.execute(
+            "INSERT INTO session(id, parent_id, directory, title, cost, time_created, time_updated)
+             VALUES (?1, NULL, '/source/project', 'Source title', 2.5, ?2, ?3)",
+            params![session_id, created_unix_ms, created_unix_ms + 1],
+        )
+        .unwrap();
+        db
+    }
+
+    fn sqlite_busy_error() -> OpenCodeSourceError {
+        OpenCodeSourceError::Sqlite(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+            None,
+        ))
+    }
+
+    fn sqlite_locked_error() -> OpenCodeSourceError {
+        OpenCodeSourceError::Sqlite(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_LOCKED),
+            None,
+        ))
+    }
+
+    #[test]
+    fn cutover_backfill_marks_complete_only_after_input_records_and_replays_as_a_no_op() {
+        let legacy_path = legacy_path("cutover-marker-replay");
+        let cutoff = seed_cutover_legacy(&legacy_path, "ses-legacy");
+        let legacy_before = fs::read(&legacy_path).unwrap();
+        let mut source = TestCutoverOpenCodeSource {
+            path: PathBuf::from("/virtual/opencode.db"),
+            fingerprint: Some("source-fingerprint".into()),
+            outcomes: VecDeque::from([Ok(TestOpenCodePageReader {
+                responses: VecDeque::from([Ok(OpenCodeSessionPage {
+                    sessions: vec![cutover_source_session("ses-source", cutoff)],
+                    next_cursor: None,
+                })]),
+            })]),
+            open_count: 0,
+        };
+        let mut sleeper = FakeBackoffSleeper::default();
+        let mut store = Store::in_memory(1).unwrap();
+        store
+            .test_connection()
+            .execute_batch(
+                "CREATE TRIGGER cutover_marker_requires_input_records
+                 BEFORE INSERT ON import_marker
+                 WHEN NEW.name = 'cutover-backfill-v2'
+                    AND (SELECT COUNT(*) FROM import_source
+                         WHERE marker_name = NEW.name) != 2
+                 BEGIN SELECT RAISE(ABORT, 'completion marker was not last'); END;",
+            )
+            .unwrap();
+
+        assert_eq!(
+            import_cutover_backfill_with_retry(
+                &mut store,
+                &legacy_path,
+                &mut source,
+                &mut sleeper,
+                9_999,
+            )
+            .unwrap(),
+            ImportOutcome::Imported
+        );
+        assert_eq!(cutover_counts(&store), (2, 2, 1));
+        assert_eq!(source.open_count, 1);
+        assert!(sleeper.delays_ms.is_empty());
+        assert_eq!(fs::read(&legacy_path).unwrap(), legacy_before);
+
+        assert_eq!(
+            import_cutover_backfill_with_retry(
+                &mut store,
+                &legacy_path,
+                &mut source,
+                &mut sleeper,
+                20_000,
+            )
+            .unwrap(),
+            ImportOutcome::AlreadyImported
+        );
+        assert_eq!(cutover_counts(&store), (2, 2, 1));
+        assert_eq!(source.open_count, 1, "replay must not reopen the source");
+        assert!(sleeper.delays_ms.is_empty());
+        fs::remove_file(legacy_path).unwrap();
+    }
+
+    #[test]
+    fn cutover_backfill_retries_busy_sources_exactly_three_times_with_deterministic_delays() {
+        let legacy_path = legacy_path("cutover-busy-retry");
+        let cutoff = seed_cutover_legacy(&legacy_path, "ses-legacy");
+        let mut source = TestCutoverOpenCodeSource {
+            path: PathBuf::from("/virtual/busy-opencode.db"),
+            fingerprint: Some("source-fingerprint".into()),
+            outcomes: VecDeque::from([
+                Err(sqlite_busy_error()),
+                Err(sqlite_locked_error()),
+                Err(sqlite_busy_error()),
+                Ok(TestOpenCodePageReader {
+                    responses: VecDeque::from([Ok(OpenCodeSessionPage {
+                        sessions: vec![cutover_source_session("ses-source", cutoff)],
+                        next_cursor: None,
+                    })]),
+                }),
+            ]),
+            open_count: 0,
+        };
+        let mut sleeper = FakeBackoffSleeper::default();
+        let mut store = Store::in_memory(1).unwrap();
+
+        assert_eq!(
+            import_cutover_backfill_with_retry(
+                &mut store,
+                &legacy_path,
+                &mut source,
+                &mut sleeper,
+                9_999,
+            )
+            .unwrap(),
+            ImportOutcome::Imported
+        );
+
+        assert_eq!(source.open_count, 4);
+        assert_eq!(sleeper.delays_ms, vec![100, 250, 500]);
+        assert_eq!(cutover_counts(&store), (2, 2, 1));
+        fs::remove_file(legacy_path).unwrap();
+    }
+
+    #[test]
+    fn cutover_backfill_exhausts_exactly_three_busy_retries_without_partial_destination_state() {
+        let legacy_path = legacy_path("cutover-busy-exhausted");
+        seed_cutover_legacy(&legacy_path, "ses-legacy");
+        let mut source = TestCutoverOpenCodeSource {
+            path: PathBuf::from("/virtual/busy-opencode.db"),
+            fingerprint: Some("source-fingerprint".into()),
+            outcomes: VecDeque::from([
+                Err(sqlite_busy_error()),
+                Err(sqlite_locked_error()),
+                Err(sqlite_busy_error()),
+                Err(sqlite_locked_error()),
+            ]),
+            open_count: 0,
+        };
+        let mut sleeper = FakeBackoffSleeper::default();
+        let mut store = Store::in_memory(1).unwrap();
+
+        assert!(import_cutover_backfill_with_retry(
+            &mut store,
+            &legacy_path,
+            &mut source,
+            &mut sleeper,
+            9_999,
+        )
+        .is_err());
+
+        assert_eq!(source.open_count, 4);
+        assert_eq!(sleeper.delays_ms, vec![100, 250, 500]);
+        assert_eq!(cutover_counts(&store), (0, 0, 0));
+        fs::remove_file(legacy_path).unwrap();
+    }
+
+    #[test]
+    fn cutover_backfill_fails_closed_for_missing_source_then_a_later_full_retry_succeeds() {
+        let legacy_path = legacy_path("cutover-missing-source");
+        let cutoff = seed_cutover_legacy(&legacy_path, "ses-legacy");
+        let source_path = opencode_path("cutover-missing-source");
+        remove_opencode_fixture(&source_path);
+        let legacy_before = fs::read(&legacy_path).unwrap();
+        let mut sleeper = FakeBackoffSleeper::default();
+        let mut store = Store::in_memory(1).unwrap();
+
+        assert!(matches!(
+            import_cutover_backfill_from_paths(
+                &mut store,
+                &legacy_path,
+                &source_path,
+                &mut sleeper,
+                9_999,
+            ),
+            Err(ImportError::OpenCode(OpenCodeSourceError::Sqlite(_)))
+        ));
+        assert_eq!(cutover_counts(&store), (0, 0, 0));
+        assert_eq!(fs::read(&legacy_path).unwrap(), legacy_before);
+
+        let source = seed_opencode_source(&source_path, "ses-source", cutoff);
+        drop(source);
+        let source_before = fs::read(&source_path).unwrap();
+        assert_eq!(
+            import_cutover_backfill_from_paths(
+                &mut store,
+                &legacy_path,
+                &source_path,
+                &mut sleeper,
+                10_000,
+            )
+            .unwrap(),
+            ImportOutcome::Imported
+        );
+        assert_eq!(cutover_counts(&store), (2, 2, 1));
+        assert_eq!(fs::read(&legacy_path).unwrap(), legacy_before);
+        assert_eq!(fs::read(&source_path).unwrap(), source_before);
+        fs::remove_file(legacy_path).unwrap();
+        remove_opencode_fixture(&source_path);
+    }
+
+    #[test]
+    fn cutover_backfill_fails_closed_for_unreadable_or_incompatible_persisted_sources() {
+        let unreadable_legacy = legacy_path("cutover-unreadable-source");
+        seed_cutover_legacy(&unreadable_legacy, "ses-legacy");
+        let unreadable_source = opencode_path("cutover-unreadable-source");
+        remove_opencode_fixture(&unreadable_source);
+        fs::create_dir(&unreadable_source).unwrap();
+        let mut sleeper = FakeBackoffSleeper::default();
+        let mut unreadable_store = Store::in_memory(1).unwrap();
+
+        assert!(matches!(
+            import_cutover_backfill_from_paths(
+                &mut unreadable_store,
+                &unreadable_legacy,
+                &unreadable_source,
+                &mut sleeper,
+                9_999,
+            ),
+            Err(ImportError::OpenCode(OpenCodeSourceError::Sqlite(_)))
+        ));
+        assert_eq!(cutover_counts(&unreadable_store), (0, 0, 0));
+        fs::remove_dir(&unreadable_source).unwrap();
+        fs::remove_file(unreadable_legacy).unwrap();
+
+        let incompatible_legacy = legacy_path("cutover-incompatible-source");
+        seed_cutover_legacy(&incompatible_legacy, "ses-legacy");
+        let incompatible_source = opencode_path("cutover-incompatible-source");
+        let source = create_opencode_source_with_session(
+            &incompatible_source,
+            "CREATE TABLE session(
+                id TEXT PRIMARY KEY,
+                parent_id TEXT,
+                directory TEXT NOT NULL,
+                title TEXT NOT NULL,
+                time_created INTEGER NOT NULL,
+                time_updated INTEGER NOT NULL
+            );",
+        );
+        drop(source);
+        let legacy_before = fs::read(&incompatible_legacy).unwrap();
+        let source_before = fs::read(&incompatible_source).unwrap();
+        let mut incompatible_store = Store::in_memory(1).unwrap();
+
+        assert!(matches!(
+            import_cutover_backfill_from_paths(
+                &mut incompatible_store,
+                &incompatible_legacy,
+                &incompatible_source,
+                &mut sleeper,
+                9_999,
+            ),
+            Err(ImportError::OpenCode(
+                OpenCodeSourceError::IncompatibleSchema {
+                    table: "session",
+                    column: Some("cost"),
+                    violation: OpenCodeSchemaViolation::MissingColumn,
+                }
+            ))
+        ));
+        assert_eq!(cutover_counts(&incompatible_store), (0, 0, 0));
+        assert_eq!(fs::read(&incompatible_legacy).unwrap(), legacy_before);
+        assert_eq!(fs::read(&incompatible_source).unwrap(), source_before);
+        fs::remove_file(incompatible_legacy).unwrap();
+        remove_opencode_fixture(&incompatible_source);
+    }
+
+    #[test]
+    fn cutover_backfill_rolls_back_malformed_source_rows_and_destination_or_legacy_failures() {
+        let malformed_legacy = legacy_path("cutover-malformed-source-row");
+        let cutoff = seed_cutover_legacy(&malformed_legacy, "ses-legacy");
+        let malformed_source = opencode_path("cutover-malformed-source-row");
+        let source = create_opencode_source(&malformed_source);
+        source
+            .execute(
+                "INSERT INTO session(id, parent_id, directory, title, cost, time_created, time_updated)
+                 VALUES ('ses-malformed', NULL, '/source', X'00FF', 1, ?1, ?2)",
+                params![cutoff, cutoff + 1],
+            )
+            .unwrap();
+        drop(source);
+        let malformed_legacy_before = fs::read(&malformed_legacy).unwrap();
+        let malformed_source_before = fs::read(&malformed_source).unwrap();
+        let mut sleeper = FakeBackoffSleeper::default();
+        let mut malformed_store = Store::in_memory(1).unwrap();
+
+        assert!(matches!(
+            import_cutover_backfill_from_paths(
+                &mut malformed_store,
+                &malformed_legacy,
+                &malformed_source,
+                &mut sleeper,
+                9_999,
+            ),
+            Err(ImportError::OpenCode(OpenCodeSourceError::InvalidField {
+                field: "title",
+                violation: OpenCodeFieldViolation::ExpectedText,
+            }))
+        ));
+        assert_eq!(cutover_counts(&malformed_store), (0, 0, 0));
+        assert_eq!(
+            fs::read(&malformed_legacy).unwrap(),
+            malformed_legacy_before
+        );
+        assert_eq!(
+            fs::read(&malformed_source).unwrap(),
+            malformed_source_before
+        );
+        fs::remove_file(malformed_legacy).unwrap();
+        remove_opencode_fixture(&malformed_source);
+
+        let destination_legacy = legacy_path("cutover-destination-failure");
+        let cutoff = seed_cutover_legacy(&destination_legacy, "ses-legacy");
+        let destination_source = opencode_path("cutover-destination-failure");
+        let source = seed_opencode_source(&destination_source, "ses-source", cutoff);
+        drop(source);
+        let destination_legacy_before = fs::read(&destination_legacy).unwrap();
+        let destination_source_before = fs::read(&destination_source).unwrap();
+        let mut destination_store = Store::in_memory(1).unwrap();
+        destination_store
+            .test_connection()
+            .execute_batch(
+                "CREATE TRIGGER reject_cutover_destination
+                 BEFORE INSERT ON intent_session
+                 WHEN NEW.session_id = 'ses-source'
+                 BEGIN SELECT RAISE(ABORT, 'destination write failed'); END;",
+            )
+            .unwrap();
+
+        assert!(import_cutover_backfill_from_paths(
+            &mut destination_store,
+            &destination_legacy,
+            &destination_source,
+            &mut sleeper,
+            9_999,
+        )
+        .is_err());
+        assert_eq!(cutover_counts(&destination_store), (0, 0, 0));
+        assert_eq!(
+            fs::read(&destination_legacy).unwrap(),
+            destination_legacy_before
+        );
+        assert_eq!(
+            fs::read(&destination_source).unwrap(),
+            destination_source_before
+        );
+        fs::remove_file(destination_legacy).unwrap();
+        remove_opencode_fixture(&destination_source);
+
+        let invalid_legacy = legacy_path("cutover-legacy-failure");
+        let cutoff = seed_cutover_legacy(&invalid_legacy, "ses-legacy");
+        let legacy = Connection::open(&invalid_legacy).unwrap();
+        legacy
+            .execute("UPDATE session_status SET status = 'invalid'", [])
+            .unwrap();
+        drop(legacy);
+        let valid_source = opencode_path("cutover-legacy-failure");
+        let source = seed_opencode_source(&valid_source, "ses-source", cutoff);
+        drop(source);
+        let invalid_legacy_before = fs::read(&invalid_legacy).unwrap();
+        let valid_source_before = fs::read(&valid_source).unwrap();
+        let mut invalid_legacy_store = Store::in_memory(1).unwrap();
+
+        assert!(matches!(
+            import_cutover_backfill_from_paths(
+                &mut invalid_legacy_store,
+                &invalid_legacy,
+                &valid_source,
+                &mut sleeper,
+                9_999,
+            ),
+            Err(ImportError::InvalidStatus(status)) if status == "invalid"
+        ));
+        assert_eq!(cutover_counts(&invalid_legacy_store), (0, 0, 0));
+        assert_eq!(fs::read(&invalid_legacy).unwrap(), invalid_legacy_before);
+        assert_eq!(fs::read(&valid_source).unwrap(), valid_source_before);
+        fs::remove_file(invalid_legacy).unwrap();
+        remove_opencode_fixture(&valid_source);
     }
 
     #[test]
@@ -1036,7 +1743,7 @@ mod tests {
                 .query_row("SELECT COUNT(*) FROM import_marker", [], |row| row
                     .get::<_, i64>(0))
                 .unwrap(),
-            0
+            1
         );
         assert_eq!(fs::read(&path).unwrap(), legacy_before);
         fs::remove_file(path).unwrap();
