@@ -58,6 +58,10 @@ Chain strategy: none
 ## Phase 5: Lifecycle, Removal, and Verification
 
 - [x] 5.1 **P4:** RED install/unit parser mocks; GREEN `system/session-reconciler/{systemd/**,scripts/install.sh}` and `system/shell/bash_aliases`, including restart after nonzero/not-ready startup. P4 may proceed now; do not cut over.
+
+### P4 Gate Correction
+
+- [x] **P4 corrective:** RED actual-binary startup exit and cross-filesystem installer mocks; GREEN nonzero configuration/daemon-startup exit, clean-shutdown success mapping, and destination-local atomic staging/rollback. No cutover.
 - [ ] 5.2 **N8a:** RED fake page-reader tests in `src/import.rs`; GREEN read-only OpenCode `session` adapter using XDG path, WAL-visible transaction, and `(time_created,id)` pages of 500.
 - [ ] 5.3 **N8b:** RED cutoff/merge fixtures and temp DB tests; GREEN `src/{migration,store,import}.rs` schema metadata, inclusive cutoff, legacy-wins dedupe, defaults, and one atomic import.
 - [ ] 5.4 **N8c:** RED replay, malformed row, lock retry, and missing/unreadable/incompatible source tests; GREEN rollback, `cutover-backfill-v2` last-marker, three retries, and fail-closed no partial import.

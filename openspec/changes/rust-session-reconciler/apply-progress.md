@@ -699,3 +699,62 @@ silently fold it into N8/P5 or this task.
 
 - [ ] 5.2 **N8a:** Persisted OpenCode page-reader adapter only. P5 remains
   blocked; no N8 or P5 implementation was started by P4.
+
+## P4 Gate Correction: Startup Failure and Atomic Publication
+
+**Status:** The P4 failed-gate blockers are corrected without amending the
+original commits. This section supersedes only the prior P4 claims about
+not-ready restart and atomic staging; all other P4 evidence remains intact.
+
+### Corrected Findings
+
+- The actual `session-reconciler` binary maps configuration and `run_daemon`
+  startup failures to `ExitCode::FAILURE`, preserving its existing diagnostics.
+  A clean daemon result maps to `ExitCode::SUCCESS`, so `Restart=on-failure`
+  now correctly retries a process that cannot become ready without restarting a
+  clean SIGTERM/SIGINT shutdown.
+- Every binary, unit, and rollback backup is now staged as a hidden temporary
+  sibling in its final destination directory. Publishing and rollback therefore
+  use same-directory `rename` operations and never depend on `${TMPDIR}` being
+  on the destination filesystem.
+
+### Files
+
+| File | Action | Purpose |
+|---|---|---|
+| nested `src/main.rs` | Modified | Explicit success/failure process exit mapping for configuration and daemon startup. |
+| nested `tests/main_exit.rs` | Added | Actual-binary missing-config and deterministic daemon-startup exit-status tests. |
+| parent `system/session-reconciler/scripts/install.sh` | Modified | Destination-local hidden staging/backups and atomic rollback publication. |
+| parent `system/session-reconciler/tests/install.bats` | Modified | `/dev/shm` cross-filesystem mock, same-directory rename, backup, permission, and rollback proof. |
+| `tasks.md`, `apply-progress.md` | Updated | Records this post-gate correction without rewriting the original P4 ledger. |
+
+### TDD Cycle Evidence
+
+| Task | Test File | Layer | Safety Net | RED | GREEN | TRIANGULATE | REFACTOR |
+|---|---|---|---|---|---|---|---|
+| P4 corrective — process exit | nested `tests/main_exit.rs`, `src/main.rs` | Actual-binary integration + unit | ✅ `cargo test --test {service,config}`: 14/14; prior binary suite: 0 tests. | ✅ Missing-runtime and blocked-data-parent actual binary tests both observed zero exit; clean mapper test failed to compile on absent `exit_code_for`. | ✅ Two actual binary failures now exit nonzero; clean result unit test exits success. | ✅ Distinct configuration and pre-bind daemon-startup failures exercise both error paths without starting a daemon. | ✅ Extracted `StartupError`, `run_from_environment`, and one exit-code mapper; targeted tests stayed green after `cargo fmt`. |
+| P4 corrective — atomic publication | parent `system/session-reconciler/tests/install.bats` | Hermetic BATS (fake cargo/systemctl/install/mv/mktemp) | ✅ Prior P4 BATS: 8/8. | ✅ `/dev/shm` staging/rename guard failed because the source stage was outside the destination filesystem. | ✅ Focused P4 BATS passes 9/9 with destination-local staging. | ✅ First install stages three artifacts, update stages three artifacts plus three backups, and a forced later rename failure restores modes/content through same-directory renames. | ✅ Replaced one shared temporary directory with small sibling/backup/restore helpers; syntax and BATS remain green. |
+
+### Verification
+
+- `cargo test --locked` — **82 passed**, 0 failed; 0 doc tests.
+- `cargo fmt --check` and `cargo clippy --locked -- -D warnings` — passed.
+- `bats system/session-reconciler/tests/install.bats` — **9 passed**, 0 failed.
+- `bash -n system/session-reconciler/scripts/install.sh` — passed.
+- Static `systemd-analyze verify --user` is exercised against isolated unit
+  copies in the focused BATS suite; no unit was started.
+- No live installer, systemctl invocation, daemon, OpenCode session, i3, Kitty,
+  Polybar, restore, or workspace command was run.
+
+### Correction Commit Boundary
+
+1. Nested `346f368` — `fix(reconciler): fail non-ready daemon startup` (122 changed lines).
+2. Parent `9e42831` — `fix(reconciler): stage installer artifacts locally` (184 changed lines).
+3. The nested OpenSpec documentation commit records this evidence; its final
+   hash is reported by the apply result. No commit was amended, and the parent
+   gitlink remains unstaged.
+
+### Remaining Next Unit
+
+- [ ] 5.2 **N8a:** Persisted OpenCode page-reader adapter only. P5 remains
+  blocked; no N8 or P5 implementation was started by this correction.
