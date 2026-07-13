@@ -33,6 +33,46 @@ impl Config {
             },
         }
     }
+
+    pub fn from_environment() -> Result<Self, ConfigError> {
+        let runtime_dir = std::env::var_os("SESSION_RECONCILER_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("XDG_RUNTIME_DIR")
+                    .map(PathBuf::from)
+                    .map(|root| root.join("opencode-session-reconciler"))
+            })
+            .ok_or(ConfigError::MissingRuntimeDirectory)?;
+        let data_path = std::env::var_os("SESSION_RECONCILER_DATA_PATH")
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("XDG_DATA_HOME")
+                    .map(PathBuf::from)
+                    .or_else(|| {
+                        std::env::var_os("HOME")
+                            .map(|home| PathBuf::from(home).join(".local/share"))
+                    })
+                    .map(|root| root.join("opencode/session-reconciler.db"))
+            })
+            .ok_or(ConfigError::MissingDataDirectory)?;
+        Ok(Self {
+            snapshot_path: runtime_dir.join("polybar-snapshot.json"),
+            runtime_dir,
+            data_path,
+            schedule: Schedule {
+                inventory_seconds: 2,
+                semantic_degradation_seconds: 5,
+                liveness_seconds: 1,
+                removal_seconds: 30,
+            },
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ConfigError {
+    MissingRuntimeDirectory,
+    MissingDataDirectory,
 }
 
 pub fn fresh_generation() -> String {

@@ -6,9 +6,10 @@ use std::{
 
 use session_reconciler::{
     actor::{Actor, Command, Timestamp},
+    config::{Config, Schedule},
     service::{
-        command_channel, run_until_shutdown, Clock, QueueResult, ReconciliationSchedule,
-        ACTOR_QUEUE_CAPACITY,
+        command_channel, run_daemon_until_shutdown, run_until_shutdown, Clock, QueueResult,
+        ReconciliationSchedule, ACTOR_QUEUE_CAPACITY,
     },
     store::Store,
 };
@@ -129,4 +130,29 @@ async fn service_flushes_the_latest_complete_snapshot_when_all_command_senders_c
     assert_eq!(document["daemon_generation"], "generation-closed-channel");
     assert_eq!(document["generated_at_unix_ms"], 3_000);
     assert_eq!(document["slots"], serde_json::json!({}));
+}
+
+#[tokio::test]
+async fn daemon_owns_the_runtime_socket_and_removes_it_after_a_graceful_shutdown() {
+    let runtime = TempDir::new();
+    let config = Config {
+        runtime_dir: runtime.path().join("runtime"),
+        snapshot_path: runtime.path().join("runtime/polybar-snapshot.json"),
+        data_path: runtime.path().join("data/session-reconciler.db"),
+        schedule: Schedule {
+            inventory_seconds: 2,
+            semantic_degradation_seconds: 5,
+            liveness_seconds: 1,
+            removal_seconds: 30,
+        },
+    };
+    let socket_path = config.runtime_dir.join("reconciler.sock");
+
+    run_daemon_until_shutdown(config, async {}).await.unwrap();
+
+    assert!(runtime
+        .path()
+        .join("runtime/polybar-snapshot.json")
+        .is_file());
+    assert!(!socket_path.exists());
 }

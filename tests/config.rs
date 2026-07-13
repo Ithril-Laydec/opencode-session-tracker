@@ -41,3 +41,33 @@ fn each_daemon_start_receives_a_distinct_uuid_v4_generation() {
         assert!(matches!(&generation[19..20], "8" | "9" | "a" | "b"));
     }
 }
+
+#[test]
+fn explicit_daemon_environment_paths_override_the_xdg_defaults() {
+    let runtime_key = "SESSION_RECONCILER_RUNTIME_DIR";
+    let data_key = "SESSION_RECONCILER_DATA_PATH";
+    let previous_runtime = std::env::var_os(runtime_key);
+    let previous_data = std::env::var_os(data_key);
+    std::env::set_var(runtime_key, "/run/user/1000/test-reconciler");
+    std::env::set_var(data_key, "/tmp/test-reconciler.db");
+
+    let config = Config::from_environment().unwrap();
+
+    match previous_runtime {
+        Some(value) => std::env::set_var(runtime_key, value),
+        None => std::env::remove_var(runtime_key),
+    }
+    match previous_data {
+        Some(value) => std::env::set_var(data_key, value),
+        None => std::env::remove_var(data_key),
+    }
+    assert_eq!(
+        config.runtime_dir,
+        Path::new("/run/user/1000/test-reconciler")
+    );
+    assert_eq!(
+        config.snapshot_path,
+        Path::new("/run/user/1000/test-reconciler/polybar-snapshot.json")
+    );
+    assert_eq!(config.data_path, Path::new("/tmp/test-reconciler.db"));
+}
