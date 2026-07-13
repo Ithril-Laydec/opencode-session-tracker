@@ -10,7 +10,6 @@ export interface Session {
   created_at: string
   updated_at: string
   priority?: number
-  terminal_open?: number
   cwd?: string
   branch?: string
   profile?: string
