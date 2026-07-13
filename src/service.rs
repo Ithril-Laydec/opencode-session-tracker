@@ -281,7 +281,7 @@ pub async fn reconcile_liveness<L>(
 where
     L: LivenessSource,
 {
-    let bindings = actor.active_bindings();
+    let bindings = actor.liveness_candidates();
     let reports = tokio::task::spawn_blocking(move || {
         bindings
             .into_iter()

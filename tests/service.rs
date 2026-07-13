@@ -62,6 +62,15 @@ impl LivenessSource for AbsentLiveness {
     }
 }
 
+#[derive(Clone)]
+struct LiveLiveness;
+
+impl LivenessSource for LiveLiveness {
+    fn collect(&self, _binding: &BindingId) -> CollectorOutcome<Location> {
+        CollectorOutcome::Live(Location::new(13, "DP-1"))
+    }
+}
+
 fn publisher(kind: PublisherKind, sequence: u64, payload: serde_json::Value) -> PublisherEnvelope {
     PublisherEnvelope {
         version: 1,
@@ -302,4 +311,59 @@ async fn scheduled_liveness_reconciliation_removes_a_definitively_missing_bindin
     .unwrap();
 
     assert!(actor.list_priority(None, None).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn scheduled_liveness_promotes_a_pending_hello_only_after_a_live_collector_result() {
+    let mut actor = Actor::new(Store::in_memory(0).unwrap(), "generation-a");
+    actor
+        .handle(
+            Command::Publisher(publisher(PublisherKind::Hello, 1, serde_json::json!({}))),
+            Timestamp {
+                monotonic_seconds: 0,
+                unix_ms: 0,
+            },
+        )
+        .unwrap();
+
+    reconcile_liveness(
+        &mut actor,
+        LiveLiveness,
+        Timestamp {
+            monotonic_seconds: 1,
+            unix_ms: 1_000,
+        },
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(actor.active_bindings(), vec![binding()]);
+    actor
+        .handle(
+            Command::Publisher(publisher(
+                PublisherKind::Inventory,
+                2,
+                serde_json::json!({
+                    "sessions": [{"id": "ses-root", "parent_id": null, "status": "idle"}],
+                    "pending_permissions": [],
+                    "pending_questions": [],
+                }),
+            )),
+            Timestamp {
+                monotonic_seconds: 1,
+                unix_ms: 1_000,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        actor
+            .projection(Timestamp {
+                monotonic_seconds: 1,
+                unix_ms: 1_000
+            })
+            .unwrap()
+            .slots
+            .len(),
+        1
+    );
 }

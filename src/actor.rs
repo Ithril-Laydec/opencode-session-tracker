@@ -180,6 +180,16 @@ impl Actor {
             .collect()
     }
 
+    pub fn liveness_candidates(&self) -> Vec<BindingId> {
+        let mut candidates = self.active_bindings();
+        for pending in &self.pending {
+            if !candidates.contains(&pending.binding) {
+                candidates.push(pending.binding.clone());
+            }
+        }
+        candidates
+    }
+
     fn handle_publisher(
         &mut self,
         message: PublisherEnvelope,
