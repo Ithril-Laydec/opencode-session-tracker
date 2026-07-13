@@ -261,5 +261,57 @@ envelope. No N6 publisher implementation was started.
 ### Commit Boundary
 
 1. This local commit contains the production managed-inventory bridge, its
-   production-wiring integration tests, and this corrected N5 evidence. It is
-   below the 800 changed-line limit.
+    production-wiring integration tests, and this corrected N5 evidence. It is
+    below the 800 changed-line limit.
+
+## N6: Bounded OpenCode Publisher
+
+**Status:** Task 3.1 / N6 is complete. `plugin.ts` is now a thin OpenCode-hook
+adapter; it performs no SQLite, desktop, Polybar, restore, or legacy writer
+operation.
+
+### Scope Delivered
+
+- Versioned v1 NDJSON publisher messages carry a per-process UUID publisher ID
+  and generation, stable OpenCode/optional Kitty process incarnations, and
+  monotonically increasing sequences. A failed reconnect creates a fresh hello
+  and inventory with newer sequence numbers rather than reusing a sequence.
+- Startup sends hello and a complete inventory, then reconciles every two
+  seconds. Inventories include sessions, parents, current status, pending
+  permissions/questions, and assistant-only message-cost refreshes. A failed
+  per-session message lookup omits its cost without withholding semantics.
+- A capacity-128 best-effort queue coalesces inventories, drops event hints on
+  saturation, uses 100/100/150 ms connect/write/reply bounds, and never awaits
+  transport from an OpenCode hook. Accepted N5 replies with
+  `inventory_requested` trigger a coalesced refresh.
+- The short-lived Unix client consumes N4 reply envelopes. Timeout, unavailable
+  daemon, and stale-source paths are bounded; retry recovery remains paused
+  until a new publisher action or scheduled inventory request.
+- Legacy modules remain for N8. Their plugin-coupled tests are skipped because
+  the N6 entrypoint no longer exposes or executes their direct-ownership API.
+
+### TDD Cycle Evidence
+
+| Task | Test File | Layer | Safety Net | RED | GREEN | TRIANGULATE | REFACTOR |
+|---|---|---|---|---|---|---|---|
+| 3.1 / N6 | `plugin.test.ts` | Unit/integration (fake OpenCode client, transport, timer) | ✅ `bun test plugin.test.ts`: 51/51 before N6 | ✅ `buildInventoryPayload` import failed; publisher and hook-factory exports were absent. The accepted-inventory refresh assertion initially received two inventories instead of three. | ✅ 7 active N6 cases pass after inventory collection, queue/reply handling, and thin-hook cutover. | ✅ Assistant/non-assistant/missing/error costs; lifecycle plus 2s and daemon-requested inventory; reconnect ordering/monotonic sequence; saturation; daemon absence; hook delegation. | ✅ Removed all direct ownership code from `plugin.ts`; targeted tests and typecheck remain green. |
+
+### Verification
+
+- `bun test plugin.test.ts` — **7 passed, 51 skipped, 0 failed**.
+- `bun test` — **169 passed, 59 skipped, 0 failed**.
+- `bun run typecheck` — passed.
+- Rust tests were not rerun: no Rust protocol source, fixture, or shared artifact changed.
+- No live i3, Kitty, Polybar, restore, workspace, or daemon command was run.
+
+### N6 Commit Boundary
+
+1. `e015ebb` — `feat(publisher): build complete inventories`.
+2. `e449953` — `feat(publisher): send bounded daemon observations`.
+3. `0fcc12b` — `test(plugin): isolate legacy ownership coverage`.
+4. `aab0d69` — `feat(plugin): cut over to bounded publisher`.
+
+### Remaining Next Unit
+
+- [ ] 3.2 **N7:** fake-RPC/golden CLI compatibility only; do not add new
+  publisher, parent-dotfiles, or legacy-module-removal scope.
