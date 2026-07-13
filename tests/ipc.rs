@@ -423,3 +423,34 @@ fn listener_can_stop_accepting_and_remove_its_runtime_socket_for_graceful_shutdo
     server.remove_socket().unwrap();
     assert!(!socket_path.as_path().exists());
 }
+
+#[test]
+fn listener_recovers_a_stale_socket_only_when_no_daemon_is_listening() {
+    let temp_socket = TempSocket::new();
+    let config = IpcConfig::for_runtime(temp_socket.runtime_dir());
+    let socket_path = SocketPath::from_runtime(temp_socket.runtime_dir());
+    let stale_listener = UnixListener::bind(socket_path.as_path()).unwrap();
+    drop(stale_listener);
+
+    let server = IpcServer::bind(config).unwrap();
+
+    assert!(socket_path.as_path().exists());
+    server.remove_socket().unwrap();
+}
+
+#[test]
+fn listener_keeps_an_active_daemon_socket_instead_of_unlinking_it() {
+    let temp_socket = TempSocket::new();
+    let config = IpcConfig::for_runtime(temp_socket.runtime_dir());
+    let socket_path = SocketPath::from_runtime(temp_socket.runtime_dir());
+    let active_listener = UnixListener::bind(socket_path.as_path()).unwrap();
+
+    let error = match IpcServer::bind(config) {
+        Ok(_) => panic!("active socket must not be replaced"),
+        Err(error) => error,
+    };
+
+    assert_eq!(error.kind(), io::ErrorKind::AddrInUse);
+    assert!(socket_path.as_path().exists());
+    drop(active_listener);
+}

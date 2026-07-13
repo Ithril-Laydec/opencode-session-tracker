@@ -361,7 +361,30 @@ fn connect_before_deadline<T: Send + 'static>(
 impl IpcServer {
     pub fn bind(config: IpcConfig) -> io::Result<Self> {
         config.socket_path.prepare_runtime_dir()?;
-        let listener = UnixListener::bind(config.socket_path.as_path())?;
+        let listener = match UnixListener::bind(config.socket_path.as_path()) {
+            Ok(listener) => listener,
+            Err(bind_error) if bind_error.kind() == io::ErrorKind::AddrInUse => {
+                match UnixStream::connect(config.socket_path.as_path()) {
+                    Ok(_) => return Err(bind_error),
+                    Err(probe_error)
+                        if matches!(
+                            probe_error.kind(),
+                            io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+                        ) =>
+                    {
+                        match fs::remove_file(config.socket_path.as_path()) {
+                            Ok(()) => UnixListener::bind(config.socket_path.as_path())?,
+                            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                                UnixListener::bind(config.socket_path.as_path())?
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    }
+                    Err(_) => return Err(bind_error),
+                }
+            }
+            Err(error) => return Err(error),
+        };
         fs::set_permissions(
             config.socket_path.as_path(),
             fs::Permissions::from_mode(0o600),
