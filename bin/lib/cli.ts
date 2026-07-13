@@ -1,7 +1,7 @@
 import { C } from "./ui"
 import { resolveFilterProject } from "./core"
 import type { Session } from "./types"
-import { formatRow, renderHeader, separatorLine } from "./ui"
+import { formatRow, renderHeader, separatorLine, statusBadge } from "./ui"
 import { DaemonUnavailableError, type ReconcilerRpcClient, type RpcSessionRow } from "./rpc"
 
 export function renderCliHelp(): string {
@@ -107,6 +107,55 @@ function isHelp(args: string[]): boolean {
   return args.includes("--help") || args.includes("-h")
 }
 
+function commandFrom(args: string[]): string | undefined {
+  return args.find(
+    (argument) => !argument.startsWith("-") && !args[args.indexOf(argument) - 1]?.match(/^(--project|-p|--launch-file)$/),
+  )
+}
+
+async function runStatusCommand(
+  command: "close" | "closed" | "open" | "reopen" | "stash",
+  args: string[],
+  dependencies: CliDependencies,
+): Promise<number> {
+  const status = command === "close" ? "closed" : command
+  const sessionIdPrefix = args.find((argument) => argument !== command && !argument.startsWith("-"))
+  if (!sessionIdPrefix) {
+    dependencies.stderr(`${C.yellow}Usage: st ${command} <session-id>${C.reset}\n`)
+    return 1
+  }
+
+  try {
+    const rows = await dependencies.rpc.request<RpcSessionRow[]>("match_prefix", { prefix: sessionIdPrefix })
+    if (rows.length === 0) {
+      dependencies.stderr(`${C.yellow}No session found matching: ${sessionIdPrefix}${C.reset}\n`)
+      return 1
+    }
+    if (rows.length > 1) {
+      let output = `${C.yellow}Multiple sessions match "${sessionIdPrefix}":${C.reset}\n`
+      for (const row of rows) output += `  ${row.session_id.substring(0, 16)}  ${row.title}\n`
+      dependencies.stderr(`${output}${C.dim}Be more specific.${C.reset}\n`)
+      return 1
+    }
+
+    const session = rows[0]
+    await dependencies.rpc.request<RpcSessionRow>("set_status", {
+      session_id: session.session_id,
+      status,
+    })
+    dependencies.stdout(
+      `${statusBadge(status)} ${session.title || "(untitled)"} ${C.dim}${session.session_id.substring(0, 16)}${C.reset}\n`,
+    )
+    return 0
+  } catch (error) {
+    if (error instanceof DaemonUnavailableError) {
+      dependencies.stderr("sessions-track: reconciler daemon unavailable\n")
+      return 1
+    }
+    throw error
+  }
+}
+
 export async function runCli(args: string[], dependencies: CliDependencies): Promise<number> {
   if (isHelp(args)) {
     dependencies.stdout(renderCliHelp())
@@ -125,6 +174,16 @@ export async function runCli(args: string[], dependencies: CliDependencies): Pro
     cwd: dependencies.cwd(),
   })
   const nonInteractive = flags.includes("--list") || flags.includes("-l")
+  const command = commandFrom(args)
+
+  if (command && ["close", "closed", "open", "reopen", "stash"].includes(command)) {
+    return runStatusCommand(command as "close" | "closed" | "open" | "reopen" | "stash", args, dependencies)
+  }
+  if (command) {
+    dependencies.stderr(`${C.yellow}Unknown command: ${command}${C.reset}\n`)
+    dependencies.stderr(`${C.dim}Run st --help for usage.${C.reset}\n`)
+    return 1
+  }
 
   if (!nonInteractive) {
     throw new Error("interactive daemon RPC mode is not implemented")

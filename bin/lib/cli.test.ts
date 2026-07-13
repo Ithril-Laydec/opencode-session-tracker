@@ -140,3 +140,64 @@ describe("sessions-track daemon list", () => {
     expect(stderr).toEqual(["sessions-track: reconciler daemon unavailable\n"])
   })
 })
+
+describe("sessions-track daemon status commands", () => {
+  test("matches a prefix then writes status through fake RPC with the current badge output", async () => {
+    const calls: Array<{ operation: string; args: Record<string, unknown> }> = []
+    const rpc: ReconcilerRpcClient = {
+      request: async <T>(operation: string, args: Record<string, unknown>) => {
+        calls.push({ operation, args })
+        if (operation === "match_prefix") return [row({ session_id: "ses_target_123456789", title: "Target session" })] as T
+        if (operation === "set_status") return row({ status: "closed" }) as T
+        throw new Error(`unexpected operation: ${operation}`)
+      },
+    }
+    const stdout: string[] = []
+    const stderr: string[] = []
+
+    const code = await runCli(["close", "ses_target"], {
+      rpc,
+      cwd: () => "/current",
+      stdout: (line) => stdout.push(line),
+      stderr: (line) => stderr.push(line),
+    })
+
+    expect(code).toBe(0)
+    expect(calls).toEqual([
+      { operation: "match_prefix", args: { prefix: "ses_target" } },
+      { operation: "set_status", args: { session_id: "ses_target_123456789", status: "closed" } },
+    ])
+    expect(stripAnsi(stdout.join(""))).toBe("CLOSED Target session ses_target_12345\n")
+    expect(stderr).toEqual([])
+  })
+
+  test("preserves the no-match and ambiguous-prefix diagnostics without any status write", async () => {
+    const calls: Array<{ operation: string; args: Record<string, unknown> }> = []
+    const rpc: ReconcilerRpcClient = {
+      request: async <T>(operation: string, args: Record<string, unknown>) => {
+        calls.push({ operation, args })
+        if (operation === "match_prefix") {
+          return [
+            row({ session_id: "ses_abcdefghijklmno1", title: "First" }),
+            row({ session_id: "ses_abcdefghijklmno2", title: "Second" }),
+          ] as T
+        }
+        throw new Error(`unexpected operation: ${operation}`)
+      },
+    }
+    const stderr: string[] = []
+
+    const code = await runCli(["reopen", "ses_abc"], {
+      rpc,
+      cwd: () => "/current",
+      stdout: () => {},
+      stderr: (line) => stderr.push(line),
+    })
+
+    expect(code).toBe(1)
+    expect(calls).toEqual([{ operation: "match_prefix", args: { prefix: "ses_abc" } }])
+    expect(stripAnsi(stderr.join(""))).toBe(
+      'Multiple sessions match "ses_abc":\n  ses_abcdefghijkl  First\n  ses_abcdefghijkl  Second\nBe more specific.\n',
+    )
+  })
+})
