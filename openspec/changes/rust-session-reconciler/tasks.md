@@ -57,7 +57,7 @@ Units `N*` are standalone `session-tracker` commits; `P*` are parent-dotfiles co
 
 ## Phase 4: Parent Consumers
 
-- [ ] 4.1 **P1:** RED `ai/opencode-personal/plugins/priority-manager.test.ts` fake-RPC regression for open/reopen-only `list_priority`, swap/conflict/toast; GREEN RPC-only plugin and `tui.json` path test.
+- [x] 4.1 **P1:** RED `ai/opencode-personal/plugins/priority-manager.test.ts` fake-RPC regression for open/reopen-only `list_priority`, swap/conflict/toast; GREEN RPC-only plugin and `tui.json` path test.
 - [ ] 4.2 **P2:** RED fixture BATS; GREEN `system/polybar/{polybar-session-states.sh,polybar-workspaces-designs.sh,config.ini}` 1s strict snapshot polling, generation replacement, neutral unknown/degraded rendering.
 - [ ] 4.3 **P3:** RED mocked BATS; GREEN `system/i3/{oc-env.sh,op.sh,oc-restore.sh,oc-launch-trio.sh,oc-jump-next.sh,oc-reset.sh,oc-reset-logs.sh,config}` RPC restore/jump/reset without state writes.
 

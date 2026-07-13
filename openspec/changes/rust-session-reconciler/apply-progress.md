@@ -397,6 +397,59 @@ either tracker database or stale state.
 7. `9dbae41` — `fix(cli): preserve filtered RPC selection` (67 changed lines).
 8. `0d49e8f` — `fix(package): ship daemon CLI runtime modules` (56 changed lines).
 
+### Next Delivered Unit
+
+- [x] 4.1 **P1:** Parent priority-manager fake-RPC consumer cutover is recorded below.
+
+## P1: Parent Priority TUI RPC Consumer
+
+**Status:** Task 4.1 / P1 is complete. The enabled parent priority manager is a
+thin daemon-RPC consumer and no longer opens either tracker database.
+
+### Scope Delivered
+
+- Replaced the legacy `bun:sqlite`, home-directory, and tracker-path ownership
+  path with short-lived `list_priority` and `swap_priority` requests through the
+  nested reconciler RPC client. A missing runtime socket fails closed through the
+  existing Priority Manager error toast.
+- Kept the command title, dialog labels, branch/title truncation, idle/permission
+  icons, priority wording, actual workspace display, ordering, and move-up/down
+  flow. The list request deliberately passes `{project:null,cwd:null}` so the
+  daemon's validated open/reopen-root contract supplies the unfiltered rows.
+- A swap sends both displayed IDs and expected priorities, then reloads from the
+  daemon after success. A transaction conflict surfaces the existing error toast
+  without replacing the dialog from stale local state.
+- Added a fake-RPC TUI regression suite with dependency injection only; it does
+  not use `mock.module`, start a daemon, or access a tracker database. The suite
+  also parses `tui.json` to keep `plugin[1]` enabled at the adapted path and
+  rejects SQLite imports or either tracker DB path in the active plugin source.
+
+### Files
+
+| File | Action | Purpose |
+|---|---|---|
+| parent `ai/opencode-personal/plugins/priority-manager.ts` | Modified | Reconciler-only TUI consumer with injected RPC and formatter seams. |
+| parent `ai/opencode-personal/plugins/priority-manager.test.ts` | Added | Fake-RPC TUI, conflict/outage, DB-free, and enabled-config regression coverage. |
+| `tasks.md` | Updated | Marks P1/task 4.1 complete. |
+| `apply-progress.md` | Updated | Records cumulative P1 evidence. |
+
+### TDD Cycle Evidence
+
+| Task | Test File | Layer | Safety Net | RED | GREEN | TRIANGULATE | REFACTOR |
+|---|---|---|---|---|---|---|---|
+| 4.1 / P1 | `ai/opencode-personal/plugins/priority-manager.test.ts` | Unit/integration (injected fake RPC + fake TUI) | `bun test` in the parent reported no pre-existing tests; no target suite existed. | ✅ Written — targeted Bun run failed with `Export named 'createPriorityManager' not found`; 0 passed, 1 error. | ✅ Passed — targeted and parent Bun suites pass 5/5. | ✅ List verifies open/reopen daemon order, null filters, title/branch/priority/effective-state/actual-workspace display; separate success refresh, conflict, unavailable, and enabled-path/DB-free cases cover distinct paths. | ✅ Extracted the short-lived RPC adapter, injected client/formatter seams, and shared toast handling; targeted tests remain green. |
+
+### Verification
+
+- `bun test plugins/priority-manager.test.ts` — **5 passed**, 0 failed.
+- `bun test` in `ai/opencode-personal` — **5 passed**, 0 failed.
+- `bunx tsc --ignoreConfig --noEmit --module ESNext --moduleResolution bundler --target ES2022 --skipLibCheck --types bun-types,node ../../opencode-personal/plugins/priority-manager.ts ../../opencode-personal/plugins/priority-manager.test.ts` from the nested repository — passed. The parent package has no `typecheck` script or local Bun/Node type packages, so its raw `bun run typecheck` is unavailable.
+- No live OpenCode TUI, reconciler daemon, i3, Kitty, Polybar, restore, or workspace script was run.
+
+### P1 Commit Boundary
+
+1. `1a04b09` — `feat(priority): use reconciler RPC` (513 changed lines; parent implementation and fake-RPC tests only).
+
 ### Remaining Next Unit
 
-- [ ] 4.1 **P1:** Parent priority-manager fake-RPC consumer cutover only.
+- [ ] 4.2 **P2:** Parent Polybar snapshot-reader cutover only.
