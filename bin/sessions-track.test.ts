@@ -34,6 +34,26 @@ async function close(server: Server): Promise<void> {
   })
 }
 
+async function runCommand(
+  cmd: string[],
+  cwd: string,
+  env: Record<string, string | undefined> = process.env,
+): Promise<{ exitCode: number; stdout: string; stderr: string }> {
+  const child = Bun.spawn({
+    cmd,
+    cwd,
+    env,
+    stdout: "pipe",
+    stderr: "pipe",
+  })
+  const [exitCode, stdout, stderr] = await Promise.all([
+    child.exited,
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+  ])
+  return { exitCode, stdout, stderr }
+}
+
 describe("sessions-track executable", () => {
   test("uses the fake reconciler daemon for --list instead of opening a tracker database", async () => {
     const runtimeDirectory = await temporaryDirectory()
@@ -138,5 +158,39 @@ describe("sessions-track executable", () => {
     expect(exitCode).toBe(1)
     expect(stdout).toBe("")
     expect(stderr).toBe("sessions-track: reconciler daemon unavailable\n")
+  })
+
+  test("package contract includes daemon CLI runtime modules and runs packed help from an isolated tree", async () => {
+    const packDirectory = await temporaryDirectory()
+    const installDirectory = await temporaryDirectory()
+    const dryRun = await runCommand(["npm", "pack", "--dry-run", "--json", "--ignore-scripts"], projectRoot)
+
+    expect(dryRun.exitCode).toBe(0)
+    const manifest = JSON.parse(dryRun.stdout) as Array<{ files: Array<{ path: string }> }>
+    const paths = manifest[0].files.map((file) => file.path)
+    expect(paths).toContain("bin/lib/cli.ts")
+    expect(paths).toContain("bin/lib/rpc.ts")
+
+    const packed = await runCommand([
+      "npm",
+      "pack",
+      "--json",
+      "--ignore-scripts",
+      "--pack-destination",
+      packDirectory,
+    ], projectRoot)
+    expect(packed.exitCode).toBe(0)
+    const archive = join(packDirectory, (JSON.parse(packed.stdout) as Array<{ filename: string }>)[0].filename)
+    const extracted = await runCommand(["tar", "-xzf", archive, "-C", installDirectory], projectRoot)
+    expect(extracted.exitCode).toBe(0)
+
+    const help = await runCommand(
+      [process.execPath, "bin/sessions-track", "--help"],
+      join(installDirectory, "package"),
+      { ...process.env, HOME: await temporaryDirectory(), SESSION_RECONCILER_RUNTIME_DIR: "", XDG_RUNTIME_DIR: "" },
+    )
+    expect(help.exitCode).toBe(0)
+    expect(stripAnsi(help.stdout)).toContain("sessions-track - Track OpenCode session states")
+    expect(help.stderr).toBe("")
   })
 })
