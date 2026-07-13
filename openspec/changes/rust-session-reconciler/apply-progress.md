@@ -348,6 +348,10 @@ either tracker database or stale state.
   without a controlling TTY or running daemon. Its normal launch wrapper,
   `/dev/tty`, OSC 7, profile/launcher selection, and child exit propagation are
   unchanged.
+- The package `files` allowlist now ships the runtime-imported
+  `bin/lib/cli.ts` and `bin/lib/rpc.ts`. A package-contract test verifies the
+  npm dry-run manifest, packs an archive, extracts it into an isolated temporary
+  tree, and executes packed `sessions-track --help` successfully.
 
 ### Files
 
@@ -360,21 +364,26 @@ either tracker database or stale state.
 | `bin/lib/{core.ts,types.ts}` | Updated | Pure daemon-row conversion, deterministic display ordering, and live metadata types. |
 | `bin/lib/core.test.ts` | Updated | RPC DTO conversion and list-order regression coverage. |
 | `bin/sessions-track` | Replaced | Thin process/TTY/launch adapter with no tracker SQLite import. |
-| `bin/sessions-track.test.ts` | Added | Process-level fake-daemon, `st --help`, and fail-closed no-fallback coverage. |
+| `bin/sessions-track.test.ts` | Added/updated | Process-level fake-daemon, `st --help`, fail-closed no-fallback, and isolated packed-CLI coverage. |
 | `bin/st` | Updated | Help fast path retains exact output without a TTY/daemon. |
+| `package.json` | Updated | Allows only the two runtime-imported CLI/RPC modules into the package. |
 
 ### TDD Cycle Evidence
 
 | Task | Test File | Layer | Safety Net | RED | GREEN | TRIANGULATE | REFACTOR |
 |---|---|---|---|---|---|---|---|
-| 3.2 / N7 | `bin/lib/{cli,rpc,core}.test.ts`, `bin/sessions-track.test.ts` | Unit/integration (fake RPC + Unix socket + child process) | ✅ Existing `core`, `ui`, and `details` suites: 105/105 before modifications. | ✅ Help import failed on absent `cli`; fake RPC tests failed on absent RPC client; status/interactive tests failed on unsupported interactive mode; filtered Tab RED selected the hidden unfiltered row; executable RED exited 1 by looking for the legacy DB. | ✅ Fake daemon list/status/priority/launch, exact help/list golden, TTY lifecycle, process-level socket RPC, and explicit unavailable diagnostics pass. | ✅ `--all` overrides `--project`; zero/nonzero cost, ordered status groups, no/multiple prefix diagnostics, filtered selected row, socket absence, explicit/XDG paths, direct `st --help`, and launch profile propagation cover distinct branches. | ✅ Extracted pure RPC-row conversion/order into `core`, reset priority scrolling on mode transitions, and retained the existing pure UI/detail seams; all targeted and full suites remain green. |
+| 3.2 / N7 | `bin/lib/{cli,rpc,core}.test.ts`, `bin/sessions-track.test.ts` | Unit/integration (fake RPC + Unix socket + child process + package archive) | ✅ Prior N7 full suite: 189 passed, 59 skipped. | ✅ Help import failed on absent `cli`; fake RPC tests failed on absent RPC client; status/interactive tests failed on unsupported interactive mode; filtered Tab RED selected the hidden unfiltered row; executable RED exited 1 by looking for the legacy DB; package RED omitted `bin/lib/cli.ts` and `bin/lib/rpc.ts` from the npm dry-run manifest. | ✅ Fake daemon list/status/priority/launch, exact help/list golden, TTY lifecycle, package manifest/archive/isolated help, and explicit unavailable diagnostics pass. | ✅ `--all` overrides `--project`; zero/nonzero cost, ordered status groups, no/multiple prefix diagnostics, filtered selected row, socket absence, explicit/XDG paths, direct `st --help`, launch profile propagation, and packed-runtime import paths cover distinct branches. | ✅ Extracted pure RPC-row conversion/order, reset priority scrolling on mode transitions, retained existing pure UI/detail seams, and kept the package allowlist limited to the two runtime imports. |
 
 ### Verification
 
-- `bun test` — **189 passed, 59 skipped, 0 failed**.
+- `bun test` — **190 passed, 59 skipped, 0 failed**.
 - `bun run typecheck` — passed.
 - `cargo test --locked --test rpc` — **2 passed, 0 failed** safe Rust RPC contract net.
 - `cargo test --locked` — **79 passed, 0 failed** (executed during N7; no Rust source changed afterward).
+- `npm pack --dry-run --json --ignore-scripts` — passed; manifest contains
+  `bin/lib/cli.ts` and `bin/lib/rpc.ts` (20 files total).
+- `bun pm pack --dry-run --ignore-scripts` — passed; reports the same two
+  runtime modules in its 20-file package listing.
 - No daemon, i3, Kitty, Polybar, restore, workspace, or parent-dotfiles script was started.
 
 ### N7 Commit Boundary
@@ -386,6 +395,7 @@ either tracker database or stale state.
 5. `3031f8e` — `feat(cli): switch executable to daemon RPC` (740 changed lines).
 6. `c56a4d9` — `test(cli): cover daemon executable paths` (124 changed lines).
 7. `9dbae41` — `fix(cli): preserve filtered RPC selection` (67 changed lines).
+8. `0d49e8f` — `fix(package): ship daemon CLI runtime modules` (56 changed lines).
 
 ### Remaining Next Unit
 
