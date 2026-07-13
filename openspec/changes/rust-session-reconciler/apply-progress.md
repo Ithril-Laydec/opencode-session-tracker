@@ -511,3 +511,82 @@ complete atomic snapshot; it neither reads SQLite nor waits for a trigger.
 
 - [ ] 4.3 **P3:** Parent i3 RPC consumers only; P2 makes no i3, service,
   legacy-module-removal, gitlink, or runtime cutover changes.
+
+## P3: Parent i3 RPC Consumers
+
+**Status:** Task 4.3 / P3 is complete. The parent i3 consumers now use only
+the reconciler's bounded RPC contracts and validated targets; they neither read
+nor write either tracker database.
+
+### Baseline Incident Fix
+
+- `oc-restore.sh` accepts `OC_RESTORE_LOCK_FILE`, retaining
+  `/tmp/oc-restore.lock` as its production default. Its BATS harness now uses a
+  per-test lock under `$BATS_TEST_TMPDIR`, eliminating the parallel global-lock
+  race found before P3.
+- The lock regression was RED before the override existed, then passed serially
+  (16/16), once in parallel (16/16), and in 30 repeated parallel 16/16 runs.
+
+### Scope Delivered
+
+- `oc-env.sh` provides a bounded v1 Unix-socket request helper with a fake-RPC
+  seam for BATS. It validates reply correlation and fails unavailable sockets
+  explicitly. `op --continue` calls `continue_for_cwd`, preserves explicit
+  session/profile arguments, and makes no desktop or state write.
+- `oc-launch-trio.sh` calls `prepare_launch` before a session launch and uses
+  the returned cwd/profile. `oc-restore.sh` calls `restore_candidates`, launches
+  only the daemon-selected unclean candidates at their preferred workspace and
+  monitor, and never probes legacy process/database state.
+- `$mod+p` calls `jump_candidate` with the focused mark, syncs its returned real
+  workspace slot, and focuses its validated X11 window. It never discovers a
+  PID/window itself or clears stale state.
+- `oc-reset.sh` and `oc-reset-logs.sh` call `active_kitty_targets` and verify
+  the current Kitty `/proc` start time before sending Ctrl-D. They no longer use
+  `pkill`, remove i3 marks, clear debug tables/files, or use SQLite.
+- The legacy delayed `oc-restore.sh` i3 autostart and legacy state-writer BATS
+  coverage were removed. Replacement BATS cases use isolated fake RPC, i3,
+  Kitty, `/proc`, launcher, and clock boundaries only.
+
+### Files
+
+| File | Action | Purpose |
+|---|---|---|
+| parent `system/i3/{oc-env.sh,op.sh,oc-restore.sh,oc-launch-trio.sh}` | Modified | RPC client, continue/prepare/restore flows, no state writes. |
+| parent `system/i3/{oc-jump-next.sh,oc-reset.sh,oc-reset-logs.sh,config}` | Modified | Validated jump/reset targets and removed legacy restore autostart. |
+| parent `system/i3/tests/{oc-restore-lock,reconciler-launch,reconciler-runtime}.bats` | Added | Mocked strict-TDD consumer and lock-isolation coverage. |
+| parent `system/i3/tests/{op,op-workspace,oc-profile,oc-jump-next,oc-reset}.bats` | Removed | Obsolete direct legacy-state coverage. |
+| `tasks.md`, `apply-progress.md` | Updated | Marks P3 complete and records cumulative evidence. |
+
+### TDD Cycle Evidence
+
+| Task | Test File | Layer | Safety Net | RED | GREEN | TRIANGULATE | REFACTOR |
+|---|---|---|---|---|---|---|---|
+| 4.3 / P3 | parent `system/i3/tests/{oc-restore-lock,reconciler-launch,reconciler-runtime}.bats` | Hermetic BATS (fake RPC, i3, Kitty, `/proc`, launcher) | ✅ 32/32 focused mocked BATS after the isolated-lock baseline fix | ✅ The lock override, `continue_for_cwd`, `prepare_launch`, restore candidate, jump target, reset target, reset-log target, and autostart-removal cases each failed first against legacy behavior. | ✅ 17 P3 consumer/lock cases and final recursive i3 BATS suite pass. | ✅ Explicit profile/session preservation; candidate workspace 13 + monitor; focused-mark jump; stale same-PID start time rejection; every unavailable RPC path; no legacy DB/debug fallback. | ✅ Extracted the shared bounded RPC and Kitty-incarnation checks, removed superseded tests, and kept syntax/BATS green. |
+
+### Verification
+
+- `bash -n system/i3/{oc-env.sh,op.sh,oc-restore.sh,oc-launch-trio.sh,oc-jump-next.sh,oc-reset.sh,oc-reset-logs.sh}` — passed.
+- `bats --jobs $(nproc) system/i3/tests/reconciler-launch.bats system/i3/tests/reconciler-runtime.bats system/i3/tests/oc-restore-lock.bats` — **17 passed**, 0 failed.
+- `bats --jobs $(nproc) --recursive system/i3/tests` — **37 passed**, 0 failed.
+- No i3, Kitty, OpenCode, restore, workspace, or daemon command was executed outside mocked BATS fixtures.
+
+### P3 Parent Commit Boundary
+
+1. `28a890f` — `fix(i3): isolate restore lock fixtures` (39 changed lines; separate baseline fix).
+2. `d504204` — `feat(i3): launch sessions through reconciler RPC` (557 changed lines).
+3. `706ce0c` — `feat(i3): target sessions through reconciler RPC` (471 changed lines).
+4. `eb84483` — `test(i3): remove legacy state writer coverage` (515 changed lines).
+5. `2c45acc` — `test(i3): remove legacy jump coverage` (681 changed lines).
+6. `214753a` — `test(i3): remove legacy reset coverage` (663 changed lines).
+7. `165db52` — `test(i3): cover reset log outage` (20 changed lines).
+
+Every parent commit is below the 800 changed-line limit. The nested OpenSpec
+documentation commit is separate; the parent gitlink remains unstaged.
+
+### Deviations
+
+None — P3 follows the daemon-only consumer and validated replacement contracts.
+
+### Remaining Next Unit
+
+- [ ] 5.1 **P4:** Parent service units and installer only.
