@@ -1,3 +1,14 @@
+import { readFileSync } from "node:fs"
+import { createConnection } from "node:net"
+import { join } from "node:path"
+
+export const MAX_PUBLISHER_MESSAGE_BYTES = 65_536
+export const PUBLISHER_DEADLINES = {
+  connectMs: 100,
+  writeMs: 100,
+  replyMs: 150,
+} as const
+
 export type InventoryStatus = "idle" | "busy" | "retry" | "other"
 
 export type InventorySession = {
@@ -19,7 +30,7 @@ export type InventoryPayload = {
 
 type ApiResponse<T> = { data?: T } | T
 
-type OpenCodeInventoryClient = {
+export type OpenCodeInventoryClient = {
   session: {
     list(): Promise<ApiResponse<unknown[]>>
     status(): Promise<ApiResponse<Record<string, unknown>>>
@@ -27,6 +38,366 @@ type OpenCodeInventoryClient = {
   }
   permission: { list(): Promise<ApiResponse<unknown[]>> }
   question: { list(): Promise<ApiResponse<unknown[]>> }
+}
+
+export type ProcessIncarnation = {
+  boot_id: string
+  pid: number
+  starttime_ticks: number
+}
+
+export type PublisherReply = {
+  ok: boolean
+  data?: Record<string, unknown>
+  error?: { code?: string }
+}
+
+export interface PublisherTransport {
+  send(line: string, deadlines: typeof PUBLISHER_DEADLINES): Promise<PublisherReply>
+}
+
+export interface PublisherTimer {
+  setInterval(callback: () => void, milliseconds: number): unknown
+  clearInterval(handle: unknown): void
+}
+
+type PublisherKind = "hello" | "event" | "inventory" | "goodbye"
+
+type PublisherMessage = {
+  v: 1
+  kind: PublisherKind
+  request_id: string
+  publisher: { id: string; generation: string; seq: number }
+  opencode: ProcessIncarnation
+  kitty: ProcessIncarnation | null
+  session_id: string
+  profile: string
+  cwd: string
+  payload: Record<string, unknown>
+}
+
+export type PublisherStats = {
+  dropped: number
+  rejected: number
+  transportFailures: number
+  inventoryFailures: number
+}
+
+export type SessionObservationPublisherOptions = {
+  client: OpenCodeInventoryClient
+  sessionId: string
+  cwd: string
+  profile?: string
+  identity: { opencode: ProcessIncarnation; kitty: ProcessIncarnation | null }
+  transport: PublisherTransport
+  timer?: PublisherTimer
+  randomUuid?: () => string
+  queueCapacity?: number
+}
+
+const realTimer: PublisherTimer = {
+  setInterval: (callback, milliseconds) => setInterval(callback, milliseconds),
+  clearInterval: (handle) => clearInterval(handle as ReturnType<typeof setInterval>),
+}
+
+function eventHint(event: any): { name: string; sessionId: string } | undefined {
+  const eventNames: Record<string, string> = {
+    "session.status": "session.status",
+    "session.idle": "session.status",
+    "session.created": "session.created",
+    "session.updated": "session.updated",
+    "session.deleted": "session.deleted",
+    "permission.asked": "permission.asked",
+    "question.asked": "question.asked",
+    "question.v2.asked": "question.v2.asked",
+    "message.updated": "message.updated",
+  }
+  const name = eventNames[event?.type]
+  const sessionId = stringField(
+    event?.properties?.sessionID
+      ?? event?.properties?.info?.sessionID
+      ?? event?.properties?.info?.id,
+  )
+  return name && sessionId ? { name, sessionId } : undefined
+}
+
+function encode(message: PublisherMessage): string | undefined {
+  const line = `${JSON.stringify(message)}\n`
+  return new TextEncoder().encode(line).byteLength <= MAX_PUBLISHER_MESSAGE_BYTES ? line : undefined
+}
+
+/**
+ * Keeps OpenCode hooks outside the transport path. Events are hints and can be
+ * dropped; inventories are coalesced because they are the semantic authority.
+ */
+export class SessionObservationPublisher {
+  private readonly publisherId: string
+  private readonly generation: string
+  private readonly timer: PublisherTimer
+  private readonly queueCapacity: number
+  private readonly hello: PublisherMessage
+  private readonly queue: PublisherMessage[] = []
+  private readonly statsValue: PublisherStats = {
+    dropped: 0,
+    rejected: 0,
+    transportFailures: 0,
+    inventoryFailures: 0,
+  }
+  private nextSequence = 2
+  private interval: unknown
+  private started = false
+  private inventoryRequested = false
+  private inventoryTask: Promise<void> | undefined
+  private drainTask: Promise<void> | undefined
+  private reconnectInventorySequence: number | undefined
+
+  constructor(private readonly options: SessionObservationPublisherOptions) {
+    const randomUuid = options.randomUuid ?? (() => crypto.randomUUID())
+    this.publisherId = randomUuid()
+    this.generation = randomUuid()
+    this.timer = options.timer ?? realTimer
+    this.queueCapacity = options.queueCapacity ?? 128
+    this.hello = this.message("hello", {})
+  }
+
+  start(): void {
+    if (this.started) return
+    this.started = true
+    this.enqueue(this.hello)
+    this.requestInventory()
+    this.interval = this.timer.setInterval(() => this.requestInventory(), 2_000)
+  }
+
+  stop(): void {
+    if (!this.started) return
+    this.started = false
+    this.timer.clearInterval(this.interval)
+    this.enqueue(this.message("goodbye", { disable_restore: true }))
+  }
+
+  publishEvent(event: unknown): void {
+    const hint = eventHint(event)
+    if (!hint) return
+    this.enqueue(this.message("event", { name: hint.name, session_id: hint.sessionId }))
+  }
+
+  stats(): PublisherStats {
+    return { ...this.statsValue }
+  }
+
+  async flush(): Promise<void> {
+    for (;;) {
+      const tasks = [this.inventoryTask, this.drainTask].filter(
+        (task): task is Promise<void> => task !== undefined,
+      )
+      if (tasks.length === 0) return
+      await Promise.all(tasks)
+    }
+  }
+
+  private message(kind: PublisherKind, payload: Record<string, unknown>, sequence = this.takeSequence()): PublisherMessage {
+    return {
+      v: 1,
+      kind,
+      request_id: this.options.randomUuid?.() ?? crypto.randomUUID(),
+      publisher: { id: this.publisherId, generation: this.generation, seq: sequence },
+      opencode: this.options.identity.opencode,
+      kitty: this.options.identity.kitty,
+      session_id: this.options.sessionId,
+      profile: this.options.profile ?? "personal",
+      cwd: this.options.cwd,
+      payload,
+    }
+  }
+
+  private takeSequence(): number {
+    const sequence = this.nextSequence - 1
+    this.nextSequence++
+    return sequence
+  }
+
+  private enqueue(message: PublisherMessage): void {
+    if (message.kind === "inventory") {
+      const existing = this.queue.findIndex((item) => item.kind === "inventory")
+      if (existing >= 0) this.queue.splice(existing, 1)
+    }
+    if (this.queue.length >= this.queueCapacity) {
+      const event = this.queue.findIndex((item) => item.kind === "event")
+      if (event < 0) {
+        this.statsValue.dropped++
+        return
+      }
+      this.queue.splice(event, 1)
+      this.statsValue.dropped++
+    }
+    if (message.kind === "inventory" && this.reconnectInventorySequence !== undefined) {
+      const firstEvent = this.queue.findIndex((item) => item.kind === "event")
+      this.queue.splice(firstEvent < 0 ? this.queue.length : firstEvent, 0, message)
+      this.reconnectInventorySequence = undefined
+    } else {
+      this.queue.push(message)
+    }
+    this.startDrain()
+  }
+
+  private requestInventory(reconnect = false): void {
+    if (reconnect && this.reconnectInventorySequence === undefined) {
+      this.reconnectInventorySequence = this.takeSequence()
+    }
+    this.inventoryRequested = true
+    if (this.inventoryTask) return
+    const task = this.collectInventories()
+    this.inventoryTask = task
+    void task.finally(() => {
+      if (this.inventoryTask !== task) return
+      this.inventoryTask = undefined
+      if (this.inventoryRequested) this.requestInventory()
+    })
+  }
+
+  private async collectInventories(): Promise<void> {
+    while (this.inventoryRequested) {
+      this.inventoryRequested = false
+      try {
+        const payload = await buildInventoryPayload(this.options.client, this.options.cwd)
+        const sequence = this.reconnectInventorySequence
+        this.enqueue(this.message("inventory", payload, sequence))
+      } catch {
+        this.statsValue.inventoryFailures++
+      }
+    }
+  }
+
+  private startDrain(): void {
+    if (this.drainTask) return
+    const task = this.drain()
+    this.drainTask = task
+    void task.finally(() => {
+      if (this.drainTask === task) this.drainTask = undefined
+      if (this.queue.length > 0) this.startDrain()
+    })
+  }
+
+  private async drain(): Promise<void> {
+    while (this.queue.length > 0) {
+      const message = this.queue.shift()!
+      const line = encode(message)
+      if (!line) {
+        this.statsValue.dropped++
+        continue
+      }
+      try {
+        const reply = await this.options.transport.send(line, PUBLISHER_DEADLINES)
+        if (!reply.ok) {
+          this.statsValue.rejected++
+          if (reply.error?.code === "STALE_SOURCE") this.recover(message)
+          continue
+        }
+        if (reply.data?.inventory_requested === true) this.requestInventory()
+      } catch {
+        this.statsValue.transportFailures++
+        this.recover(message)
+        return
+      }
+    }
+  }
+
+  private recover(message: PublisherMessage): void {
+    if (message.kind === "goodbye") return
+    if (message.kind === "hello") {
+      this.queue.unshift(this.hello)
+      return
+    }
+    const goodbyes = this.queue.filter((item) => item.kind === "goodbye")
+    this.queue.length = 0
+    this.queue.push(this.hello)
+    if (message.kind === "inventory") {
+      this.queue.push(message)
+    } else {
+      this.requestInventory(true)
+    }
+    this.queue.push(...goodbyes)
+  }
+}
+
+export function createSessionObservationPublisher(
+  options: SessionObservationPublisherOptions,
+): SessionObservationPublisher {
+  return new SessionObservationPublisher(options)
+}
+
+/** A short-lived node:net client for the existing N4 NDJSON protocol. */
+export class UnixPublisherTransport implements PublisherTransport {
+  constructor(private readonly socketPath: string) {}
+
+  send(line: string, deadlines: typeof PUBLISHER_DEADLINES): Promise<PublisherReply> {
+    return new Promise((resolve, reject) => {
+      const socket = createConnection({ path: this.socketPath })
+      let timeout: ReturnType<typeof setTimeout> | undefined
+      let settled = false
+      let received = ""
+      const finish = (error?: Error, reply?: PublisherReply) => {
+        if (settled) return
+        settled = true
+        if (timeout) clearTimeout(timeout)
+        socket.destroy()
+        if (error) reject(error)
+        else resolve(reply ?? { ok: false })
+      }
+      const arm = (milliseconds: number, label: string) => {
+        if (timeout) clearTimeout(timeout)
+        timeout = setTimeout(() => finish(new Error(`publisher ${label} timed out`)), milliseconds)
+      }
+      arm(deadlines.connectMs, "connect")
+      socket.once("error", (error) => finish(error))
+      socket.once("connect", () => {
+        arm(deadlines.writeMs, "write")
+        socket.write(line, () => {
+          arm(deadlines.replyMs, "reply")
+          socket.on("data", (chunk: Buffer) => {
+            received += chunk.toString()
+            if (Buffer.byteLength(received) > MAX_PUBLISHER_MESSAGE_BYTES) {
+              finish(new Error("publisher reply exceeds the protocol limit"))
+              return
+            }
+            const newline = received.indexOf("\n")
+            if (newline < 0) return
+            try {
+              finish(undefined, JSON.parse(received.slice(0, newline)) as PublisherReply)
+            } catch {
+              finish(new Error("publisher reply is not valid JSON"))
+            }
+          })
+        })
+      })
+    })
+  }
+}
+
+export function resolvePublisherSocket(environment: Record<string, string | undefined>): string | undefined {
+  const runtime = environment.SESSION_RECONCILER_RUNTIME_DIR
+    ?? (environment.XDG_RUNTIME_DIR ? join(environment.XDG_RUNTIME_DIR, "opencode-session-reconciler") : undefined)
+  return runtime ? join(runtime, "reconciler.sock") : undefined
+}
+
+export function parseProcStarttime(stat: string): number | undefined {
+  const closingParenthesis = stat.lastIndexOf(")")
+  if (closingParenthesis < 0) return undefined
+  const starttime = Number(stat.slice(closingParenthesis + 1).trim().split(/\s+/)[19])
+  return Number.isSafeInteger(starttime) && starttime > 0 ? starttime : undefined
+}
+
+export function readProcessIncarnation(
+  pid: number,
+  readFile: (path: string) => string = (path) => readFileSync(path, "utf8"),
+): ProcessIncarnation | undefined {
+  try {
+    const bootId = readFile("/proc/sys/kernel/random/boot_id").trim()
+    const starttime = parseProcStarttime(readFile(`/proc/${pid}/stat`))
+    return bootId && starttime ? { boot_id: bootId, pid, starttime_ticks: starttime } : undefined
+  } catch {
+    return undefined
+  }
 }
 
 function responseData<T>(response: ApiResponse<T>): T {
