@@ -339,6 +339,7 @@ async function runInteractive(
       if (key === "p") {
         priorityMode = !priorityMode
         cursor = 0
+        renderScrollOffset = 0
         if (priorityMode) await loadPriorityRows()
         render()
         continue
@@ -347,6 +348,7 @@ async function runInteractive(
         if (key === "\x1b") {
           priorityMode = false
           cursor = 0
+          renderScrollOffset = 0
           render()
           continue
         }
@@ -409,7 +411,7 @@ async function runInteractive(
         continue
       }
       if (key === "\t") {
-        const row = rows[cursor]
+        const row = filterRows(rows, searchQuery)[cursor]
         const status = nextStatus(row.status) as Session["status"]
         await dependencies.rpc.request<RpcSessionRow>("set_status", { session_id: row.session_id, status })
         row.status = status
@@ -448,7 +450,7 @@ async function runInteractive(
         continue
       }
       if (key === "\r" || key === "\n" || key === "o") {
-        const row = rows[cursor]
+        const row = filterRows(rows, searchQuery)[cursor]
         pending = {
           sessionId: row.session_id,
           cwd: key === "o" ? dependencies.cwd() : row.project,

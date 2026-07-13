@@ -114,4 +114,29 @@ describe("sessions-track executable", () => {
     expect(stripAnsi(stdout)).toContain("sessions-track - Track OpenCode session states")
     expect(stderr).toBe("")
   })
+
+  test("fails closed with the required daemon-unavailable diagnostic and no SQLite fallback", async () => {
+    const homeDirectory = await temporaryDirectory()
+    const child = Bun.spawn({
+      cmd: [process.execPath, "bin/sessions-track", "--list"],
+      cwd: projectRoot,
+      env: {
+        ...process.env,
+        HOME: homeDirectory,
+        SESSION_RECONCILER_RUNTIME_DIR: "",
+        XDG_RUNTIME_DIR: "",
+      },
+      stdout: "pipe",
+      stderr: "pipe",
+    })
+    const [exitCode, stdout, stderr] = await Promise.all([
+      child.exited,
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+    ])
+
+    expect(exitCode).toBe(1)
+    expect(stdout).toBe("")
+    expect(stderr).toBe("sessions-track: reconciler daemon unavailable\n")
+  })
 })

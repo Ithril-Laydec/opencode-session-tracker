@@ -278,6 +278,42 @@ describe("sessions-track interactive daemon flow", () => {
     expect(lifecycle).toEqual(["enter", "exit"])
   })
 
+  test("writes Tab status through RPC for the selected filtered row rather than its unfiltered index", async () => {
+    const calls: Array<{ operation: string; args: Record<string, unknown> }> = []
+    const rpc: ReconcilerRpcClient = {
+      request: async <T>(operation: string, args: Record<string, unknown>) => {
+        calls.push({ operation, args })
+        if (operation === "list") {
+          return [
+            row({ session_id: "ses_hidden", title: "Hidden session", status: "open" }),
+            row({ session_id: "ses_selected", title: "Target session", status: "closed" }),
+          ] as T
+        }
+        if (operation === "set_status") return row({ session_id: "ses_selected", status: "reopen" }) as T
+        throw new Error(`unexpected operation: ${operation}`)
+      },
+    }
+
+    const code = await runCli([], {
+      rpc,
+      cwd: () => "/current",
+      stdout: () => {},
+      stderr: () => {},
+      interactive: {
+        input: inputChunks("/", "T", "a", "r", "g", "e", "t", "\t", "q"),
+        rows: 24,
+        enter: () => {},
+        exit: () => {},
+      },
+    })
+
+    expect(code).toBe(0)
+    expect(calls).toEqual([
+      { operation: "list", args: { project: "/current" } },
+      { operation: "set_status", args: { session_id: "ses_selected", status: "reopen" } },
+    ])
+  })
+
   test("loads live priority rows and sends the preserved Alt-k priority increment through RPC", async () => {
     const calls: Array<{ operation: string; args: Record<string, unknown> }> = []
     const rpc: ReconcilerRpcClient = {
