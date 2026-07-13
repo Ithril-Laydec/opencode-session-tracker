@@ -381,3 +381,45 @@ fn publisher_socket_accepts_exact_limit_and_rejects_the_next_byte() {
     assert!(!rejected.ok);
     assert_eq!(rejected.error.unwrap().code, "MESSAGE_TOO_LARGE");
 }
+
+#[test]
+fn publisher_socket_forwards_an_accepted_message_to_the_actor_handoff() {
+    let temp_socket = TempSocket::new();
+    let config = IpcConfig::for_runtime(temp_socket.runtime_dir());
+    let socket_path = SocketPath::from_runtime(temp_socket.runtime_dir());
+    let server = IpcServer::bind(config).unwrap();
+    let server_thread = thread::spawn(move || {
+        let mut publishers = PublisherGate::default();
+        server
+            .serve_publisher_with(&mut publishers, |message| {
+                assert_eq!(message.kind, session_reconciler::ipc::PublisherKind::Hello);
+                ReplyEnvelope::accepted(message.request_id, serde_json::json!({"queued": true}))
+            })
+            .unwrap();
+    });
+
+    let reply = transact(socket_path.as_path(), &hello(1));
+    server_thread.join().unwrap();
+
+    assert!(reply.ok);
+    assert_eq!(reply.data, serde_json::json!({"queued": true}));
+}
+
+#[test]
+fn listener_can_stop_accepting_and_remove_its_runtime_socket_for_graceful_shutdown() {
+    let temp_socket = TempSocket::new();
+    let config = IpcConfig::for_runtime(temp_socket.runtime_dir());
+    let socket_path = SocketPath::from_runtime(temp_socket.runtime_dir());
+    let server = IpcServer::bind(config).unwrap();
+
+    server.set_nonblocking(true).unwrap();
+    assert_eq!(
+        server
+            .serve_publisher(&mut PublisherGate::default())
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::WouldBlock
+    );
+    server.remove_socket().unwrap();
+    assert!(!socket_path.as_path().exists());
+}

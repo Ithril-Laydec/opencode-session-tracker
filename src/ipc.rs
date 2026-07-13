@@ -369,7 +369,29 @@ impl IpcServer {
         Ok(Self { listener, config })
     }
 
+    pub fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
+        self.listener.set_nonblocking(nonblocking)
+    }
+
+    pub fn remove_socket(&self) -> io::Result<()> {
+        match fs::remove_file(self.config.socket_path.as_path()) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
     pub fn serve_publisher(&self, publishers: &mut PublisherGate) -> io::Result<()> {
+        self.serve_publisher_with(publishers, |message| {
+            ReplyEnvelope::accepted(message.request_id, json!({"deduplicated": false}))
+        })
+    }
+
+    pub fn serve_publisher_with(
+        &self,
+        publishers: &mut PublisherGate,
+        mut accept: impl FnMut(PublisherEnvelope) -> ReplyEnvelope,
+    ) -> io::Result<()> {
         let (mut stream, _) = self.listener.accept()?;
         stream.set_read_timeout(Some(self.config.publisher_deadlines.read))?;
         stream.set_write_timeout(Some(self.config.publisher_deadlines.write))?;
@@ -379,9 +401,7 @@ impl IpcServer {
                     let request_id = message.request_id.clone();
                     match message.validate() {
                         Ok(()) => match publishers.accept(&message) {
-                            GateResult::Accepted => {
-                                ReplyEnvelope::accepted(request_id, json!({"deduplicated": false}))
-                            }
+                            GateResult::Accepted => accept(message),
                             GateResult::Duplicate => {
                                 ReplyEnvelope::accepted(request_id, json!({"deduplicated": true}))
                             }
