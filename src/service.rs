@@ -223,7 +223,7 @@ where
     C: Clock,
     F: Future<Output = ()>,
 {
-    run_until_shutdown_with_liveness(
+    let mut actor = run_until_shutdown_with_liveness(
         actor,
         receiver,
         clock,
@@ -232,7 +232,8 @@ where
         NoopInventoryRequester,
         shutdown,
     )
-    .await
+    .await?;
+    write_snapshot(&mut actor, snapshot_path, clock.now())
 }
 
 async fn run_until_shutdown_with_liveness<C, L, R, F>(
@@ -243,7 +244,7 @@ async fn run_until_shutdown_with_liveness<C, L, R, F>(
     liveness: L,
     inventory: R,
     shutdown: F,
-) -> Result<(), ServiceError>
+) -> Result<Actor, ServiceError>
 where
     C: Clock,
     L: LivenessSource,
@@ -284,8 +285,7 @@ where
             },
         }
     }
-    write_snapshot(&mut actor, snapshot_path, clock.now())?;
-    Ok(())
+    Ok(actor)
 }
 
 pub async fn reconcile_due<L, R>(
@@ -363,8 +363,16 @@ where
         shutdown,
     )
     .await;
-    finish_bridge(running, bridge)?;
-    result
+    match result {
+        Ok(mut actor) => {
+            finish_bridge(running, bridge)?;
+            write_snapshot(&mut actor, &config.snapshot_path, clock.now())
+        }
+        Err(error) => {
+            finish_bridge(running, bridge)?;
+            Err(error)
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -393,17 +401,21 @@ fn spawn_publisher_bridge(
     thread::spawn(move || {
         let mut publishers = PublisherGate::default();
         while running.load(Ordering::Acquire) {
-            match ipc.serve_publisher_with(&mut publishers, |message| {
-                let request_id = message.request_id.clone();
-                match sender.submit_publisher(Command::Publisher(message)) {
-                    QueueResult::Accepted => ReplyEnvelope::accepted(request_id, json!({})),
-                    QueueResult::Dropped | QueueResult::QueueFull => ReplyEnvelope::rejected(
-                        request_id,
-                        "QUEUE_FULL",
-                        "publisher command queue is full",
-                    ),
-                }
-            }) {
+            match ipc.serve_message_with(
+                &mut publishers,
+                |message| {
+                    let request_id = message.request_id.clone();
+                    match sender.submit_publisher(Command::Publisher(message)) {
+                        QueueResult::Accepted => ReplyEnvelope::accepted(request_id, json!({})),
+                        QueueResult::Dropped | QueueResult::QueueFull => ReplyEnvelope::rejected(
+                            request_id,
+                            "QUEUE_FULL",
+                            "publisher command queue is full",
+                        ),
+                    }
+                },
+                |request_id| ReplyEnvelope::accepted(request_id, json!({"status": "ok"})),
+            ) {
                 Ok(()) => {}
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     thread::sleep(Duration::from_millis(5));

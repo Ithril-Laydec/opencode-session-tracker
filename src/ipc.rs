@@ -15,7 +15,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::rpc::{ProtocolError, ReplyEnvelope};
+use crate::rpc::{ProtocolError, ReplyEnvelope, RpcOperation, RpcRequest};
 
 pub const MAX_LINE_BYTES: usize = 65_536;
 pub const PROTOCOL_VERSION: u8 = 1;
@@ -358,29 +358,47 @@ fn connect_before_deadline<T: Send + 'static>(
         })?
 }
 
+fn probe_status(config: &IpcConfig) -> bool {
+    let path = config.socket_path.as_path().to_path_buf();
+    let Ok(mut stream) = connect_before_deadline(Duration::from_millis(200), move || {
+        UnixStream::connect(path)
+    }) else {
+        return false;
+    };
+    let timeout = Duration::from_millis(200);
+    if stream.set_read_timeout(Some(timeout)).is_err()
+        || stream.set_write_timeout(Some(timeout)).is_err()
+    {
+        return false;
+    }
+    let request = b"{\"v\":1,\"kind\":\"request\",\"request_id\":\"550e8400-e29b-41d4-a716-446655440000\",\"op\":\"status\",\"args\":{}}\n";
+    if stream.write_all(request).is_err() {
+        return false;
+    }
+    let Ok(line) = read_line(&mut stream, config.max_line_bytes) else {
+        return false;
+    };
+    matches!(
+        serde_json::from_slice::<ReplyEnvelope>(&line),
+        Ok(reply) if reply.version == PROTOCOL_VERSION && reply.kind == "reply" && reply.ok
+    )
+}
+
 impl IpcServer {
     pub fn bind(config: IpcConfig) -> io::Result<Self> {
         config.socket_path.prepare_runtime_dir()?;
         let listener = match UnixListener::bind(config.socket_path.as_path()) {
             Ok(listener) => listener,
             Err(bind_error) if bind_error.kind() == io::ErrorKind::AddrInUse => {
-                match UnixStream::connect(config.socket_path.as_path()) {
-                    Ok(_) => return Err(bind_error),
-                    Err(probe_error)
-                        if matches!(
-                            probe_error.kind(),
-                            io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
-                        ) =>
-                    {
-                        match fs::remove_file(config.socket_path.as_path()) {
-                            Ok(()) => UnixListener::bind(config.socket_path.as_path())?,
-                            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                                UnixListener::bind(config.socket_path.as_path())?
-                            }
-                            Err(error) => return Err(error),
-                        }
+                if probe_status(&config) {
+                    return Err(bind_error);
+                }
+                match fs::remove_file(config.socket_path.as_path()) {
+                    Ok(()) => UnixListener::bind(config.socket_path.as_path())?,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        UnixListener::bind(config.socket_path.as_path())?
                     }
-                    Err(_) => return Err(bind_error),
+                    Err(error) => return Err(error),
                 }
             }
             Err(error) => return Err(error),
@@ -413,32 +431,80 @@ impl IpcServer {
     pub fn serve_publisher_with(
         &self,
         publishers: &mut PublisherGate,
-        mut accept: impl FnMut(PublisherEnvelope) -> ReplyEnvelope,
+        accept: impl FnMut(PublisherEnvelope) -> ReplyEnvelope,
+    ) -> io::Result<()> {
+        self.serve_message_with(publishers, accept, |request_id| {
+            ReplyEnvelope::rejected(
+                request_id,
+                "INVALID_MESSAGE",
+                "RPC requests are unavailable on this listener",
+            )
+        })
+    }
+
+    pub fn serve_message_with(
+        &self,
+        publishers: &mut PublisherGate,
+        mut accept_publisher: impl FnMut(PublisherEnvelope) -> ReplyEnvelope,
+        mut accept_status: impl FnMut(String) -> ReplyEnvelope,
     ) -> io::Result<()> {
         let (mut stream, _) = self.listener.accept()?;
         stream.set_read_timeout(Some(self.config.publisher_deadlines.read))?;
         stream.set_write_timeout(Some(self.config.publisher_deadlines.write))?;
         let reply = match read_line(&mut stream, self.config.max_line_bytes) {
-            Ok(line) => match serde_json::from_slice::<PublisherEnvelope>(&line) {
-                Ok(message) => {
-                    let request_id = message.request_id.clone();
-                    match message.validate() {
-                        Ok(()) => match publishers.accept(&message) {
-                            GateResult::Accepted => accept(message),
-                            GateResult::Duplicate => {
-                                ReplyEnvelope::accepted(request_id, json!({"deduplicated": true}))
+            Ok(line) => match serde_json::from_slice::<Value>(&line) {
+                Ok(value) if value.get("kind").and_then(Value::as_str) == Some("request") => {
+                    match serde_json::from_value::<RpcRequest>(value) {
+                        Ok(request) => {
+                            let request_id = request.request_id.clone();
+                            match request.validate() {
+                                Ok(()) if matches!(&request.operation, RpcOperation::Status {}) => {
+                                    accept_status(request_id)
+                                }
+                                Ok(()) => ReplyEnvelope::rejected(
+                                    request_id,
+                                    "INVALID_MESSAGE",
+                                    "only status RPC is available on this listener",
+                                ),
+                                Err(error) => {
+                                    ReplyEnvelope::rejected(request_id, error.code, error.message)
+                                }
                             }
-                            GateResult::StaleSource => ReplyEnvelope::rejected(
-                                request_id,
-                                "STALE_SOURCE",
-                                "publisher must send hello before observations",
-                            ),
-                        },
-                        Err(error) => {
-                            ReplyEnvelope::rejected(request_id, error.code, error.message)
                         }
+                        Err(_) => ReplyEnvelope::rejected(
+                            "",
+                            "INVALID_MESSAGE",
+                            "message must be one valid request object",
+                        ),
                     }
                 }
+                Ok(value) => match serde_json::from_value::<PublisherEnvelope>(value) {
+                    Ok(message) => {
+                        let request_id = message.request_id.clone();
+                        match message.validate() {
+                            Ok(()) => match publishers.accept(&message) {
+                                GateResult::Accepted => accept_publisher(message),
+                                GateResult::Duplicate => ReplyEnvelope::accepted(
+                                    request_id,
+                                    json!({"deduplicated": true}),
+                                ),
+                                GateResult::StaleSource => ReplyEnvelope::rejected(
+                                    request_id,
+                                    "STALE_SOURCE",
+                                    "publisher must send hello before observations",
+                                ),
+                            },
+                            Err(error) => {
+                                ReplyEnvelope::rejected(request_id, error.code, error.message)
+                            }
+                        }
+                    }
+                    Err(_) => ReplyEnvelope::rejected(
+                        "",
+                        "INVALID_MESSAGE",
+                        "message must be one JSON object",
+                    ),
+                },
                 Err(_) => ReplyEnvelope::rejected(
                     "",
                     "INVALID_MESSAGE",

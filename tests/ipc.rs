@@ -443,7 +443,18 @@ fn listener_keeps_an_active_daemon_socket_instead_of_unlinking_it() {
     let temp_socket = TempSocket::new();
     let config = IpcConfig::for_runtime(temp_socket.runtime_dir());
     let socket_path = SocketPath::from_runtime(temp_socket.runtime_dir());
-    let active_listener = UnixListener::bind(socket_path.as_path()).unwrap();
+    let server = IpcServer::bind(config.clone()).unwrap();
+    let server_thread = thread::spawn(move || {
+        server
+            .serve_message_with(
+                &mut PublisherGate::default(),
+                |message| ReplyEnvelope::accepted(message.request_id, serde_json::json!({})),
+                |request_id| {
+                    ReplyEnvelope::accepted(request_id, serde_json::json!({"healthy": true}))
+                },
+            )
+            .unwrap();
+    });
 
     let error = match IpcServer::bind(config) {
         Ok(_) => panic!("active socket must not be replaced"),
@@ -452,5 +463,5 @@ fn listener_keeps_an_active_daemon_socket_instead_of_unlinking_it() {
 
     assert_eq!(error.kind(), io::ErrorKind::AddrInUse);
     assert!(socket_path.as_path().exists());
-    drop(active_listener);
+    server_thread.join().unwrap();
 }

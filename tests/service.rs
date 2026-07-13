@@ -429,3 +429,39 @@ async fn inventory_due_is_dispatched_as_a_complete_inventory_request_for_each_ac
     assert_eq!(dispatched.len(), 1);
     assert_eq!(dispatched[0].binding, binding());
 }
+
+#[tokio::test]
+async fn overdue_full_reconciliation_validates_pending_associations_and_requests_inventory() {
+    let mut actor = Actor::new(Store::in_memory(0).unwrap(), "generation-a");
+    actor
+        .handle(
+            Command::Publisher(publisher(PublisherKind::Hello, 1, serde_json::json!({}))),
+            Timestamp {
+                monotonic_seconds: 0,
+                unix_ms: 0,
+            },
+        )
+        .unwrap();
+    let requests = RecordingInventoryRequester::default();
+
+    reconcile_due(
+        &mut actor,
+        LiveLiveness,
+        &requests,
+        ReconciliationRequest {
+            full: true,
+            inventory: true,
+            liveness: true,
+        },
+        Timestamp {
+            monotonic_seconds: 5,
+            unix_ms: 5_000,
+        },
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(actor.active_bindings(), vec![binding()]);
+    assert_eq!(requests.0.lock().unwrap().len(), 1);
+    assert_eq!(actor.inventory_requests().len(), 1);
+}
