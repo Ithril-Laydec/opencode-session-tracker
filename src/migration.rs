@@ -1,6 +1,6 @@
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
 
-const VERSION: i64 = 1;
+const VERSION: i64 = 2;
 
 const V1_DDL: &str = "
 CREATE TABLE schema_migration(version INTEGER PRIMARY KEY, applied_unix_ms INTEGER NOT NULL);
@@ -23,6 +23,12 @@ CREATE INDEX ix_binding_workspace ON binding(workspace) WHERE state='active';
 CREATE INDEX ix_semantic_parent ON semantic_item(publisher_id,publisher_generation,parent_session_id);
 ";
 
+const V2_DDL: &str = "
+ALTER TABLE intent_session ADD COLUMN parent_session_id TEXT;
+ALTER TABLE intent_session ADD COLUMN source_created_unix_ms INTEGER;
+ALTER TABLE intent_session ADD COLUMN source_updated_unix_ms INTEGER;
+";
+
 pub fn migrate(connection: &mut Connection, applied_unix_ms: i64) -> rusqlite::Result<()> {
     connection.execute_batch(
         "PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL;",
@@ -34,35 +40,49 @@ pub fn migrate(connection: &mut Connection, applied_unix_ms: i64) -> rusqlite::R
             |row| row.get::<_, String>(0),
         )
         .optional()?;
-    if migration_table.is_some() {
-        let version = connection
-            .query_row("SELECT MAX(version) FROM schema_migration", [], |row| {
-                row.get::<_, i64>(0)
-            })
-            .optional()?;
-        return if version == Some(VERSION) {
-            Ok(())
-        } else {
-            Err(rusqlite::Error::InvalidQuery)
-        };
+    if migration_table.is_none() {
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        transaction.execute_batch(V1_DDL)?;
+        transaction.execute(
+            "INSERT INTO schema_migration(version, applied_unix_ms) VALUES (1, ?1)",
+            [applied_unix_ms],
+        )?;
+        transaction.execute_batch(V2_DDL)?;
+        transaction.execute(
+            "INSERT INTO schema_migration(version, applied_unix_ms) VALUES (2, ?1)",
+            [applied_unix_ms],
+        )?;
+        return transaction.commit();
     }
 
-    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    transaction.execute_batch(V1_DDL)?;
-    transaction.execute(
-        "INSERT INTO schema_migration(version, applied_unix_ms) VALUES (?1, ?2)",
-        [VERSION, applied_unix_ms],
-    )?;
-    transaction.commit()
+    let version = connection
+        .query_row("SELECT MAX(version) FROM schema_migration", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .optional()?;
+    match version {
+        Some(1) => {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            transaction.execute_batch(V2_DDL)?;
+            transaction.execute(
+                "INSERT INTO schema_migration(version, applied_unix_ms) VALUES (2, ?1)",
+                [applied_unix_ms],
+            )?;
+            transaction.commit()
+        }
+        Some(VERSION) => Ok(()),
+        _ => Err(rusqlite::Error::InvalidQuery),
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::migrate;
+    use super::{migrate, V1_DDL};
     use rusqlite::{params, Connection};
 
     #[test]
-    fn migration_creates_the_v1_contract_once_with_required_constraints_and_indexes() {
+    fn migration_creates_the_v2_contract_once_with_required_constraints_and_indexes() {
         let mut db = Connection::open_in_memory().unwrap();
 
         migrate(&mut db, 100).unwrap();
@@ -72,8 +92,19 @@ mod tests {
             db.query_row("SELECT COUNT(*) FROM schema_migration", [], |row| row
                 .get::<_, i64>(0))
                 .unwrap(),
-            1
+            2
         );
+        for column in [
+            "parent_session_id",
+            "source_created_unix_ms",
+            "source_updated_unix_ms",
+        ] {
+            assert!(db
+                .prepare("SELECT 1 FROM pragma_table_info('intent_session') WHERE name = ?1")
+                .unwrap()
+                .exists([column])
+                .unwrap());
+        }
         assert!(db
             .execute(
                 "INSERT INTO intent_session(session_id, status, priority, created_unix_ms, updated_unix_ms) VALUES ('bad', 'invalid', 0, 1, 1)",
@@ -106,5 +137,46 @@ mod tests {
                 "missing {expected}"
             );
         }
+    }
+
+    #[test]
+    fn migration_upgrades_existing_v1_databases_with_historical_metadata_columns() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch(V1_DDL).unwrap();
+        db.execute(
+            "INSERT INTO schema_migration(version, applied_unix_ms) VALUES (1, 10)",
+            [],
+        )
+        .unwrap();
+
+        migrate(&mut db, 20).unwrap();
+
+        assert_eq!(
+            db.prepare("SELECT version FROM schema_migration ORDER BY version")
+                .unwrap()
+                .query_map([], |row| row.get::<_, i64>(0))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap(),
+            vec![1, 2]
+        );
+        assert_eq!(
+            db.prepare(
+                "SELECT name FROM pragma_table_info('intent_session')
+                 WHERE name IN ('parent_session_id', 'source_created_unix_ms',
+                                'source_updated_unix_ms')
+                 ORDER BY name",
+            )
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap(),
+            vec![
+                "parent_session_id",
+                "source_created_unix_ms",
+                "source_updated_unix_ms",
+            ]
+        );
     }
 }

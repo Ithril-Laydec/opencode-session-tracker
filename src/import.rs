@@ -1,4 +1,7 @@
-use std::path::{Path, PathBuf};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
+};
 
 use rusqlite::{types::ValueRef, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 
@@ -376,6 +379,7 @@ pub enum ImportOutcome {
 #[derive(Debug)]
 pub enum ImportError {
     Legacy(rusqlite::Error),
+    OpenCode(OpenCodeSourceError),
     Store(StoreError),
     InvalidStatus(String),
 }
@@ -389,6 +393,12 @@ impl From<rusqlite::Error> for ImportError {
 impl From<StoreError> for ImportError {
     fn from(error: StoreError) -> Self {
         Self::Store(error)
+    }
+}
+
+impl From<OpenCodeSourceError> for ImportError {
+    fn from(error: OpenCodeSourceError) -> Self {
+        Self::OpenCode(error)
     }
 }
 
@@ -453,6 +463,128 @@ pub fn import_legacy_intent(
     Ok(ImportOutcome::Imported)
 }
 
+pub fn import_cutover_backfill<R: OpenCodePageReader>(
+    store: &mut Store,
+    legacy_path: &Path,
+    reader: &mut R,
+    now_unix_ms: i64,
+) -> Result<(), ImportError> {
+    let legacy = Connection::open_with_flags(legacy_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let (legacy_intents, cutoff_unix_ms) = read_cutover_legacy_intents(&legacy)?;
+    let Some(cutoff_unix_ms) = cutoff_unix_ms else {
+        return Ok(());
+    };
+
+    let legacy_ids = legacy_intents
+        .iter()
+        .map(|intent| intent.session_id.clone())
+        .collect::<BTreeSet<_>>();
+    let mut source_sessions = BTreeMap::new();
+    let mut cursor = None;
+    loop {
+        let page = reader.read_page(cursor.as_ref())?;
+        for session in page.sessions {
+            if session
+                .time_created
+                .is_some_and(|time_created| time_created >= cutoff_unix_ms)
+                && !legacy_ids.contains(&session.id)
+            {
+                source_sessions.entry(session.id.clone()).or_insert(session);
+            }
+        }
+        let Some(next_cursor) = page.next_cursor else {
+            break;
+        };
+        cursor = Some(next_cursor);
+    }
+    drop(legacy);
+
+    let transaction = store
+        .connection_mut()
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(StoreError::from)?;
+    for intent in legacy_intents {
+        insert_legacy_intent(&transaction, &intent, now_unix_ms)?;
+    }
+    for session in source_sessions.into_values() {
+        insert_historical_session(&transaction, &session, now_unix_ms)?;
+    }
+    transaction.commit().map_err(StoreError::from)?;
+    Ok(())
+}
+
+fn insert_legacy_intent(
+    transaction: &rusqlite::Transaction<'_>,
+    intent: &LegacyIntent,
+    now_unix_ms: i64,
+) -> Result<(), ImportError> {
+    transaction
+        .execute(
+            "INSERT INTO intent_session(
+                session_id, status, priority, profile, cwd, title, project, branch, cost,
+                preferred_restore_workspace, preferred_restore_monitor, restore_eligible,
+                created_unix_ms, updated_unix_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, NULL, 0, ?11, ?11)
+             ON CONFLICT(session_id) DO NOTHING",
+            rusqlite::params![
+                intent.session_id,
+                intent.status,
+                intent.priority,
+                intent.profile,
+                intent.cwd,
+                intent.title,
+                intent.project,
+                intent.branch,
+                intent.cost,
+                intent.workspace,
+                now_unix_ms,
+            ],
+        )
+        .map_err(StoreError::from)?;
+    Ok(())
+}
+
+fn insert_historical_session(
+    transaction: &rusqlite::Transaction<'_>,
+    session: &OpenCodeSession,
+    now_unix_ms: i64,
+) -> Result<(), ImportError> {
+    let created_unix_ms = session.time_created.unwrap_or(now_unix_ms);
+    let updated_unix_ms = session.time_updated.unwrap_or(created_unix_ms);
+    let cost = session
+        .cost
+        .is_finite()
+        .then_some(session.cost)
+        .filter(|cost| *cost >= 0.0)
+        .unwrap_or(0.0);
+    let project = session.directory.clone().unwrap_or_default();
+    transaction
+        .execute(
+            "INSERT INTO intent_session(
+                session_id, status, priority, profile, cwd, title, project, branch, cost,
+                parent_session_id, source_created_unix_ms, source_updated_unix_ms,
+                preferred_restore_workspace, preferred_restore_monitor, restore_eligible,
+                created_unix_ms, updated_unix_ms
+             ) VALUES (?1, 'open', 0, 'personal', ?2, ?3, ?4, NULL, ?5, ?6, ?7, ?8,
+                       NULL, NULL, 0, ?9, ?10)
+             ON CONFLICT(session_id) DO NOTHING",
+            rusqlite::params![
+                session.id,
+                session.directory,
+                session.title,
+                project,
+                cost,
+                session.parent_id,
+                session.time_created,
+                session.time_updated,
+                created_unix_ms,
+                updated_unix_ms,
+            ],
+        )
+        .map_err(StoreError::from)?;
+    Ok(())
+}
+
 fn read_legacy_intents(legacy: &Connection) -> Result<Vec<LegacyIntent>, ImportError> {
     let mut statement = legacy.prepare(
         "SELECT session_id, priority, status, profile, cwd, workspace_i3, title, project, branch, cost FROM session_status",
@@ -487,6 +619,52 @@ fn read_legacy_intents(legacy: &Connection) -> Result<Vec<LegacyIntent>, ImportE
     Ok(intents)
 }
 
+fn read_cutover_legacy_intents(
+    legacy: &Connection,
+) -> Result<(Vec<LegacyIntent>, Option<i64>), ImportError> {
+    let mut statement = legacy.prepare(
+        "SELECT session_id, priority, status, profile, cwd, workspace_i3, title, project,
+                branch, cost, CAST(unixepoch(created_at) * 1000 AS INTEGER)
+         FROM session_status",
+    )?;
+    let rows = statement.query_map([], |row| {
+        Ok((
+            LegacyIntent {
+                session_id: row.get(0)?,
+                priority: row.get(1)?,
+                status: row
+                    .get::<_, Option<String>>(2)?
+                    .unwrap_or_else(|| "<null>".to_owned()),
+                profile: row
+                    .get::<_, Option<String>>(3)?
+                    .unwrap_or_else(|| "personal".to_owned()),
+                cwd: row.get(4)?,
+                workspace: row.get(5)?,
+                title: row.get::<_, Option<String>>(6)?.unwrap_or_default(),
+                project: row.get::<_, Option<String>>(7)?.unwrap_or_default(),
+                branch: row.get(8)?,
+                cost: legacy_cost(row.get_ref(9)?),
+            },
+            row.get::<_, i64>(10)?,
+        ))
+    })?;
+    let rows = rows.collect::<Result<Vec<_>, _>>()?;
+    let mut intents = Vec::with_capacity(rows.len());
+    let mut cutoff_unix_ms: Option<i64> = None;
+    for (intent, created_unix_ms) in rows {
+        if !matches!(
+            intent.status.as_str(),
+            "open" | "closed" | "reopen" | "stash"
+        ) {
+            return Err(ImportError::InvalidStatus(intent.status));
+        }
+        cutoff_unix_ms =
+            Some(cutoff_unix_ms.map_or(created_unix_ms, |cutoff| cutoff.min(created_unix_ms)));
+        intents.push(intent);
+    }
+    Ok((intents, cutoff_unix_ms))
+}
+
 fn legacy_cost(value: ValueRef<'_>) -> f64 {
     match value {
         ValueRef::Integer(cost) if cost >= 0 => cost as f64,
@@ -511,10 +689,11 @@ mod tests {
 
     use crate::{
         import::{
-            decode_opencode_session, import_legacy_intent, opencode_database_path, ImportError,
-            ImportOutcome, OpenCodeFieldViolation, OpenCodePageCursor, OpenCodePageReader,
-            OpenCodeSchemaViolation, OpenCodeSession, OpenCodeSessionPage, OpenCodeSourceError,
-            OpenCodeSqlitePageReader, LEGACY_IMPORT_MARKER,
+            decode_opencode_session, import_cutover_backfill, import_legacy_intent,
+            opencode_database_path, ImportError, ImportOutcome, OpenCodeFieldViolation,
+            OpenCodePageCursor, OpenCodePageReader, OpenCodeSchemaViolation, OpenCodeSession,
+            OpenCodeSessionPage, OpenCodeSourceError, OpenCodeSqlitePageReader,
+            LEGACY_IMPORT_MARKER,
         },
         store::Store,
     };
@@ -531,6 +710,31 @@ mod tests {
         let db = Connection::open(path).unwrap();
         db.execute_batch(
             "CREATE TABLE session_status(session_id TEXT PRIMARY KEY, project TEXT, title TEXT, status TEXT, cost, priority INTEGER, terminal_open INTEGER, kitty_pid INTEGER, i3_mark TEXT, workspace_i3 INTEGER, cwd TEXT, branch TEXT, profile TEXT, last_idle_at TEXT);",
+        )
+        .unwrap();
+        db
+    }
+
+    fn create_cutover_legacy(path: &PathBuf) -> Connection {
+        let db = Connection::open(path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE session_status(
+                session_id TEXT PRIMARY KEY,
+                project TEXT,
+                title TEXT,
+                status TEXT,
+                cost,
+                priority INTEGER,
+                terminal_open INTEGER,
+                kitty_pid INTEGER,
+                i3_mark TEXT,
+                workspace_i3 INTEGER,
+                cwd TEXT,
+                branch TEXT,
+                profile TEXT,
+                last_idle_at TEXT,
+                created_at TEXT NOT NULL
+            );",
         )
         .unwrap();
         db
@@ -607,6 +811,27 @@ mod tests {
         requested_after: Vec<Option<OpenCodePageCursor>>,
     }
 
+    #[derive(Debug, PartialEq)]
+    struct ImportedSession {
+        session_id: String,
+        status: String,
+        priority: i64,
+        profile: String,
+        cwd: Option<String>,
+        title: String,
+        project: String,
+        branch: Option<String>,
+        cost: f64,
+        parent_session_id: Option<String>,
+        source_created_unix_ms: Option<i64>,
+        source_updated_unix_ms: Option<i64>,
+        preferred_restore_workspace: Option<i64>,
+        preferred_restore_monitor: Option<String>,
+        restore_eligible: i64,
+        created_unix_ms: i64,
+        updated_unix_ms: i64,
+    }
+
     impl OpenCodePageReader for FakeOpenCodePageReader {
         fn read_page(
             &mut self,
@@ -615,6 +840,233 @@ mod tests {
             self.requested_after.push(after.cloned());
             Ok(self.pages.remove(0))
         }
+    }
+
+    #[test]
+    fn cutover_backfill_merges_legacy_with_post_cutoff_opencode_history() {
+        let path = legacy_path("cutover-merge");
+        let db = create_cutover_legacy(&path);
+        db.execute(
+            "INSERT INTO session_status VALUES (
+                'ses-legacy', '/legacy/project', 'Legacy title', 'reopen', 7.5, 4,
+                1, 99, 'old-mark', 13, '/legacy/cwd', 'legacy-branch', 'work',
+                'live-fact', '2024-01-01T00:00:00Z'
+            )",
+            [],
+        )
+        .unwrap();
+        drop(db);
+        let legacy_before = fs::read(&path).unwrap();
+        let cutoff = 1_704_067_200_000;
+        let mut reader = FakeOpenCodePageReader {
+            pages: vec![
+                OpenCodeSessionPage {
+                    sessions: vec![
+                        OpenCodeSession {
+                            id: "ses-without-created-time".into(),
+                            parent_id: None,
+                            directory: Some("/ignored".into()),
+                            title: "No created time".into(),
+                            cost: 1.0,
+                            time_created: None,
+                            time_updated: Some(cutoff + 1_000),
+                        },
+                        OpenCodeSession {
+                            id: "ses-before".into(),
+                            parent_id: None,
+                            directory: Some("/ignored".into()),
+                            title: "Older".into(),
+                            cost: 1.0,
+                            time_created: Some(cutoff - 1),
+                            time_updated: Some(cutoff),
+                        },
+                        OpenCodeSession {
+                            id: "ses-legacy".into(),
+                            parent_id: Some("ses-source-parent".into()),
+                            directory: Some("/source/override".into()),
+                            title: "Source must lose".into(),
+                            cost: 99.0,
+                            time_created: Some(cutoff),
+                            time_updated: Some(cutoff + 1),
+                        },
+                        OpenCodeSession {
+                            id: "ses-at-cutoff".into(),
+                            parent_id: Some("ses-before".into()),
+                            directory: Some("/source/project".into()),
+                            title: "Source title".into(),
+                            cost: 2.5,
+                            time_created: Some(cutoff),
+                            time_updated: Some(cutoff + 2_000),
+                        },
+                    ],
+                    next_cursor: Some(OpenCodePageCursor {
+                        time_created: Some(cutoff),
+                        id: "ses-at-cutoff".into(),
+                    }),
+                },
+                OpenCodeSessionPage {
+                    sessions: vec![OpenCodeSession {
+                        id: "ses-after".into(),
+                        parent_id: None,
+                        directory: None,
+                        title: String::new(),
+                        cost: -1.0,
+                        time_created: Some(cutoff + 1_000),
+                        time_updated: None,
+                    }],
+                    next_cursor: None,
+                },
+            ],
+            requested_after: Vec::new(),
+        };
+        let mut store = Store::in_memory(1).unwrap();
+
+        import_cutover_backfill(&mut store, &path, &mut reader, 9_999).unwrap();
+
+        assert_eq!(
+            reader.requested_after,
+            vec![
+                None,
+                Some(OpenCodePageCursor {
+                    time_created: Some(cutoff),
+                    id: "ses-at-cutoff".into(),
+                }),
+            ]
+        );
+        let mut statement = store
+            .test_connection()
+            .prepare(
+                "SELECT session_id, status, priority, profile, cwd, title, project, branch, cost,
+                    parent_session_id, source_created_unix_ms, source_updated_unix_ms,
+                    preferred_restore_workspace, preferred_restore_monitor, restore_eligible,
+                    created_unix_ms, updated_unix_ms
+             FROM intent_session ORDER BY session_id",
+            )
+            .unwrap();
+        let actual = statement
+            .query_map([], |row| {
+                Ok(ImportedSession {
+                    session_id: row.get(0)?,
+                    status: row.get(1)?,
+                    priority: row.get(2)?,
+                    profile: row.get(3)?,
+                    cwd: row.get(4)?,
+                    title: row.get(5)?,
+                    project: row.get(6)?,
+                    branch: row.get(7)?,
+                    cost: row.get(8)?,
+                    parent_session_id: row.get(9)?,
+                    source_created_unix_ms: row.get(10)?,
+                    source_updated_unix_ms: row.get(11)?,
+                    preferred_restore_workspace: row.get(12)?,
+                    preferred_restore_monitor: row.get(13)?,
+                    restore_eligible: row.get(14)?,
+                    created_unix_ms: row.get(15)?,
+                    updated_unix_ms: row.get(16)?,
+                })
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            actual,
+            vec![
+                ImportedSession {
+                    session_id: "ses-after".into(),
+                    status: "open".into(),
+                    priority: 0,
+                    profile: "personal".into(),
+                    cwd: None,
+                    title: String::new(),
+                    project: String::new(),
+                    branch: None,
+                    cost: 0.0,
+                    parent_session_id: None,
+                    source_created_unix_ms: Some(cutoff + 1_000),
+                    source_updated_unix_ms: None,
+                    preferred_restore_workspace: None,
+                    preferred_restore_monitor: None,
+                    restore_eligible: 0,
+                    created_unix_ms: cutoff + 1_000,
+                    updated_unix_ms: cutoff + 1_000,
+                },
+                ImportedSession {
+                    session_id: "ses-at-cutoff".into(),
+                    status: "open".into(),
+                    priority: 0,
+                    profile: "personal".into(),
+                    cwd: Some("/source/project".into()),
+                    title: "Source title".into(),
+                    project: "/source/project".into(),
+                    branch: None,
+                    cost: 2.5,
+                    parent_session_id: Some("ses-before".into()),
+                    source_created_unix_ms: Some(cutoff),
+                    source_updated_unix_ms: Some(cutoff + 2_000),
+                    preferred_restore_workspace: None,
+                    preferred_restore_monitor: None,
+                    restore_eligible: 0,
+                    created_unix_ms: cutoff,
+                    updated_unix_ms: cutoff + 2_000,
+                },
+                ImportedSession {
+                    session_id: "ses-legacy".into(),
+                    status: "reopen".into(),
+                    priority: 4,
+                    profile: "work".into(),
+                    cwd: Some("/legacy/cwd".into()),
+                    title: "Legacy title".into(),
+                    project: "/legacy/project".into(),
+                    branch: Some("legacy-branch".into()),
+                    cost: 7.5,
+                    parent_session_id: None,
+                    source_created_unix_ms: None,
+                    source_updated_unix_ms: None,
+                    preferred_restore_workspace: Some(13),
+                    preferred_restore_monitor: None,
+                    restore_eligible: 0,
+                    created_unix_ms: 9_999,
+                    updated_unix_ms: 9_999,
+                },
+            ]
+        );
+        assert_eq!(
+            store
+                .test_connection()
+                .query_row("SELECT COUNT(*) FROM import_marker", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        assert_eq!(fs::read(&path).unwrap(), legacy_before);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn cutover_backfill_skips_the_source_when_legacy_has_no_rows() {
+        let path = legacy_path("cutover-empty");
+        let db = create_cutover_legacy(&path);
+        drop(db);
+        let legacy_before = fs::read(&path).unwrap();
+        let mut reader = FakeOpenCodePageReader {
+            pages: Vec::new(),
+            requested_after: Vec::new(),
+        };
+        let mut store = Store::in_memory(1).unwrap();
+
+        import_cutover_backfill(&mut store, &path, &mut reader, 9_999).unwrap();
+
+        assert!(reader.requested_after.is_empty());
+        assert_eq!(
+            store
+                .test_connection()
+                .query_row("SELECT COUNT(*) FROM intent_session", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
+        assert_eq!(fs::read(&path).unwrap(), legacy_before);
+        fs::remove_file(path).unwrap();
     }
 
     #[test]

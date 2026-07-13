@@ -880,3 +880,70 @@ starts nor changes the N8b cutover import.
 - [ ] 5.3 **N8b:** Cutoff/merge fixtures and temp-destination tests; schema
   metadata, inclusive cutoff, legacy-wins dedupe, defaults, and one atomic
   import. P5 remains blocked.
+
+## N8b: Historical Cutoff Merge and Atomic Destination Import
+
+**Status:** Task 5.3 / N8b is complete. The combined import reads legacy
+intent before any destination write, uses the earliest normalized legacy
+`created_at` as an inclusive persisted-OpenCode cutoff, and performs the
+legacy-plus-missing-history destination writes in one immediate transaction.
+
+### Scope Delivered
+
+- Migration v2 adds nullable `parent_session_id`, `source_created_unix_ms`, and
+  `source_updated_unix_ms` historical metadata columns to `intent_session`, for
+  both fresh and v1-upgraded databases.
+- With legacy rows, the importer follows every fake persisted-source page,
+  ignores absent/pre-cutoff creation times, and retains only source IDs absent
+  from legacy. A legacy row wins every same-ID collision.
+- Persisted rows map title, directory-to-project/cwd, parent, authoritative
+  source times, and finite non-negative cost. Their durable intent defaults to
+  `open`, priority `0`, `personal`, no preferred location, and restore-disabled;
+  local listing times use source creation/update times when present.
+- With no legacy rows, the importer neither calls the persisted source nor
+  creates historical destination rows. The legacy source remains read-only, and
+  N8b creates no import marker.
+
+### Files
+
+| File | Action | Purpose |
+|---|---|---|
+| `src/import.rs` | Modified | Adds fake-reader cutoff merge, legacy-wins dedupe, historical mapping, and one immediate destination transaction. |
+| `src/migration.rs` | Modified | Adds and tests migration v2 historical metadata columns. |
+| `openspec/changes/rust-session-reconciler/tasks.md` | Modified | Marks N8b/task 5.3 complete. |
+| `openspec/changes/rust-session-reconciler/apply-progress.md` | Modified | Records cumulative N8b evidence. |
+
+### TDD Cycle Evidence
+
+| Task | Test File | Layer | Safety Net | RED | GREEN | TRIANGULATE | REFACTOR |
+|---|---|---|---|---|---|---|---|
+| 5.3 / N8b | `src/{import,migration}.rs` | Hermetic SQLite integration + fake persisted-source pages | ✅ `cargo test --locked import::tests`: 12/12 before N8b; N8a full suite was 89/89. | ✅ Written first — the cutoff/merge fixture failed with `E0432` because `import_cutover_backfill` did not exist. | ✅ Two cutoff/empty-legacy tests and two migration tests passed; final suite is 92/92. | ✅ Two persisted pages cover inclusive cutoff, pre-cutoff/null-time exclusion, legacy-wins, parent without imported parent, default/coerced metadata, and requested cursor; a separate empty-legacy case proves zero source calls; a v1 fixture proves upgrade metadata. | ✅ Replaced the large query tuple with a typed test row; `cargo fmt`, full tests, and Clippy remain green. |
+
+### Verification
+
+- `cargo test --locked` — **92 passed**, 0 failed; 0 doc tests.
+- `cargo fmt` and `cargo fmt --check` — passed.
+- `cargo clippy --locked -- -D warnings` — passed.
+- `git diff --check` — passed.
+- All databases were temporary SQLite fixtures or in-memory destination stores;
+  no user OpenCode database, daemon, systemd, i3, Kitty, restore, workspace, or
+  parent-dotfiles command was accessed or run.
+
+### Intentional Boundary
+
+- N8b deliberately creates no completion marker, retry policy, source-failure
+  matrix, or full rollback/replay contract; those remain N8c.
+- It creates no binding, semantic/projection, consumer, deletion, parent, or
+  runtime-cutover behavior; those remain N8d, N8e, and P5.
+
+### Commit Boundary
+
+1. This nested local work unit includes the N8b schema/import/tests and its
+   OpenSpec evidence. Its implementation diff is 578 changed lines before this
+   documentation update, below the 800-line hard limit; the final hash is
+   reported by the apply result.
+
+### Remaining Next Unit
+
+- [ ] 5.4 **N8c:** Replay, malformed-row, retry, source-unavailable, rollback,
+  and last-marker behavior only. P5 remains blocked.

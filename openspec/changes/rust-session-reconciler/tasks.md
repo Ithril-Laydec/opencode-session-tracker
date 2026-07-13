@@ -64,7 +64,7 @@ Chain strategy: none
 - [x] **P4 corrective:** RED actual-binary startup exit and cross-filesystem installer mocks; GREEN nonzero configuration/daemon-startup exit, clean-shutdown success mapping, and destination-local atomic staging/rollback. No cutover.
 - [x] 5.2 **N8a:** RED fake page-reader tests in `src/import.rs`; GREEN read-only OpenCode `session` adapter using XDG path, WAL-visible transaction, and `(time_created,id)` pages of 500.
 - [x] **N8a corrective:** RED valid-migration schema and raw-field fixtures; GREEN exact typed source-schema/field outcomes and a direct read-only source-mutation regression. No N8b+ work.
-- [ ] 5.3 **N8b:** RED cutoff/merge fixtures and temp DB tests; GREEN `src/{migration,store,import}.rs` schema metadata, inclusive cutoff, legacy-wins dedupe, defaults, and one atomic import.
+- [x] 5.3 **N8b:** RED cutoff/merge fixtures and temp DB tests; GREEN `src/{migration,store,import}.rs` schema metadata, inclusive cutoff, legacy-wins dedupe, defaults, and one atomic import.
 - [ ] 5.4 **N8c:** RED replay, malformed row, lock retry, and missing/unreadable/incompatible source tests; GREEN rollback, `cutover-backfill-v2` last-marker, three retries, and fail-closed no partial import.
 - [ ] 5.5 **N8d:** RED actor/projection fakes for a backfilled row; GREEN historical-only storage with no binding, semantic item, liveness, restore candidate, or snapshot slot before validation.
 - [ ] 5.6 **N8e:** RED no-legacy-writer/package tests; remove `bin/lib/{db.ts,schema.ts,writers.ts,trigger.ts}` and tests, then update `package.json` and `README.md` for daemon ownership.
