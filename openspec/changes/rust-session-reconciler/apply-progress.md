@@ -947,3 +947,62 @@ legacy-plus-missing-history destination writes in one immediate transaction.
 
 - [ ] 5.4 **N8c:** Replay, malformed-row, retry, source-unavailable, rollback,
   and last-marker behavior only. P5 remains blocked.
+
+## N8c: Fail-Closed Cutover Completion and Retry
+
+**Status:** Task 5.4 / N8c is complete. The cutover import now records both
+read-only inputs, inserts `cutover-backfill-v2` last in the same immediate
+transaction, and is a no-op only after that completion marker commits.
+
+### Scope Delivered
+
+- `import_source` records the legacy and persisted OpenCode inputs under the
+  v2 marker. Migration v2 creates the table for fresh/v1 databases and repairs
+  the interim v2 schema without changing its migration version.
+- The concrete persisted-source path opens a fresh read-only page reader for
+  every complete attempt. SQLite `BUSY` and `LOCKED` errors retry the entire
+  operation exactly three times with injectable 100/250/500 ms backoff; all
+  other source, legacy, conversion, and destination errors fail immediately.
+- Missing, unreadable, incompatible, and malformed persisted sources leave no
+  `intent_session` rows, source records, or v2 marker. Destination-trigger and
+  invalid-legacy failures have the same rollback behavior. Both source files
+  remain untouched in every tested path.
+- A successful marker replay does not reopen the source. A missing source can
+  be created later and a new explicit invocation reruns the full import and
+  commits the combined legacy/history result.
+- N8c adds no binding, semantic, projection, deletion, parent, or runtime
+  cutover behavior; N8a/b reader and merge behavior remain intact.
+
+### Files
+
+| File | Action | Purpose |
+|---|---|---|
+| `src/import.rs` | Modified | Adds fakeable source factories/sleeper, complete retry attempts, source fingerprints, atomic source-record/marker writes, and fail-closed tests. |
+| `src/migration.rs` | Modified | Adds `import_source` to migration v2 and repairs pre-N8c v2 databases idempotently. |
+| `openspec/changes/rust-session-reconciler/tasks.md` | Modified | Marks N8c/task 5.4 complete. |
+| `openspec/changes/rust-session-reconciler/apply-progress.md` | Modified | Records cumulative N8c evidence. |
+
+### TDD Cycle Evidence
+
+| Task | Test File | Layer | Safety Net | RED | GREEN | TRIANGULATE | REFACTOR |
+|---|---|---|---|---|---|---|---|
+| 5.4 / N8c | `src/import.rs` | Hermetic SQLite integration (temp source/destination DBs, fake page source, fake sleeper) | ✅ `cargo test --locked --lib import::tests`: 14/14 | ✅ Written first — the new cutover tests failed to compile because the retry entry points, source factory, sleeper, and v2 marker did not exist. | ✅ 8 cutover tests pass; full Rust suite passes 98 tests. | ✅ Marker replay/no-reopen; `BUSY` and `LOCKED` eventual success and exhaustion; missing→later-success; unreadable/incompatible/malformed source; destination and legacy failures; source-byte preservation. | ✅ Extracted retryable SQLite classification, input-record helper, file fingerprint, and a delay-iterator retry loop; targeted tests stayed green. |
+
+### Verification
+
+- `cargo test --locked --lib import::tests::cutover_backfill` — **8 passed**, 0 failed.
+- `cargo fmt --check` — passed.
+- `cargo test --locked` — **98 passed**, 0 failed; 0 doc tests.
+- `cargo clippy --locked -- -D warnings` — passed.
+- `git diff --check` — passed before the implementation commit.
+- No live OpenCode database, daemon, systemd, i3, Kitty, restore, workspace, or parent-dotfiles command was accessed or run.
+
+### Commit Boundary
+
+1. `1b7bd9f` — `feat(import): fail closed cutover backfill` (771 changed
+   lines: 744 additions, 27 deletions; below the 800-line hard limit).
+2. This OpenSpec task/progress update is a separate local documentation commit.
+
+### Remaining Next Unit
+
+- [ ] 5.5 **N8d:** Historical-only actor/projection safety. P5 remains blocked.
