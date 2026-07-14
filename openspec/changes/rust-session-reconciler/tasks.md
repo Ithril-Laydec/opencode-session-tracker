@@ -11,7 +11,7 @@ Completed N5/N6 inventory cadence, `InventoryDue`, confirmation/degradation, SDK
 | E3 [x] | Daemon reducer/store migration | Materialized event reducer, distinct request-ID sets, affected-root snapshot updates. |
 | E4 [x] | Consumer/snapshot verification | One-second read-only Polybar; no poll-time reduction. |
 | E5 [x] | Removal/migration | Remove inventory bridge/timers and migrate durable materialized state. |
-| E6 | Hermetic tests | Event ordering, request resolution, restart/liveness separation, snapshot atomicity. |
+| E6 [x] | Hermetic tests | Event ordering, request resolution, restart/liveness separation, snapshot atomicity. |
 | E7 | Live cutover | User-approved only, after E1–E6; C7 remains unchecked until then. |
 
 ### Review Workload Forecast — Event-Only Implementation

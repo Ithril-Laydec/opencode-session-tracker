@@ -2547,7 +2547,7 @@ still required before any later incremental commit.
 
 ## E5: Obsolete Inventory Removal and Event Schema Migration
 
-**Status:** Implementation-complete; pending the next independent gate. E5 removes the obsolete inventory/resynchronization and
+**Status:** Complete and independently gated by **#7220**. E5 removes the obsolete inventory/resynchronization and
 semantic-confirmation infrastructure and migrates the supported database to a
 final event-materialized schema. E3 event facts, pending request IDs, source
 high-water, bindings, intent, projection metadata, import markers, and
@@ -2563,9 +2563,10 @@ historical/display metadata remain authoritative and are preserved.
 - The second independent gate, **#7212**, technically verified that correction
   and found no code CRITICAL; it blocked only because the implementation's
   earlier fresh-review provenance claim was inaccurate and unverifiable.
-- This documentation-only provenance correction is authorized by **#7215** and
-  remains **unreviewed until the next fresh independent gate**. E5 is not final
-  PASS yet.
+- The documentation-only provenance correction was authorized by **#7215** and
+  passed the next fresh independent gate **#7220** with no CRITICAL/WARNING.
+  E5 was committed as nested `a498b2e4edf567cb5710876b46d557652c0fb229` and
+  parent gitlink `7d97a6d46bd483dc31c7e2d4842f7daa586828d6`.
 
 ### Final Schema and Migration Strategy
 
@@ -2665,7 +2666,76 @@ schema uses them. Physical 30-second liveness aging remains unchanged.
 
 ### Boundary
 
-E5 is implementation-complete but not final PASS: the next fresh independent
-gate must review the provenance correction. E6–E7, C7, Cutover, and Rollback
-remain incomplete. No commit was created; no E6+ work may begin before that
-gate and the separately authorized commit step.
+E5 is complete and independently gated; E6 is the current uncommitted work
+unit. E7, C7, Cutover, and Rollback remain incomplete. No E6 commit was
+created; no live cutover or E7+ work may begin from this launch.
+
+## E6: Hermetic Event-Only Behavior Audit
+
+**Status:** Complete. E6 is test/evidence focused; no production code change was
+needed. Five behavior-first characterization tests are now present in
+`tests/actor.rs`, and the existing Rust, Bun, Polybar, IPC/service, migration,
+snapshot, import, paging, and CLI coverage was mapped before adding tests.
+E7, C7, Cutover, and Rollback remain incomplete.
+
+### Requirement-to-Test Trace
+
+| E6 requirement | Existing exact evidence | Added E6 evidence | Result |
+|---|---|---|---|
+| Event ordering/high-water | `event_reducer_rejects_duplicate_and_stale_sequences_without_mutating_materialized_state`; `malformed_event_does_not_advance_sequence_or_partially_mutate_state`; `failed_event_commit_leaves_sequence_and_projection_retryable`; IPC sequence/dedupe tests | `event_reducer_keeps_source_high_water_independent_across_gaps_and_generations` covers gaps, out-of-order arrival, same-sequence replay, and in-memory independent sources; `event_source_high_water_survives_restore_and_keeps_new_generations_independent` covers durable reopen/restore, stale replay, newer acceptance, and same-ID/new-generation independence | PASS |
+| Request lifecycle and aliases | `event_reducer_keeps_distinct_pending_request_ids_until_each_is_resolved`; `request_event_matrix_uses_each_legacy_v2_name_and_request_id_alias`; reducer request-ID matrix | `request_replies_before_asks_and_duplicate_lifecycle_events_do_not_invent_waiting` covers reply-before-ask and duplicate asks/replies while preserving the idle state | PASS |
+| Session graph/order | `event_reducer_projects_pending_descendants_and_status_changes_for_the_root`; `event_reducer_accepts_child_first_and_later_reconnects_it_to_a_root`; `parent_movement_recomputes_both_old_and_new_roots`; `deleting_a_cyclic_subtree_terminates_and_preserves_unrelated_descendants`; `root_color_ranks_live_descendants` | Existing coverage is sufficient; no redundant test added | PASS |
+| Restart/liveness separation | `restart_keeps_persisted_event_facts_hidden_until_a_new_event_arrives`; `restart_revalidates_the_durable_association_before_rebuilding_its_projection`; `restart_marks_a_definitively_missing_durable_association_dead_without_projecting_it`; collector 1s/30s boundary tests; `clean_goodbye_deactivates_event_source_immediately`; absent/transient validation tests | `delayed_goodbye_from_a_superseded_source_cannot_deactivate_its_replacement`; `wall_clock_discontinuity_does_not_age_monotonic_liveness_or_confirm_semantics` | PASS |
+| Snapshot atomicity/completeness | `event_projection_reloads_only_the_affected_root_and_keeps_unrelated_slots`; `projection_revision_changes_only_for_material_slots_and_survives_timestamp_only_publications`; snapshot atomic writer/replacement tests; service snapshot failure/retry tests; Polybar snapshot fixture/BATS suite | Existing coverage is sufficient; no redundant test added | PASS |
+| Migration/final schema | Nine migration tests cover fresh, v1, v2, transitional mixed-source E3, v3 idempotence, pre-E3 neutralization, rollback/retry, foreign keys, and restored-actor safety; import cutover matrix covers no-real-DB hermetic paths | Existing coverage is sufficient; no redundant test added | PASS |
+| IPC/service resilience and obsolete-path removal | 18 IPC tests; 14 service tests; RPC dispatch; queue/drop/fatal-error/disconnect/snapshot retry coverage; active-source audit excludes `src/migration.rs` historical DDL/fixtures | Precise `.only`/skip audit found no required skipped tests and no active inventory/resync/degradation symbol outside migration history | PASS |
+| Cross-surface event-only contracts | Full Bun publisher/CLI/RPC suites; `bun run typecheck`; 13 targeted Polybar BATS tests; shell syntax and ShellCheck | No cross-surface production gap found; existing hermetic coverage retained | PASS |
+
+### Strict TDD Cycle Evidence
+
+| Task | Test file | Layer | Safety net | RED | GREEN | TRIANGULATE | REFACTOR |
+|---|---|---|---|---|---|---|---|
+| E6.1 ordering/source high-water | `tests/actor.rs` | Rust actor integration | ✅ Actor baseline: 19 passed | ✅ Test written first; characterization-GREEN target used because the public reducer behavior already existed | ✅ Gap, stale, same-sequence, and second source/generation cases all pass | ✅ `cargo fmt` then actor suite: 23 passed |
+| E6.2 request lifecycle | `tests/actor.rs` | Rust actor integration | ✅ Actor baseline: 19 passed | ✅ Test written first; characterization-GREEN target | ✅ Reply-before-ask plus duplicate ask/reply paths pass | ✅ `cargo fmt` then actor suite: 23 passed |
+| E6.3 superseded goodbye | `tests/actor.rs` | Rust actor integration | ✅ Actor baseline: 19 passed | ✅ Test written first; characterization-GREEN target | ✅ Replacement remains visible after delayed old goodbye | ✅ `cargo fmt` then actor suite: 23 passed |
+| E6.4 wall-clock discontinuity | `tests/actor.rs` | Rust actor integration | ✅ Actor baseline: 19 passed | ✅ Test written first; characterization-GREEN target | ✅ Large wall-clock jump does not age monotonic liveness | ✅ `cargo fmt` then actor suite: 23 passed |
+| E6.5 durable high-water restore correction (#7230) | `tests/actor.rs` | Rust actor + temp-file SQLite integration | ✅ Actor baseline: 23 passed | ✅ Written first; first RED exposed the assertion baseline was captured before restore liveness refreshed `updated_unix_ms` | ✅ Narrow test-only assertion correction then passed: persistent A high-water rejects lower/same replay after reopen, accepts newer A; same-ID/new-generation B accepts low sequence; final reopen rejects both stale replays | ✅ `cargo fmt` then actor suite: 24 passed |
+
+No production defect was exposed, so no production fix or bug record was
+needed. Assertions call the public `Actor` interface and verify concrete
+projection behavior. Tests use in-memory/temp SQLite and isolated process
+identities; no shared runtime state is used.
+
+### Test/Static Audit Results
+
+- Focused actor safety net before edits: **19 passed**.
+- Focused actor suite after E6 additions/refactor: **24 passed**.
+- Full `cargo test --locked --no-fail-fast`: **147 passed**, 0 failed, 0 doctests.
+- `cargo fmt --all -- --check`: passed.
+- `cargo clippy --locked -- -D warnings`: passed.
+- Full `bun test`: **145 passed**, 0 failed across 8 files.
+- `bun run typecheck`: passed.
+- Targeted recursive parent Polybar BATS: **13 passed**, 0 failed.
+- `bash -n` for affected Polybar scripts: passed.
+- ShellCheck for affected Polybar scripts: passed.
+- Precise `.only`, `test.skip`, `describe.skip`, `it.skip`, and Rust `#[ignore]`
+  audit: no matches; no required contract is silently skipped.
+- Active Rust source audit: no inventory/resync/degradation production symbols
+  outside historical migration DDL/transformation SQL/fixtures in
+  `src/migration.rs`.
+- Nested `git diff --check`: passed; no parent files were modified.
+
+### Files
+
+| File | Action | Purpose |
+|---|---|---|
+| `tests/actor.rs` | Modified | Adds five event-only characterization tests, including the #7230 durable reopen/restore high-water correction. |
+| `openspec/changes/rust-session-reconciler/tasks.md` | Modified | Marks E6 complete. |
+| `openspec/changes/rust-session-reconciler/apply-progress.md` | Modified | Adds the cumulative E6 requirement trace, TDD evidence, audit, and verification. |
+
+### Boundary
+
+E6 is complete and remains uncommitted pending fresh review. No production
+files changed. E7, C7, Cutover, and Rollback remain incomplete. No daemon,
+publisher, OpenCode, Polybar, i3, Kitty, restore, installer, systemd, signal,
+restart, real database, push, PR, or live/session action was performed.

@@ -102,6 +102,29 @@ fn publisher(kind: PublisherKind, sequence: u64, payload: serde_json::Value) -> 
     }
 }
 
+fn publisher_variant(
+    kind: PublisherKind,
+    sequence: u64,
+    payload: serde_json::Value,
+    publisher_id: &str,
+    generation: &str,
+    session_id: &str,
+    opencode_pid: u32,
+    opencode_starttime: u64,
+    kitty_pid: u32,
+    kitty_starttime: u64,
+) -> PublisherEnvelope {
+    let mut message = publisher(kind, sequence, payload);
+    message.publisher.id = publisher_id.into();
+    message.publisher.generation = generation.into();
+    message.session_id = session_id.into();
+    message.opencode.pid = opencode_pid;
+    message.opencode.starttime_ticks = opencode_starttime;
+    message.kitty.as_mut().unwrap().pid = kitty_pid;
+    message.kitty.as_mut().unwrap().starttime_ticks = kitty_starttime;
+    message
+}
+
 fn event(
     sequence: u64,
     name: &str,
@@ -469,6 +492,515 @@ fn event_reducer_rejects_duplicate_and_stale_sequences_without_mutating_material
         actor.projection(time(3)).unwrap().slots["3"].color,
         Color::Busy
     );
+}
+
+#[test]
+fn event_reducer_keeps_source_high_water_independent_across_gaps_and_generations() {
+    let mut actor = activate_actor();
+    actor
+        .handle(
+            Command::Publisher(event(
+                2,
+                "session.status",
+                "ses-root",
+                json!({"status":"busy"}),
+            )),
+            time(2),
+        )
+        .unwrap();
+    actor
+        .handle(
+            Command::Publisher(event(
+                4,
+                "session.status",
+                "ses-root",
+                json!({"status":"idle"}),
+            )),
+            time(4),
+        )
+        .unwrap();
+    assert!(matches!(
+        actor.handle(
+            Command::Publisher(event(
+                3,
+                "session.status",
+                "ses-root",
+                json!({"status":"busy"})
+            )),
+            time(5),
+        ),
+        Err(session_reconciler::actor::ActorError::StaleSource)
+    ));
+    assert!(matches!(
+        actor.handle(
+            Command::Publisher(event(
+                4,
+                "session.status",
+                "ses-root",
+                json!({"status":"busy"})
+            )),
+            time(6),
+        ),
+        Err(session_reconciler::actor::ActorError::StaleSource)
+    ));
+
+    let mut other_hello = publisher(PublisherKind::Hello, 1, json!({}));
+    other_hello.publisher.id = "550e8400-e29b-41d4-a716-446655440010".into();
+    other_hello.publisher.generation = "550e8400-e29b-41d4-a716-446655440011".into();
+    other_hello.session_id = "ses-other".into();
+    other_hello.opencode.pid = 11;
+    other_hello.opencode.starttime_ticks = 101;
+    other_hello.kitty.as_mut().unwrap().pid = 21;
+    other_hello.kitty.as_mut().unwrap().starttime_ticks = 201;
+    actor
+        .handle(Command::Publisher(other_hello), time(1))
+        .unwrap();
+    actor
+        .handle(
+            Command::Liveness {
+                binding: BindingId::new(
+                    "ses-other",
+                    ProcessIdentity::new(BOOT_ID, 11, 101),
+                    ProcessIdentity::new(BOOT_ID, 21, 201),
+                ),
+                outcome: CollectorOutcome::Live(Location::new(4, "DP-1")),
+            },
+            time(1),
+        )
+        .unwrap();
+    let mut other_event = publisher(
+        PublisherKind::Event,
+        2,
+        json!({"name":"session.status","session_id":"ses-other","payload":{"status":"busy"}}),
+    );
+    other_event.publisher.id = "550e8400-e29b-41d4-a716-446655440010".into();
+    other_event.publisher.generation = "550e8400-e29b-41d4-a716-446655440011".into();
+    other_event.session_id = "ses-other".into();
+    other_event.opencode.pid = 11;
+    other_event.opencode.starttime_ticks = 101;
+    other_event.kitty.as_mut().unwrap().pid = 21;
+    other_event.kitty.as_mut().unwrap().starttime_ticks = 201;
+    actor
+        .handle(Command::Publisher(other_event), time(2))
+        .unwrap();
+
+    let snapshot = actor.projection(time(6)).unwrap();
+    assert_eq!(snapshot.slots["3"].color, Color::Idle);
+    assert_eq!(snapshot.slots["4"].color, Color::Busy);
+}
+
+#[test]
+fn event_source_high_water_survives_restore_and_keeps_new_generations_independent() {
+    let path = database_path("high-water-reopen");
+    let source_a_event = event(8, "session.status", "ses-root", json!({"status":"busy"}));
+
+    {
+        let mut actor = Actor::new(Store::open(&path, 0).unwrap(), "generation-a");
+        actor
+            .handle(
+                Command::Publisher(publisher(PublisherKind::Hello, 1, json!({}))),
+                time(0),
+            )
+            .unwrap();
+        actor
+            .handle(
+                Command::Liveness {
+                    binding: binding(),
+                    outcome: CollectorOutcome::Live(Location::new(3, "DP-1")),
+                },
+                time(1),
+            )
+            .unwrap();
+        actor
+            .handle(Command::Publisher(source_a_event.clone()), time(2))
+            .unwrap();
+        assert_eq!(
+            actor.projection(time(2)).unwrap().slots["3"].color,
+            Color::Busy
+        );
+    }
+
+    {
+        let mut restored =
+            Actor::restore(Store::open(&path, 3_000).unwrap(), "generation-b").unwrap();
+        restored
+            .handle(
+                Command::Liveness {
+                    binding: binding(),
+                    outcome: CollectorOutcome::Live(Location::new(3, "DP-1")),
+                },
+                time(3),
+            )
+            .unwrap();
+
+        let before_stale = Store::open(&path, 3_000).unwrap();
+        let durable_row_before = before_stale.session_detail("ses-root").unwrap();
+        let durable_projection_before = before_stale.projection_state().unwrap();
+        drop(before_stale);
+
+        for stale_sequence in [7, 8] {
+            let stale = event(
+                stale_sequence,
+                "session.status",
+                "ses-root",
+                json!({"status":"idle"}),
+            );
+            assert!(matches!(
+                restored.handle(Command::Publisher(stale), time(4)),
+                Err(session_reconciler::actor::ActorError::StaleSource)
+            ));
+        }
+        let after_stale = Store::open(&path, 4_000).unwrap();
+        assert_eq!(
+            after_stale.session_detail("ses-root").unwrap(),
+            durable_row_before
+        );
+        assert_eq!(
+            after_stale.projection_state().unwrap(),
+            durable_projection_before
+        );
+        drop(after_stale);
+
+        restored
+            .handle(
+                Command::Publisher(event(
+                    9,
+                    "session.status",
+                    "ses-root",
+                    json!({"status":"idle"}),
+                )),
+                time(5),
+            )
+            .unwrap();
+
+        let source_b_hello = publisher_variant(
+            PublisherKind::Hello,
+            1,
+            json!({}),
+            PUBLISHER_ID,
+            "550e8400-e29b-41d4-a716-446655440020",
+            "ses-other",
+            11,
+            101,
+            21,
+            201,
+        );
+        restored
+            .handle(Command::Publisher(source_b_hello), time(6))
+            .unwrap();
+        let source_b_binding = BindingId::new(
+            "ses-other",
+            ProcessIdentity::new(BOOT_ID, 11, 101),
+            ProcessIdentity::new(BOOT_ID, 21, 201),
+        );
+        restored
+            .handle(
+                Command::Liveness {
+                    binding: source_b_binding,
+                    outcome: CollectorOutcome::Live(Location::new(4, "DP-1")),
+                },
+                time(7),
+            )
+            .unwrap();
+        restored
+            .handle(
+                Command::Publisher(publisher_variant(
+                    PublisherKind::Event,
+                    2,
+                    json!({
+                        "name":"session.status",
+                        "session_id":"ses-other",
+                        "payload":{"status":"busy"}
+                    }),
+                    PUBLISHER_ID,
+                    "550e8400-e29b-41d4-a716-446655440020",
+                    "ses-other",
+                    11,
+                    101,
+                    21,
+                    201,
+                )),
+                time(8),
+            )
+            .unwrap();
+        let snapshot = restored.projection(time(8)).unwrap();
+        assert_eq!(snapshot.slots["3"].color, Color::Idle);
+        assert_eq!(snapshot.slots["4"].color, Color::Busy);
+    }
+
+    let after_newer_events = Store::open(&path, 9_000).unwrap();
+    assert_eq!(
+        after_newer_events
+            .session_detail("ses-root")
+            .unwrap()
+            .effective_state,
+        Some(session_reconciler::rpc::EffectiveState::Idle)
+    );
+    assert_eq!(
+        after_newer_events
+            .session_detail("ses-other")
+            .unwrap()
+            .effective_state,
+        Some(session_reconciler::rpc::EffectiveState::Busy)
+    );
+    drop(after_newer_events);
+
+    {
+        let mut restored =
+            Actor::restore(Store::open(&path, 9_000).unwrap(), "generation-c").unwrap();
+        restored
+            .handle(
+                Command::Liveness {
+                    binding: binding(),
+                    outcome: CollectorOutcome::Live(Location::new(3, "DP-1")),
+                },
+                time(9),
+            )
+            .unwrap();
+        let source_b_binding = BindingId::new(
+            "ses-other",
+            ProcessIdentity::new(BOOT_ID, 11, 101),
+            ProcessIdentity::new(BOOT_ID, 21, 201),
+        );
+        restored
+            .handle(
+                Command::Liveness {
+                    binding: source_b_binding,
+                    outcome: CollectorOutcome::Live(Location::new(4, "DP-1")),
+                },
+                time(9),
+            )
+            .unwrap();
+        for stale in [
+            event(9, "session.status", "ses-root", json!({"status":"busy"})),
+            publisher_variant(
+                PublisherKind::Event,
+                2,
+                json!({
+                    "name":"session.status",
+                    "session_id":"ses-other",
+                    "payload":{"status":"idle"}
+                }),
+                PUBLISHER_ID,
+                "550e8400-e29b-41d4-a716-446655440020",
+                "ses-other",
+                11,
+                101,
+                21,
+                201,
+            ),
+        ] {
+            assert!(matches!(
+                restored.handle(Command::Publisher(stale), time(10)),
+                Err(session_reconciler::actor::ActorError::StaleSource)
+            ));
+        }
+        restored
+            .handle(
+                Command::Publisher(event(
+                    10,
+                    "session.status",
+                    "ses-root",
+                    json!({"status":"busy"}),
+                )),
+                time(11),
+            )
+            .unwrap();
+        restored
+            .handle(
+                Command::Publisher(publisher_variant(
+                    PublisherKind::Event,
+                    3,
+                    json!({
+                        "name":"session.status",
+                        "session_id":"ses-other",
+                        "payload":{"status":"idle"}
+                    }),
+                    PUBLISHER_ID,
+                    "550e8400-e29b-41d4-a716-446655440020",
+                    "ses-other",
+                    11,
+                    101,
+                    21,
+                    201,
+                )),
+                time(12),
+            )
+            .unwrap();
+    }
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn request_replies_before_asks_and_duplicate_lifecycle_events_do_not_invent_waiting() {
+    let mut actor = activate_actor();
+    actor
+        .handle(
+            Command::Publisher(event(
+                2,
+                "session.status",
+                "ses-root",
+                json!({"status":"idle"}),
+            )),
+            time(2),
+        )
+        .unwrap();
+    actor
+        .handle(
+            Command::Publisher(event(
+                3,
+                "permission.replied",
+                "ses-root",
+                json!({"requestID":"not-pending"}),
+            )),
+            time(3),
+        )
+        .unwrap();
+    assert_eq!(
+        actor.projection(time(3)).unwrap().slots["3"].color,
+        Color::Idle
+    );
+
+    for sequence in [4, 5] {
+        actor
+            .handle(
+                Command::Publisher(event(
+                    sequence,
+                    "permission.asked",
+                    "ses-root",
+                    json!({"requestID":"permission-a"}),
+                )),
+                time(sequence),
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        actor.projection(time(5)).unwrap().slots["3"].color,
+        Color::Permission
+    );
+
+    for sequence in [6, 7] {
+        actor
+            .handle(
+                Command::Publisher(event(
+                    sequence,
+                    "permission.replied",
+                    "ses-root",
+                    json!({"requestID":"permission-a"}),
+                )),
+                time(sequence),
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        actor.projection(time(7)).unwrap().slots["3"].color,
+        Color::Idle
+    );
+}
+
+#[test]
+fn delayed_goodbye_from_a_superseded_source_cannot_deactivate_its_replacement() {
+    let mut actor = activate_actor();
+    actor
+        .handle(
+            Command::Publisher(event(
+                2,
+                "session.status",
+                "ses-root",
+                json!({"status":"busy"}),
+            )),
+            time(2),
+        )
+        .unwrap();
+
+    let mut replacement_hello = publisher(PublisherKind::Hello, 1, json!({}));
+    replacement_hello.publisher.id = "550e8400-e29b-41d4-a716-446655440020".into();
+    replacement_hello.publisher.generation = "550e8400-e29b-41d4-a716-446655440021".into();
+    replacement_hello.session_id = "ses-replacement".into();
+    replacement_hello.opencode.pid = 11;
+    replacement_hello.opencode.starttime_ticks = 101;
+    actor
+        .handle(Command::Publisher(replacement_hello), time(3))
+        .unwrap();
+    actor
+        .handle(
+            Command::Liveness {
+                binding: BindingId::new(
+                    "ses-replacement",
+                    ProcessIdentity::new(BOOT_ID, 11, 101),
+                    ProcessIdentity::new(BOOT_ID, 20, 200),
+                ),
+                outcome: CollectorOutcome::Live(Location::new(4, "DP-2")),
+            },
+            time(4),
+        )
+        .unwrap();
+
+    let mut replacement_event = publisher(
+        PublisherKind::Event,
+        2,
+        json!({"name":"session.status","session_id":"ses-replacement","payload":{"status":"idle"}}),
+    );
+    replacement_event.publisher.id = "550e8400-e29b-41d4-a716-446655440020".into();
+    replacement_event.publisher.generation = "550e8400-e29b-41d4-a716-446655440021".into();
+    replacement_event.session_id = "ses-replacement".into();
+    replacement_event.opencode.pid = 11;
+    replacement_event.opencode.starttime_ticks = 101;
+    actor
+        .handle(Command::Publisher(replacement_event), time(5))
+        .unwrap();
+    actor
+        .handle(
+            Command::Publisher(publisher(
+                PublisherKind::Goodbye,
+                3,
+                json!({"disable_restore":true}),
+            )),
+            time(6),
+        )
+        .unwrap_err();
+
+    let snapshot = actor.projection(time(6)).unwrap();
+    assert_eq!(snapshot.slots["4"].color, Color::Idle);
+    assert!(!snapshot.slots.contains_key("3"));
+}
+
+#[test]
+fn wall_clock_discontinuity_does_not_age_monotonic_liveness_or_confirm_semantics() {
+    let mut actor = activate_actor();
+    actor
+        .handle(
+            Command::Publisher(event(
+                2,
+                "session.status",
+                "ses-root",
+                json!({"status":"busy"}),
+            )),
+            Timestamp {
+                monotonic_seconds: 2,
+                unix_ms: 10_000,
+            },
+        )
+        .unwrap();
+
+    actor
+        .handle(
+            Command::Tick,
+            Timestamp {
+                monotonic_seconds: 3,
+                unix_ms: 9_000_000_000_000,
+            },
+        )
+        .unwrap();
+    let snapshot = actor
+        .projection(Timestamp {
+            monotonic_seconds: 3,
+            unix_ms: 9_000_000_000_000,
+        })
+        .unwrap();
+
+    assert_eq!(snapshot.slots["3"].color, Color::Busy);
+    assert_eq!(snapshot.generated_at_unix_ms, 9_000_000_000_000);
 }
 
 #[test]
