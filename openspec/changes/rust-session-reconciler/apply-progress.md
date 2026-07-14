@@ -1457,3 +1457,62 @@ manual cutover or rollback checkbox was changed.
 ### Commit Boundary
 
 1. This C1 gate-correction implementation and evidence are a separate local commit below the 800-line limit; its final hash is reported in the apply result.
+
+## C3: Bounded Additive RPC Pagination
+
+**Status:** C3a and C3b are complete. The existing collection operations remain
+available; C4/C5 consumers remain untouched.
+
+### Scope Delivered
+
+- C3a adds typed page request DTOs, exact 100/250/65,536 limits, opaque cursor
+  parsing, and an actor-owned immutable typed-row registry. It permits four
+  snapshots, expires idle entries at 60 seconds and every entry at five minutes,
+  deterministically evicts the least recently used snapshot at capacity, and
+  enforces 8 MiB per snapshot / 32 MiB total without retaining descriptors.
+- C3b dispatches all five page operations through the actor and Unix RPC server.
+  First pages query once; later cursors resolve only the typed in-memory
+  snapshot. Each reply incrementally encodes candidate rows, shrinks before the
+  newline-inclusive 65,536-byte bound, and exposes `items`, `next_cursor`, and
+  `total`.
+- `status.capabilities.paging_v1` now emits the exact ordered operation list and
+  default/max/reply limits. The IPC boundary guards every encoded reply, so a
+  fitting legacy operation is retained while an oversized legacy collection
+  returns `response-too-large`.
+- Cursor parse/filter/operation mismatches return `invalid-cursor`; unavailable,
+  expired, or evicted snapshots return `snapshot-expired`; a fitting snapshot
+  row larger than the frame returns `row-too-large`.
+
+### Files
+
+| File | Action | Purpose |
+|---|---|---|
+| `src/paging.rs`, `src/lib.rs` | Added/modified | Typed snapshot registry, opaque cursors, bounded TTL/eviction/budgets. |
+| `src/{rpc,actor,store,ipc,import}.rs` | Modified | Page DTOs, capability metadata, actor dispatch, paging error plumbing, and global reply guard. |
+| `tests/paging.rs` | Added/modified | Registry and actual temporary Unix-socket pagination coverage. |
+| `tasks.md`, `apply-progress.md` | Modified | Records completed C3 after both green code batches. |
+
+### TDD Cycle Evidence
+
+| Task | Test File | Layer | Safety Net | RED | GREEN | TRIANGULATE | REFACTOR |
+|---|---|---|---|---|---|---|---|
+| C3a | `tests/paging.rs` | Rust unit | ✅ `cargo test`: 112/112 before C3 | ✅ Missing `paging` module/DTO imports failed with `E0432`. | ✅ Registry and DTO tests: 4/4. | ✅ Typed immutability, filter/op mismatch, idle/absolute expiry, deterministic eviction, memory bounds, default/max limits. | ✅ Added canonical serialized-budget accounting, `is_empty`, then fmt/Clippy passed. |
+| C3b | `tests/paging.rs` | Actual temporary Unix-socket integration | ✅ `cargo test --test rpc_dispatch`: 1/1 after C3a | ✅ Initial `status.capabilities.paging_v1` was `null`; empty cursors initially returned `INVALID_MESSAGE` instead of `invalid-cursor`. | ✅ Five paging tests pass; complete Rust suite: 117/117. | ✅ 8,612-row stable traversal across a concurrent mutation, all five page operations, byte-driven shrinking, long row, legacy overflow, malformed/filter/op cursor errors, expiry, and deterministic eviction. | ✅ Kept page materialization in the actor, reused one reply-size calculation, and added the IPC-wide reply guard; fmt/Clippy stayed green. |
+
+### Verification
+
+- `cargo test --locked --test paging` — **5 passed**, 0 failed.
+- `cargo check --locked` and `cargo test --locked` — **117 passed**, 0 failed; 0 doc tests.
+- `cargo fmt --check` and `cargo clippy --locked -- -D warnings` — passed.
+- No installed daemon, systemd action, OpenCode process, parent artifact, or live
+  socket was touched. The socket test used only temporary SQLite files, a
+  temporary Unix listener, and a deterministic test clock.
+
+### Commit Boundary
+
+1. `cde0b6d` — `feat(reconciler): add paging snapshot registry` (C3a, 524 changed lines).
+2. `e0076e0` — `feat(reconciler): serve bounded paging RPCs` (C3b, 674 changed lines).
+
+### Remaining Next Unit
+
+- [ ] **C4:** Nested typed client-side page aggregation/package work only. C5–C7, Manual Cutover, and Rollback remain untouched.
