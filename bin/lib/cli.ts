@@ -32,7 +32,13 @@ import {
   separatorLine,
   statusBadge,
 } from "./ui"
-import { DaemonUnavailableError, type ReconcilerRpcClient, type RpcSessionRow } from "./rpc"
+import {
+  DaemonUnavailableError,
+  PagingClientError,
+  requestVariableCollection,
+  type ReconcilerRpcClient,
+  type RpcSessionRow,
+} from "./rpc"
 
 export function renderCliHelp(): string {
   return `
@@ -118,6 +124,25 @@ function isHelp(args: string[]): boolean {
   return args.includes("--help") || args.includes("-h")
 }
 
+async function listRows(
+  rpc: ReconcilerRpcClient,
+  project: string | null,
+): Promise<Session[]> {
+  return (await requestVariableCollection<RpcSessionRow>(rpc, "list", { project })).map(sessionFromRpcRow)
+}
+
+function dataFailure(error: unknown, dependencies: CliDependencies): number | undefined {
+  if (error instanceof DaemonUnavailableError) {
+    dependencies.stderr("sessions-track: reconciler daemon unavailable\n")
+    return 1
+  }
+  if (error instanceof PagingClientError) {
+    dependencies.stderr(`sessions-track: ${error.message}\n`)
+    return 1
+  }
+  return undefined
+}
+
 async function runInteractive(
   dependencies: CliDependencies,
   filterProject: string | null,
@@ -125,9 +150,7 @@ async function runInteractive(
   const terminal = dependencies.interactive
   if (!terminal) throw new Error("interactive terminal is unavailable")
   const activeTerminal = terminal
-  let rows = sortSessionsForDisplay(
-    (await dependencies.rpc.request<RpcSessionRow[]>("list", { project: filterProject })).map(sessionFromRpcRow),
-  )
+  let rows = sortSessionsForDisplay(await listRows(dependencies.rpc, filterProject))
   if (rows.length === 0) {
     dependencies.stdout(`${C.dim}No tracked sessions found.${C.reset}\n`)
     if (filterProject) {
@@ -148,9 +171,7 @@ async function runInteractive(
   let separatorCache: { stashIndex: number; closedIndex: number } | null = null
 
   async function reload(): Promise<void> {
-    rows = sortSessionsForDisplay(
-      (await dependencies.rpc.request<RpcSessionRow[]>("list", { project: currentFilter })).map(sessionFromRpcRow),
-    )
+    rows = sortSessionsForDisplay(await listRows(dependencies.rpc, currentFilter))
     const next = exitSearchMode({
       cursor,
       searchMode,
@@ -170,7 +191,7 @@ async function runInteractive(
   }
 
   async function loadPriorityRows(): Promise<void> {
-    priorityRows = (await dependencies.rpc.request<RpcSessionRow[]>("list_priority", { project: null, cwd: null }))
+    priorityRows = (await requestVariableCollection<RpcSessionRow>(dependencies.rpc, "list_priority", { project: null, cwd: null }))
       .map(sessionFromRpcRow)
     cursor = Math.max(0, Math.min(cursor, priorityRows.length - 1))
   }
@@ -539,7 +560,7 @@ async function runStatusCommand(
   }
 
   try {
-    const rows = await dependencies.rpc.request<RpcSessionRow[]>("match_prefix", { prefix: sessionIdPrefix })
+    const rows = await requestVariableCollection<RpcSessionRow>(dependencies.rpc, "match_prefix", { prefix: sessionIdPrefix })
     if (rows.length === 0) {
       dependencies.stderr(`${C.yellow}No session found matching: ${sessionIdPrefix}${C.reset}\n`)
       return 1
@@ -561,10 +582,8 @@ async function runStatusCommand(
     )
     return 0
   } catch (error) {
-    if (error instanceof DaemonUnavailableError) {
-      dependencies.stderr("sessions-track: reconciler daemon unavailable\n")
-      return 1
-    }
+    const code = dataFailure(error, dependencies)
+    if (code !== undefined) return code
     throw error
   }
 }
@@ -602,23 +621,18 @@ export async function runCli(args: string[], dependencies: CliDependencies): Pro
     try {
       return await runInteractive(dependencies, filterProject)
     } catch (error) {
-      if (error instanceof DaemonUnavailableError) {
-        dependencies.stderr("sessions-track: reconciler daemon unavailable\n")
-        return 1
-      }
+      const code = dataFailure(error, dependencies)
+      if (code !== undefined) return code
       throw error
     }
   }
 
   try {
-    const rows = await dependencies.rpc.request<RpcSessionRow[]>("list", { project: filterProject })
-    dependencies.stdout(renderList(sortSessionsForDisplay(rows.map(sessionFromRpcRow)), filterProject))
+    dependencies.stdout(renderList(sortSessionsForDisplay(await listRows(dependencies.rpc, filterProject)), filterProject))
     return 0
   } catch (error) {
-    if (error instanceof DaemonUnavailableError) {
-      dependencies.stderr("sessions-track: reconciler daemon unavailable\n")
-      return 1
-    }
+    const code = dataFailure(error, dependencies)
+    if (code !== undefined) return code
     throw error
   }
 }

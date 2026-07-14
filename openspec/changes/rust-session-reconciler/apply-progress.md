@@ -1559,3 +1559,78 @@ artifacts, and live actions remain untouched.
 
 1. `1466d4a` — `fix(reconciler): bound fallback replies` (90 changed lines).
 2. `b1345a8` — `test(reconciler): cover paging gate boundaries` (377 changed lines).
+
+## C4: Typed Nested CLI Page Aggregation
+
+**Status:** C4 is complete. The nested TypeScript client and CLI consume the
+exact C3 paging contract without touching C5 parent consumers, installed
+artifacts, or a live daemon.
+
+### Scope Delivered
+
+- `status.capabilities.paging_v1` is accepted only when the five page-operation
+  names are in their exact advertised order and the limits are exactly
+  `100`/`250`/`65,536`; absent, malformed, reordered, extended, or mismatched
+  metadata selects the legacy collection operation.
+- Typed aggregation covers `list`, `match_prefix`, `list_priority`,
+  `restore_candidates`, and `active_kitty_targets`. It sends `*_page` requests
+  with the original typed filters, `cursor`, and limit `250`, then preserves the
+  daemon snapshot order, complete count, and row values (including session cost)
+  without re-querying or combining snapshots.
+- A `snapshot-expired` page restarts the complete traversal once from page one;
+  a second expiry, `invalid-cursor`, `row-too-large`, or
+  `response-too-large` is surfaced as an actionable CLI error. Repeated cursors,
+  empty advancing pages, early completion, over-counting, and inconsistent totals
+  fail deterministically rather than looping.
+- `sessions-track` now uses the aggregation seam for list, prefix match, and
+  priority flows while preserving existing filters, display ordering, ANSI cost
+  output, TUI/header behavior, help text, exit codes, and daemon-unavailable
+  diagnostic. Detail expansion remains the existing separate read-only OpenCode
+  adapter; no tracker SQLite or stale-state fallback was introduced.
+- The package graph remains the existing 17-file runtime allowlist: no new
+  package artifact was needed because the updated `cli.ts` and `rpc.ts` are
+  already shipped and the package contract continues to inspect them.
+
+### Files
+
+| File | Action | Purpose |
+|---|---|---|
+| `bin/lib/rpc.ts` | Modified | Exact capability gate, typed bounded page traversal, retry/error guards. |
+| `bin/lib/rpc.test.ts` | Modified | Unix fake-server 8,612-row/mutation/expiry plus fallback/loop guards. |
+| `bin/lib/cli.ts` | Modified | Routes variable CLI collections through the typed aggregation seam. |
+| `bin/lib/cli.test.ts` | Modified | Paged list/TUI compatibility and actionable oversized-reply coverage. |
+| `bin/sessions-track.test.ts` | Modified | Preserves executable old-daemon fallback and package behavior. |
+| `tasks.md`, `apply-progress.md` | Modified | Marks C4 complete and records strict-TDD evidence. |
+
+### TDD Cycle Evidence
+
+| Task | Test File | Layer | Safety Net | RED | GREEN | TRIANGULATE | REFACTOR |
+|---|---|---|---|---|---|---|---|
+| C4 | `bin/lib/{rpc,core,cli}.test.ts`, `bin/sessions-track.test.ts` | Bun unit/integration (Unix fake sockets, 8,612-row immutable snapshots, executable/package seams) | ✅ `bun test bin/lib/{rpc,core,cli}.test.ts bin/sessions-track.test.ts`: 82/82; C3 Rust paging/protocol safety also passed before edits. | ✅ Exact-capability import failed before implementation; page aggregation export was absent; paged CLI fake rejected the old direct `list` request. | ✅ Final focused Bun matrix: 92/92; full Bun suite: 148/148; strict typecheck passes. | ✅ Exact versus absent/reordered/extended/mismatched capabilities; all five 8,612-row operations after mutation; one expiry restart; invalid cursor; repeated cursor; total mismatch; legacy overflow; row/response overflow; list/TUI cost/filter behavior. | ✅ Centralized operation mapping, page parsing, status fallback, actionable errors, and CLI failure reporting; repeated focused checks remain green. |
+
+### Verification
+
+- `bun test` — **148 passed**, 0 failed.
+- `bun run typecheck` — passed.
+- `bun run test:contract`, `bun run pack:check`, and
+  `bun pm pack --dry-run --ignore-scripts` — passed; the package remains **17
+  files** with the same runtime graph.
+- `cargo metadata --locked --no-deps --format-version 1`, `cargo check --locked`,
+  `cargo test --locked` — **122 passed**, 0 failed; C3's temporary Unix paging
+  matrix still covers the Rust protocol contract.
+- `cargo fmt --check` and `cargo clippy --locked -- -D warnings` — passed.
+- No installed daemon, systemd action, parent file, user database, or live socket
+  was used; all TypeScript socket tests used temporary Unix paths.
+
+### Commit Boundary
+
+1. `608fc4d` — `feat(cli): aggregate paged reconciler collections` (C4 typed
+   client and Unix fake-server coverage; 547 changed lines).
+2. The C4 CLI-routing, executable compatibility, and OpenSpec evidence commit is
+   a separate local review batch below 800 changed lines; its final hash is
+   reported by the apply result.
+
+### Remaining Next Unit
+
+- [ ] **C5:** Parent `priority-manager.ts` paged consumer only. C6–C7, Manual
+  Cutover, and Rollback remain untouched.

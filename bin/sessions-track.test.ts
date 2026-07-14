@@ -65,26 +65,29 @@ describe("sessions-track executable", () => {
       socket.once("data", (line: string) => {
         const request = JSON.parse(line) as Record<string, unknown>
         requests.push(request)
+        const data = request.op === "status"
+          ? { capabilities: {} }
+          : [{
+              session_id: "ses_process",
+              project: "/project",
+              cwd: "/project",
+              title: "Process session",
+              branch: "main",
+              cost: 1.25,
+              status: "open",
+              priority: 0,
+              profile: "personal",
+              created_at_unix_ms: 1_704_067_200_000,
+              updated_at_unix_ms: 1_704_067_201_000,
+              effective_state: "idle",
+              workspace: 3,
+            }]
         socket.end(`${JSON.stringify({
           v: 1,
           kind: "reply",
           request_id: request.request_id,
           ok: true,
-          data: [{
-            session_id: "ses_process",
-            project: "/project",
-            cwd: "/project",
-            title: "Process session",
-            branch: "main",
-            cost: 1.25,
-            status: "open",
-            priority: 0,
-            profile: "personal",
-            created_at_unix_ms: 1_704_067_200_000,
-            updated_at_unix_ms: 1_704_067_201_000,
-            effective_state: "idle",
-            workspace: 3,
-          }],
+          data,
         })}\n`)
       })
     })
@@ -105,9 +108,11 @@ describe("sessions-track executable", () => {
       ])
 
       expect(exitCode).toBe(0)
-      expect(requests).toHaveLength(1)
-      expect(requests[0].op).toBe("list")
-      expect(requests[0].args).toEqual({ project: null })
+      expect(requests).toHaveLength(2)
+      expect(requests[0].op).toBe("status")
+      expect(requests[0].args).toEqual({})
+      expect(requests[1].op).toBe("list")
+      expect(requests[1].args).toEqual({ project: null })
       expect(stripAnsi(stdout)).toContain("Process session")
       expect(stripAnsi(stdout)).toContain("$1.25")
       expect(stderr).toBe("")
