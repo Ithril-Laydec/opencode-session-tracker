@@ -6,17 +6,22 @@ use std::{
 use session_reconciler::{
     config::{Config, ConfigError, ImportConfig},
     import::{import_cutover_backfill_from_paths, ImportError, SystemBackoffSleeper},
+    rpc::paging_v1_capabilities,
     service::{run_daemon, ServiceError},
     store::{Store, StoreError},
 };
 
-const USAGE: &str = "Usage: session-reconciler <daemon|import|help>";
+const USAGE: &str = "Usage: session-reconciler <daemon|import|help|artifact-info>";
 
 #[tokio::main]
 async fn main() -> ExitCode {
     match command_from_environment() {
         Ok(Command::Help) => {
             println!("{USAGE}");
+            ExitCode::SUCCESS
+        }
+        Ok(Command::ArtifactInfo) => {
+            print_artifact_info();
             ExitCode::SUCCESS
         }
         Ok(Command::Daemon) => exit_code_for(run_daemon_from_environment().await),
@@ -33,6 +38,7 @@ enum Command {
     Daemon,
     Import,
     Help,
+    ArtifactInfo,
 }
 
 fn command_from_environment() -> Result<Command, String> {
@@ -41,10 +47,21 @@ fn command_from_environment() -> Result<Command, String> {
         [command] if command == "daemon" => Ok(Command::Daemon),
         [command] if command == "import" => Ok(Command::Import),
         [command] if matches!(command.as_str(), "--help" | "-h" | "help") => Ok(Command::Help),
+        [command] if command == "artifact-info" => Ok(Command::ArtifactInfo),
         [] => Err("missing command".into()),
         [command] => Err(format!("unknown command: {command}")),
         _ => Err("exactly one command is required".into()),
     }
+}
+
+fn print_artifact_info() {
+    let capabilities = paging_v1_capabilities();
+    println!("session-reconciler version={}", env!("CARGO_PKG_VERSION"));
+    println!("cli=daemon,import,help,artifact-info");
+    println!("paging_v1.operations={}", capabilities.operations.join(","));
+    println!("paging_v1.default_limit={}", capabilities.default_limit);
+    println!("paging_v1.max_limit={}", capabilities.max_limit);
+    println!("paging_v1.max_reply_bytes={}", capabilities.max_reply_bytes);
 }
 
 async fn run_daemon_from_environment() -> Result<(), StartupError> {

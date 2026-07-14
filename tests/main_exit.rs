@@ -164,7 +164,7 @@ fn help_and_invalid_commands_are_side_effect_free_and_daemon_is_the_only_foregro
         assert!(output.status.success(), "{argument} must exit successfully");
         assert!(String::from_utf8(output.stdout)
             .unwrap()
-            .contains("Usage: session-reconciler <daemon|import|help>"));
+            .contains("Usage: session-reconciler <daemon|import|help|artifact-info>"));
     }
     assert!(!runtime.exists());
     assert!(!data.exists());
@@ -182,7 +182,7 @@ fn help_and_invalid_commands_are_side_effect_free_and_daemon_is_the_only_foregro
         assert!(!output.status.success());
         assert!(String::from_utf8(output.stderr)
             .unwrap()
-            .contains("Usage: session-reconciler <daemon|import|help>"));
+            .contains("Usage: session-reconciler <daemon|import|help|artifact-info>"));
     }
     assert!(!runtime.exists());
     assert!(!data.exists());
@@ -197,6 +197,37 @@ fn help_and_invalid_commands_are_side_effect_free_and_daemon_is_the_only_foregro
         wait_for_exit(child).is_none(),
         "daemon must remain foreground"
     );
+}
+
+#[test]
+fn artifact_info_reports_the_installed_cli_and_paging_contract_without_runtime_state() {
+    let temporary = TempDir::new();
+    let runtime = temporary.child("runtime");
+    let data = temporary.child("data/session-reconciler.db");
+
+    let output = binary()
+        .arg("artifact-info")
+        .env_clear()
+        .env("SESSION_RECONCILER_RUNTIME_DIR", &runtime)
+        .env("SESSION_RECONCILER_DATA_PATH", &data)
+        .output()
+        .unwrap();
+
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap(),
+        concat!(
+            "session-reconciler version=0.1.0\n",
+            "cli=daemon,import,help,artifact-info\n",
+            "paging_v1.operations=list_page,match_prefix_page,list_priority_page,restore_candidates_page,active_kitty_targets_page\n",
+            "paging_v1.default_limit=100\n",
+            "paging_v1.max_limit=250\n",
+            "paging_v1.max_reply_bytes=65536\n",
+        )
+    );
+    assert!(output.stderr.is_empty());
+    assert!(!runtime.exists());
+    assert!(!data.exists());
 }
 
 #[test]
