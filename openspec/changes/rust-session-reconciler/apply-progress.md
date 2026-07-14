@@ -2486,3 +2486,59 @@ the actor.
 - `cargo clippy --locked -- -D warnings` — passed.
 - `git diff --check` — passed.
 - No production source changed for #7145; no TypeScript changed.
+
+## E4: Complete Snapshot and Polybar Consumer Verification
+
+**Status:** Complete. The validated nested daemon snapshot contract and the
+parent Polybar consumer satisfy the event-only architecture without a
+production-code correction. The corrective rerun replaces implementation-text
+assertions with hermetic behavior-level proof for snapshot reads, successive
+state replacement, invalid-input clearing, and the configured polling boundary.
+
+### Requirement-to-Test Trace
+
+| Requirement | Executable evidence | Result |
+|---|---|---|
+| Complete schema-v1 snapshot, multiple colors, boolean degradation, and unrelated-slot retention | `atomic_snapshot_writer_publishes_the_complete_schema_v1_document_with_private_permissions` (`tests/snapshot.rs`); `event_projection_reloads_only_the_affected_root_and_keeps_unrelated_slots` and `parent_movement_recomputes_both_old_and_new_roots` (`tests/actor.rs`); `fresh complete snapshot exposes only its live slots` (parent BATS) | PASS |
+| Material change increments revision; timestamp-only publication does not | `projection_revision_changes_only_for_material_slots_and_survives_timestamp_only_publications` (`tests/actor.rs`) | PASS |
+| New daemon generation replaces the previous complete state | `atomic_snapshot_writer_replaces_the_prior_complete_projection_without_merging_slots` (`tests/snapshot.rs`); `a replacement generation discards slots omitted by the new complete snapshot` (successive parent BATS invocations) | PASS |
+| Atomic failure keeps the previous complete file and retries | `snapshot_failure_keeps_the_prior_file_and_retries_without_ending_service_work` (`tests/service.rs`) | PASS |
+| Affected-root updates still publish complete snapshots | `event_projection_reloads_only_the_affected_root_and_keeps_unrelated_slots` and `parent_movement_recomputes_both_old_and_new_roots` (`tests/actor.rs`) | PASS |
+| Polybar reads only the complete snapshot, once per render tick, at one-second cadence | `one reader invocation performs one snapshot read and no semantic retention` injects a delegating `jq` read counter; `enabled Polybar module owns the one-second polling boundary` parses the enabled `i3-d9` module and injects a scheduler that records exactly 3 `sleep 1` ticks and 4 reader clock invocations (initial render plus one per tick) | PASS |
+| Missing/malformed schema, invalid key/color/degraded, stale/future input renders empty without retention | `missing or unreadable snapshot renders empty`; `malformed, partial, and unknown-schema snapshots render empty`; `every slot key and value must satisfy the complete schema`; `stale and future-dated snapshots render empty` | PASS |
+| Unknown is neutral and degraded only adds the marker | `design9 gives permission its warning color and unknown a neutral degraded marker`; `design9 preserves focus underline while rendering busy and degraded idle snapshot slots` | PASS |
+| Mapping/order/output compatibility remains consumer-only | `fresh complete snapshot exposes only its live slots` and both design-9 renderer tests; daemon-owned slot mapping remains in `Actor::projection` | PASS |
+| Hermetic consumer boundary | All parent Polybar BATS use `$BATS_TEST_TMPDIR`, fixture snapshots, mocked `date`/`i3-msg`, and no live desktop process | PASS |
+
+### Strict TDD Evidence
+
+| Task | Test File | RED | GREEN | Refactor |
+|---|---|---|---|---|
+| E4 snapshot validation and consumer boundary correction | `system/polybar/tests/{polybar-session-states,polybar-event-loop}.bats` | ✅ Tests were written before any production edit. The first deterministic scheduler run correctly exposed a test-fixture defect (`3` ticks but `0` reader invocations because no valid snapshot was installed); the test was repaired to install the isolated valid fixture before launching the real module. No production behavior RED was exposed. | ✅ Targeted session-state BATS passed 8/8 and event-loop BATS passed 3/3. The read counter observed exactly one `jq` snapshot read per reader invocation; successive replacement then invalid input produced replacement then `{}`; the enabled module parsed as `custom/script` + `tail=true` with design 9 and exactly 3 mocked `sleep 1` ticks corresponded to 4 reader invocations including the initial render. | ✅ Removed all brittle grep/count assertions. Production files/config remain unchanged; only parent tests and OpenSpec evidence changed. |
+
+### Verification
+
+- Nested `cargo test --locked --no-fail-fast` — **145 passed**, 0 failed; 0 doctests.
+- Nested focused snapshot/revision/retry tests — **4 passed** (2 snapshot, 1 actor, 1 service).
+- Parent targeted `bats --jobs $(nproc) system/polybar/tests/polybar-session-states.bats` — **8 passed**, 0 failed.
+- Parent targeted `bats --jobs $(nproc) system/polybar/tests/polybar-event-loop.bats` — **3 passed**, 0 failed.
+- Parent recursive Polybar BATS — **13 passed**, 0 failed.
+- Parent `bash -n system/polybar/polybar-session-states.sh system/polybar/polybar-workspaces-designs.sh` — passed.
+- Parent `shellcheck system/polybar/polybar-session-states.sh system/polybar/polybar-workspaces-designs.sh` — passed.
+- `git diff --check` — passed in both nested and parent repositories.
+- No daemon, Polybar, i3, Kitty, restore, workspace, installer, systemd, signal, OpenCode restart, push, PR, or live/session action was run.
+
+### Files
+
+| File | Action | Purpose |
+|---|---|---|
+| `system/polybar/tests/polybar-session-states.bats` (parent) | Modified | Adds invalid slot validation, injected read-count proof, successive generation replacement, and invalid-next-snapshot clearing. |
+| `system/polybar/tests/polybar-event-loop.bats` (parent) | Modified | Adds config-aware enabled-module parsing and deterministic mocked scheduler evidence for repeated one-second ticks. |
+| `openspec/changes/rust-session-reconciler/tasks.md` | Modified | Marks E4 complete. |
+| `openspec/changes/rust-session-reconciler/apply-progress.md` | Modified | Records cumulative E4 trace and verification. |
+
+### Boundary
+
+E4 is complete with no production-code change. E5–E7, C7, Cutover, and
+Rollback remain incomplete. No commit was created; the fresh review gate is
+still required before any later incremental commit.
