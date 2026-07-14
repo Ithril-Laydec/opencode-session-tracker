@@ -35,11 +35,26 @@ This package does **not** install, enable, start, or cut over the daemon.
 Installation and runtime cutover remain an explicit parent-dotfiles operation.
 Do not run legacy and reconciler writers concurrently.
 
-On the daemon's explicit first cutover, its Rust importer can read the legacy
-`session-tracker.db` source **read-only** for durable intent and use the earliest
-legacy creation time as an inclusive cutoff for persisted OpenCode history.
+The Rust binary accepts exactly these foreground commands:
+
+```text
+session-reconciler daemon  # foreground daemon only
+session-reconciler import  # one explicit, daemon-free cutover import
+session-reconciler help    # or --help; no database or socket side effect
+```
+
+`import` reads the configured legacy `session-tracker.db` and persisted OpenCode
+database **read-only**, then runs the combined v2 cutover backfill. It uses
+`SESSION_RECONCILER_LEGACY_DATA_PATH` and
+`SESSION_RECONCILER_OPENCODE_DATA_PATH` when set; otherwise both resolve below
+the normal XDG data root. It writes only
+`SESSION_RECONCILER_DATA_PATH` (or the reconciler XDG default), records both
+sources and `cutover-backfill-v2` atomically, retries only transient SQLite
+locks, and is idempotent after that marker. It never starts a socket or daemon.
+
+Run the explicit import only after OpenCode and every legacy writer are stopped.
 Backfilled rows remain historical and non-live until normal validation. The
-legacy file is preserved for rollback; this package neither opens nor writes it.
+legacy file is preserved for rollback.
 
 After the daemon is installed and healthy, link the consumer entry points as
 needed:

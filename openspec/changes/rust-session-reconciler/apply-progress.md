@@ -1190,9 +1190,10 @@ SQLite writer, schema/view, trigger, `wait_state`, or `terminal_open` ownership.
 
 ## P5: Pre-Cutover Verification and Final Gitlink
 
-**Status:** Task 5.7 / P5 is complete. This is an automated pre-cutover
-verification and gitlink-only delivery gate; it does not install, start, stop,
-reload, cut over, or roll back any live service or desktop consumer.
+**Status:** Superseded by the post-P5 production-audit correction below. The
+prior automated evidence remains historical audit evidence only; task 5.7 is
+reopened and its parent gitlink delivery is invalid until the corrective tasks
+are proven hermetically.
 
 ### Scope Delivered
 
@@ -1260,3 +1261,108 @@ reload, cut over, or roll back any live service or desktop consumer.
   legacy database.
 - Automated checks do not prove live-session ownership, an installed systemd
   user service, or desktop behavior; no live action was performed here.
+
+## P5 Reopened: Post-Production-Audit Correction
+
+**Status:** Pending strict-TDD correction. A live pre-cutover audit found that
+the P5 evidence did not prove production command parsing, explicit cutover
+import wiring, exhaustive managed-daemon RPC dispatch, or the required
+quiesced-import installer order. No parent gitlink correction or live cutover is
+authorized by this section.
+
+### Required Corrective Tasks
+
+- **5.8 / N9 corrective:** Actual-binary tests must prove exact
+  `session-reconciler daemon`, `--help`/`help`, and unknown/missing-command
+  behavior without creating a database or socket for help. They must also prove
+  an explicit, daemon-free `import` command executes the configured legacy and
+  persisted OpenCode cutover backfill with its existing fail-closed retry,
+  source-record, and marker semantics; all 13 RPC DTO operations must dispatch
+  through the managed Unix socket to stateful actor/store operations.
+- **5.9 / P5 corrective:** Hermetic parent installer tests must import while
+  OpenCode is quiesced and before daemon/restore service actions, aborting before
+  those actions on import failure. A hermetic end-to-end cutover test must use
+  temporary legacy/OpenCode databases, the actual import command, an actual
+  daemon process/socket, and status/list/restore/continue/priority RPCs.
+- **5.10 / P5 final gitlink:** Only after those corrections and their full
+  relevant Rust, Bun, and BATS checks are green may a nested evidence commit be
+  followed by a separate parent gitlink-only correction commit.
+
+### Safety Boundary
+
+All corrective tests must use temporary XDG paths, mock service-manager
+executables, and hermetic SQLite fixtures. They must not start or interact with
+the installed daemon, systemd user services, OpenCode, i3, Kitty, Polybar,
+restore scripts, or the user's active conversation.
+
+## N9 / P5 Corrective: Production Command, RPC, and Cutover Proof
+
+**Status:** Corrective tasks 5.8 and 5.9 are complete. The final P5 gitlink
+task 5.10 remains deliberately unchecked: it must point at the eventual nested
+evidence commit in a separate parent-only commit, after a final parent review.
+No manual cutover or rollback checkbox was changed.
+
+### Scope Delivered
+
+- `session-reconciler` now accepts exactly `daemon`, `import`, and help
+  (`--help`, `-h`, or `help`). Missing, unknown, or extra commands print the
+  documented usage and exit 64. Help exits 0 without loading configuration,
+  creating a database, or binding a socket; only `daemon` enters the foreground
+  service loop.
+- `import` resolves the configured destination, legacy, and persisted OpenCode
+  paths; it opens only the destination store and calls the existing complete v2
+  cutover importer. Thus it preserves its transactional marker/source-record
+  ordering, fail-closed source behavior, bounded 100/250/500ms lock retries,
+  and idempotent replay while never binding a daemon socket.
+- The managed IPC server now validates and forwards every one of the 13 v1 RPC
+  operations to one actor command and waits at the bounded request boundary.
+  The actor alone calls store operations for list/detail/mutations, priority
+  transactions, launch/continue, restore/jump/reset targets, and health. It
+  returns exact `NOT_FOUND`, `CONFLICT`, `INVALID_ARGUMENT`, `QUEUE_FULL`, or
+  `DAEMON_UNAVAILABLE` envelopes as applicable; no handler opens a database.
+- Validated collector locations now retain the X11 target and generated i3 mark
+  with workspace/monitor. This makes `jump_candidate` return a daemon-validated
+  stateful target rather than an unpopulated location row.
+- The parent installer requires an explicit
+  `SESSION_RECONCILER_OPENCODE_QUIESCED=1` acknowledgement, runs the installed
+  binary's `import` before any `daemon-reload`, enable, or start action, and
+  rolls back staged files if acknowledgement or import fails. The installer does
+  not stop OpenCode itself.
+
+### Files
+
+| File | Action | Purpose |
+|---|---|---|
+| `src/{main,config,import}.rs` | Modified | Exact CLI parsing and standalone configured v2 import execution. |
+| `src/{ipc,service,actor,store,rpc}.rs` | Modified | Actor-only full RPC dispatch, error mapping, and stateful store operations. |
+| `src/{domain,collectors/mod}.rs` | Modified | Carries validated X11/i3 targets into durable binding location state. |
+| `tests/{main_exit,rpc_dispatch,cutover_e2e,collectors}.rs` | Added/modified | Actual-binary CLI/import, all-DTO managed-socket, hermetic cutover, and target propagation proof. |
+| parent `system/session-reconciler/{scripts/install.sh,tests/install.bats,README.md}` | Modified/added | Quiesced import-before-service sequence and isolated mocked installer proof. |
+| `README.md` | Modified | Documents exact daemon/import/help behavior and source-path safety. |
+| `tasks.md`, `apply-progress.md` | Modified | Reopens P5, completes corrective tasks, and preserves the pending gitlink gate. |
+
+### TDD Cycle Evidence
+
+| Task | Test File | Layer | Safety Net | RED | GREEN | TRIANGULATE | REFACTOR |
+|---|---|---|---|---|---|---|---|
+| 5.8 / N9 CLI and import | `tests/main_exit.rs` | Actual-binary integration with temporary paths | ✅ Pre-change Rust `main_exit`, service, IPC, RPC, and import nets passed (49 focused cases). | ✅ `--help` exited nonzero and `import` stayed in the foreground daemon loop; the test killed only its temporary child process. | ✅ 5 actual-binary cases pass: help, missing/unknown commands, foreground `daemon`, successful/replayed import, and unavailable-source fail-closed import. | ✅ Help never creates runtime/data state; `help` and `--help`; missing/unknown commands; import source bytes, marker/source records, replay, socket absence, and failure with zero imported rows. | ✅ Extracted command/data-root resolution and explicit startup error classes; focused test remains green after `cargo fmt`. |
+| 5.8 / N9 all RPC DTOs | `tests/rpc_dispatch.rs` | Managed-daemon Unix-socket integration with fake liveness | ✅ Existing IPC/service tests passed (25 focused cases). | ✅ New managed socket test received `INVALID_MESSAGE` for `list` because production accepted only `status`. | ✅ One managed daemon test executes all 13 DTOs through the actual Unix socket and validates stateful list/status/priority-swap/prepare/continue/restore/jump/reset/status results. | ✅ Live publisher inventory plus seeded durable restore fixture prove independent list/detail, mutation, priority conflict-safe swap, launch/continue, restore, jump target, Kitty reset target, and health branches. | ✅ Centralized row decoding, actor error envelopes, and request dispatch; validated target fields are carried by the collector seam. |
+| 5.9 / P5 installer order | parent `system/session-reconciler/tests/install.bats` | Hermetic BATS with mocked cargo/binary/systemctl | ✅ Previous P4 installer suite: 9/9. | ✅ New quiescence, import-before-systemctl, and import-failure cases failed against the old installer. | ✅ Expanded installer suite: 12/12. | ✅ Missing acknowledgement, successful ordered import/reload/enable/start, and failing import with zero service actions and restored old artifacts. | ✅ Retained destination-local atomic staging and one rollback boundary; `bash -n` remains green. |
+| 5.9 / P5 end-to-end cutover | `tests/cutover_e2e.rs` | Hermetic actual-binary process + Unix-socket integration | N/A — new test. | ✅ Actual daemon launched with explicit temp paths failed `MissingDataDirectory`; this exposed eager XDG fallback evaluation despite the configured data path. | ✅ The e2e test creates temporary legacy/OpenCode SQLite sources, runs actual `import`, starts an actual temporary daemon process, then proves status/list/restore/continue/priority RPCs. | ✅ Source-byte preservation, imported historical row, restore-eligible dead fixture, two priority writes plus atomic swap, and graceful SIGTERM of only the test child cover separate paths. | ✅ Replaced eager default evaluation with lazy configured-path resolution; full Rust suite remains green. |
+
+### Verification
+
+- `cargo test --locked` — **105 passed**, 0 failed; 0 doc tests.
+- `cargo fmt --check` and `cargo clippy --locked -- -D warnings` — passed.
+- `bun test` — **135 passed**, 0 failed; `bun run typecheck` — passed.
+- `bun run test:contract`, `bun run pack:check`, and `bun pm pack --dry-run --ignore-scripts` — passed; package remains 17 files without retired legacy writers.
+- Parent hermetic BATS: installer 12 plus Polybar 10 and i3 RPC consumers 31 — **53 passed**, 0 failed; `bash -n system/session-reconciler/scripts/install.sh` — passed.
+- `git diff --check` passed for the nested correction and parent service paths.
+- No installed daemon, systemd user service, OpenCode session, i3, Kitty, Polybar, restore script, or user database was touched. The two actual-binary daemon tests used isolated temporary paths and terminated only their own child processes.
+
+### Remaining Gate
+
+- [ ] **5.7 / P5 final gitlink:** Run the final nested/parent review, commit this
+  nested correction and OpenSpec evidence, then make one separately staged
+  parent commit containing only the gitlink update. Do not execute manual
+  cutover or rollback as part of that delivery.
