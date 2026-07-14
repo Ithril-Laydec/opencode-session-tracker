@@ -1750,3 +1750,81 @@ behavior. No C6/C7, installed artifact, daemon, or OpenCode action was taken.
 
 - [ ] **C6:** corrected-artifact staging/install gates only. C7 and all live
   restart/OpenCode evidence remain untouched.
+
+## C6: Safe Corrected-Artifact Preparation
+
+**Status:** C6 is complete. The parent installer now has one explicit
+`--prepare-only` mode that builds and atomically installs corrected artifacts,
+proves the installed release is the expected CLI/paging build, and performs only
+the user-manager daemon reload. It does not perform C7 restart/readiness work or
+any OpenCode action.
+
+### Scope Delivered
+
+- `session-reconciler artifact-info` is a side-effect-free CLI command. It
+  reports the package version, exact command set, and the canonical
+  `paging_v1` operations/limits; it neither loads configuration nor creates a
+  runtime path, socket, database, or daemon.
+- `scripts/install.sh --prepare-only` retains destination-local staging,
+  mode-controlled atomic publication, and pre-manager rollback. It verifies the
+  source and installed binaries both emit the exact corrected artifact metadata,
+  compares their SHA-256 digests, then invokes only
+  `systemctl --user daemon-reload` and prints a checksum-bearing
+  `PREPARE_ONLY_COMPLETE` receipt.
+- Prepare-only bypasses the quiescence/import gate deliberately and cannot
+  enable/start either unit or run `oc-restore`. The default no-argument path is
+  unchanged: it remains quiescence-gated, imports before manager actions, then
+  enables/starts its units only after a successful import.
+- The runbook distinguishes safe preparation from the user-directed cutover.
+  C7, Manual Cutover, Rollback, daemon status/readiness, daemon restart, and
+  OpenCode reload remain outside this work unit.
+
+### Files
+
+| File | Action | Purpose |
+|---|---|---|
+| nested `src/main.rs` | Modified | Adds safe artifact metadata derived from the canonical paging capability contract. |
+| nested `tests/main_exit.rs` | Modified | Proves `artifact-info` has exact output and creates no runtime/data state. |
+| parent `system/session-reconciler/scripts/install.sh` | Modified | Adds explicit prepare-only parsing, metadata/checksum gate, and daemon-reload-only branch. |
+| parent `system/session-reconciler/tests/install.bats` | Modified | Adds mocked unquiesced preparation, service-action exclusion, checksum, metadata, and rollback gates. |
+| parent `system/session-reconciler/README.md` | Modified | Documents safe preparation and keeps full cutover quiescence-gated. |
+| `tasks.md`, `apply-progress.md` | Modified | Marks only C6 complete and records strict-TDD evidence. |
+
+### TDD Cycle Evidence
+
+| Task | Test File | Layer | Safety Net | RED | GREEN | TRIANGULATE | REFACTOR |
+|---|---|---|---|---|---|---|---|
+| C6 | nested `tests/main_exit.rs`, parent `system/session-reconciler/tests/install.bats` | Actual-binary integration + hermetic mocked BATS | ✅ `main_exit`: 5/5; installer: 12/12 | ✅ The new `artifact-info` binary test exited nonzero, and both new `--prepare-only` BATS cases failed before implementation. | ✅ `main_exit`: 6/6; installer: 14/14. | ✅ Exact no-runtime CLI/paging metadata; unquiesced atomic install with source/installed checksum equality and only reload; malformed metadata rejection with rollback and zero manager/import actions; existing default quiescence-gate/import-order cases remain green. | ✅ Reused canonical Rust paging capabilities and extracted one installer verification boundary; full Rust/Bun/package/relevant BATS checks remained green. |
+
+### Verification
+
+- Nested Rust: `cargo metadata --locked --no-deps --format-version 1`,
+  `cargo check --locked`, `cargo test --locked --no-fail-fast` — **125 passed**,
+  0 failed; `cargo fmt --check` and `cargo clippy --locked -- -D warnings`
+  passed.
+- Nested Bun/package: `bun test` — **148 passed**, 0 failed; `bun run
+  typecheck`, `bun run test:contract`, `bun run pack:check`, and `bun pm pack
+  --dry-run --ignore-scripts` passed (17 package files).
+- Parent: `bun test` in `ai/opencode-personal` — **13 passed**, 0 failed.
+- Relevant mocked BATS: installer 14, Polybar 10, and i3 RPC consumer 31 —
+  **55 passed**, 0 failed. `bash -n` and `git diff --check` for the changed
+  installer surfaces passed.
+- Every test daemon, socket, service manager, cargo build, and destination path
+  was temporary or mocked. No installed daemon, user service, OpenCode process,
+  desktop script, or user database was touched by the automated verification.
+
+### Commit Boundary
+
+1. Nested `a426c5f` — `feat(reconciler): expose artifact metadata` (51 changed
+   lines, including actual-binary coverage).
+2. Parent `67aff86` — `feat(reconciler): prepare corrected artifacts safely`
+   (130 changed lines, including mocked installer coverage and runbook).
+3. This nested C6 task/progress evidence is a separate documentation-only local
+   commit. The immediately following parent commit must change only the gitlink
+   to that final nested C6 evidence commit.
+
+### Remaining Next Unit
+
+- [ ] **C7:** User-directed daemon-only restart/readiness and paging evidence
+  after a separately approved maintenance action. OpenCode restart/reload,
+  Manual Cutover, and Rollback remain unchecked.
