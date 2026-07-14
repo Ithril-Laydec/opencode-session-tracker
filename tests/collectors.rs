@@ -224,6 +224,91 @@ fn i3_resolution_walks_floating_nodes_for_the_window_location() {
 }
 
 #[test]
+fn i3_resolution_ignores_scratch_workspace_before_numeric_target() {
+    let i3 = FakeI3 {
+        tree: Ok(
+            r#"{"type":"root","nodes":[{"type":"output","name":"__i3","nodes":[{"type":"workspace","name":"__i3_scratch","num":-1,"floating_nodes":[{"type":"floating_con","window":9999999}]},{"type":"workspace","name":"DP-1","num":13,"nodes":[{"type":"con","window":7340123}]}]}]}"#
+                .into(),
+        ),
+    };
+
+    assert_eq!(
+        resolve_window_location(&i3, 7340123),
+        CollectorOutcome::Live(session_reconciler::domain::Location::new(13, "__i3"))
+    );
+}
+
+#[test]
+fn i3_resolution_ignores_scratch_workspace_after_numeric_target_and_does_not_project_it() {
+    let i3 = FakeI3 {
+        tree: Ok(
+            r#"{"type":"root","nodes":[{"type":"output","name":"DP-1","nodes":[{"type":"workspace","num":13,"nodes":[{"type":"con","window":7340123}]},{"type":"workspace","name":"__i3_scratch","num":-1,"floating_nodes":[{"type":"floating_con","window":9999999}]}]}]}"#
+                .into(),
+        ),
+    };
+    let scratch_target = FakeI3 {
+        tree: Ok(
+            r#"{"type":"root","nodes":[{"type":"output","name":"DP-1","nodes":[{"type":"workspace","num":13,"nodes":[{"type":"con","window":7340123}]},{"type":"workspace","name":"__i3_scratch","num":-1,"floating_nodes":[{"type":"floating_con","window":9999999}]}]}]}"#
+                .into(),
+        ),
+    };
+
+    assert_eq!(
+        resolve_window_location(&i3, 7340123),
+        CollectorOutcome::Live(session_reconciler::domain::Location::new(13, "DP-1"))
+    );
+    assert_eq!(
+        resolve_window_location(&scratch_target, 9999999),
+        CollectorOutcome::Absent
+    );
+}
+
+#[test]
+fn i3_resolution_keeps_unrelated_malformed_internal_branches_from_poisoning_target() {
+    let i3 = FakeI3 {
+        tree: Ok(
+            r#"{"type":"root","nodes":[{"type":"output","name":"__i3","nodes":[{"type":"workspace","name":"__i3_scratch","num":"-1","nodes":"internal"},{"type":"workspace","num":13,"nodes":[{"type":"con","window":7340123}]}]}]}"#
+                .into(),
+        ),
+    };
+
+    assert_eq!(
+        resolve_window_location(&i3, 7340123),
+        CollectorOutcome::Live(session_reconciler::domain::Location::new(13, "__i3"))
+    );
+}
+
+#[test]
+fn i3_resolution_does_not_project_a_window_under_a_non_numeric_internal_workspace() {
+    let i3 = FakeI3 {
+        tree: Ok(
+            r#"{"type":"root","nodes":[{"type":"output","name":"DP-1","nodes":[{"type":"workspace","name":"__i3_scratch","num":"__i3_scratch","floating_nodes":[{"type":"floating_con","window":7340123}]}]}]}"#
+                .into(),
+        ),
+    };
+
+    assert_eq!(
+        resolve_window_location(&i3, 7340123),
+        CollectorOutcome::Absent
+    );
+}
+
+#[test]
+fn i3_resolution_fails_closed_when_the_target_branch_is_malformed() {
+    let i3 = FakeI3 {
+        tree: Ok(
+            r#"{"type":"root","nodes":[{"type":"output","name":"DP-1","nodes":[{"type":"workspace","num":13,"nodes":[{"type":"con","window":"7340123"}]}]}]}"#
+                .into(),
+        ),
+    };
+
+    assert_eq!(
+        resolve_window_location(&i3, 7340123),
+        CollectorOutcome::TransientError
+    );
+}
+
+#[test]
 fn i3_resolution_treats_malformed_json_and_command_failure_as_transient() {
     let malformed = FakeI3 {
         tree: Ok("not-json".into()),

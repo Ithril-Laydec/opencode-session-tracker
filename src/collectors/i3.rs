@@ -39,46 +39,69 @@ pub fn resolve_window_location(
         Ok(tree) => tree,
         Err(_) => return CollectorOutcome::TransientError,
     };
-    let mut locations = Vec::new();
-    if collect_locations(&tree, None, None, x11_window, &mut locations).is_err() {
+    let mut result = LocationWalk::default();
+    collect_locations(&tree, None, None, false, x11_window, &mut result);
+    if result.malformed_target {
         return CollectorOutcome::TransientError;
     }
-    match locations.as_slice() {
-        [location] => CollectorOutcome::Live(location.clone()),
+    match (result.target_matches, result.locations.as_slice()) {
+        (1, [location]) => CollectorOutcome::Live(location.clone()),
         _ => CollectorOutcome::Absent,
     }
+}
+
+#[derive(Default)]
+struct LocationWalk {
+    locations: Vec<Location>,
+    target_matches: usize,
+    malformed_target: bool,
 }
 
 fn collect_locations(
     node: &Value,
     monitor: Option<&str>,
     workspace: Option<u32>,
+    malformed_ancestor: bool,
     x11_window: u64,
-    locations: &mut Vec<Location>,
-) -> Result<(), ()> {
-    let object = node.as_object().ok_or(())?;
+    result: &mut LocationWalk,
+) {
+    let Some(object) = node.as_object() else {
+        return;
+    };
     let node_type = object.get("type").and_then(Value::as_str);
-    let monitor = if node_type == Some("output") {
-        Some(object.get("name").and_then(Value::as_str).ok_or(())?)
+    let (monitor, malformed_ancestor) = if node_type == Some("output") {
+        match object.get("name").and_then(Value::as_str) {
+            Some(name) => (Some(name), malformed_ancestor),
+            None => (monitor, true),
+        }
     } else {
-        monitor
+        (monitor, malformed_ancestor)
     };
-    let workspace = if node_type == Some("workspace") {
-        object
-            .get("num")
-            .and_then(Value::as_u64)
-            .and_then(|number| u32::try_from(number).ok())
+    let (workspace, malformed_ancestor) = if node_type == Some("workspace") {
+        match object.get("num") {
+            Some(value) if value.as_i64().is_some_and(|number| number < 0) => {
+                (None, malformed_ancestor)
+            }
+            Some(value) => match value.as_u64().and_then(|number| u32::try_from(number).ok()) {
+                Some(number) => (Some(number), malformed_ancestor),
+                None => (None, malformed_ancestor),
+            },
+            None => (None, malformed_ancestor),
+        }
     } else {
-        workspace
+        (workspace, malformed_ancestor)
     };
-    if node_type == Some("workspace") && workspace.is_none() {
-        return Err(());
-    }
     if let Some(window) = object.get("window") {
         if !window.is_null() {
-            let window = window.as_u64().ok_or(())?;
-            if window == x11_window {
-                locations.push(Location::new(workspace.ok_or(())?, monitor.ok_or(())?));
+            let is_target = window.as_u64() == Some(x11_window)
+                || window.as_str().and_then(|value| value.parse::<u64>().ok()) == Some(x11_window);
+            if is_target {
+                result.target_matches += 1;
+                if window.as_u64().is_none() || malformed_ancestor {
+                    result.malformed_target = true;
+                } else if let (Some(workspace), Some(monitor)) = (workspace, monitor) {
+                    result.locations.push(Location::new(workspace, monitor));
+                }
             }
         }
     }
@@ -86,9 +109,18 @@ fn collect_locations(
         let Some(children) = object.get(children) else {
             continue;
         };
-        for child in children.as_array().ok_or(())? {
-            collect_locations(child, monitor, workspace, x11_window, locations)?;
+        let Some(children) = children.as_array() else {
+            continue;
+        };
+        for child in children {
+            collect_locations(
+                child,
+                monitor,
+                workspace,
+                malformed_ancestor,
+                x11_window,
+                result,
+            );
         }
     }
-    Ok(())
 }

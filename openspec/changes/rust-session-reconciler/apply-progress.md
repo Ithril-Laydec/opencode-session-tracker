@@ -2066,3 +2066,56 @@ environment import, or live desktop action was performed.
   running daemon was not restarted.
 - Gentle parent autodiscovery remains outside this nested change and C7 remains
   pending its separately approved OpenCode/publisher/UI stage.
+
+## C7 Corrective: Nested-Only i3 Tree Liveness Classification
+
+**Status:** Nested collector correction is complete and **C7 remains unchecked**.
+This batch changes no live action, parent source, installed artifact, daemon
+state, or OpenCode state. The parent gitlink remains pending until after the
+requested release preparation.
+
+### Scope Delivered
+
+- i3 tree traversal now treats negative and non-numeric workspace numbers as
+  non-projectable internal/scratch branches instead of returning a global
+  transient error. A target below such a workspace is `Absent`, while a target
+  in an unrelated numeric workspace resolves to its exact workspace/output.
+- Traversal continues safely through `nodes` and `floating_nodes`, including
+  internal output/workspace fixtures. Malformed unrelated branches no longer
+  poison a valid target; malformed data on the target branch remains
+  fail-closed as `TransientError`.
+- Duplicate target-window matches retain the existing fail-closed `Absent`
+  behavior, including a valid match combined with an internal non-projectable
+  match.
+
+### Files
+
+| File | Action | Purpose |
+|---|---|---|
+| `src/collectors/i3.rs` | Modified | Classifies projectable, non-projectable, and target-branch-malformed traversal results without global poisoning. |
+| `tests/collectors.rs` | Modified | Adds scratch-before/after, floating, internal/malformed-unrelated, non-numeric-target, malformed-target, and preservation regressions. |
+| `openspec/changes/rust-session-reconciler/apply-progress.md` | Modified | Records cumulative C7 correction evidence; C7 remains unchecked. |
+
+### Strict TDD Cycle Evidence
+
+| Corrective scope | Test File | Layer | RED | GREEN | REFACTOR |
+|---|---|---|---|---|---|
+| Nested-only i3 liveness classification | `tests/collectors.rs` | Rust integration with real-shaped i3 JSON fixtures | ✅ New scratch/internal cases first failed with global `TransientError` from the old recursive collector. | ✅ Scratch-before/after numeric targets, floating nodes, non-projectable scratch target, unrelated malformed branch, malformed target branch, and duplicate behavior pass. | ✅ Replaced global recursive `Result` poisoning with an outcome accumulator that counts target matches and carries malformed-target state; formatting, Clippy, and the full suite remain green. |
+
+### Verification
+
+- `cargo fmt --check` — passed.
+- `cargo clippy --locked -- -D warnings` — passed.
+- `cargo test --locked --no-fail-fast` — **126 passed**, 0 failed; 0 doc tests.
+- `bun test` — **151 passed**, 0 failed; `bun run typecheck` — passed.
+- `bun run test:contract` — **6 passed**; `bun run pack:check` and
+  `bun pm pack --dry-run --ignore-scripts` — passed with the 17-file package.
+- No daemon, systemd action, installed artifact, parent source, OpenCode,
+  i3, Kitty, Polybar, restore, workspace, or live socket action was run.
+
+### Remaining Work
+
+- [ ] **C7 remains unchecked:** only the requested release build,
+  `install.sh --prepare-only`, and parent gitlink-only update remain for this
+  safe preparation batch; daemon/OpenCode live verification remains separately
+  user-directed.
