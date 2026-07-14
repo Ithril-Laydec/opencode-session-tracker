@@ -1,24 +1,87 @@
-use std::process::ExitCode;
+use std::{
+    process::ExitCode,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use session_reconciler::{
-    config::{Config, ConfigError},
+    config::{Config, ConfigError, ImportConfig},
+    import::{import_cutover_backfill_from_paths, ImportError, SystemBackoffSleeper},
     service::{run_daemon, ServiceError},
+    store::{Store, StoreError},
 };
+
+const USAGE: &str = "Usage: session-reconciler <daemon|import|help>";
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    exit_code_for(run_from_environment().await)
+    match command_from_environment() {
+        Ok(Command::Help) => {
+            println!("{USAGE}");
+            ExitCode::SUCCESS
+        }
+        Ok(Command::Daemon) => exit_code_for(run_daemon_from_environment().await),
+        Ok(Command::Import) => exit_code_for(run_import_from_environment()),
+        Err(error) => {
+            eprintln!("session-reconciler: {error}\n{USAGE}");
+            ExitCode::from(64)
+        }
+    }
 }
 
-async fn run_from_environment() -> Result<(), StartupError> {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Command {
+    Daemon,
+    Import,
+    Help,
+}
+
+fn command_from_environment() -> Result<Command, String> {
+    let arguments = std::env::args().skip(1).collect::<Vec<_>>();
+    match arguments.as_slice() {
+        [command] if command == "daemon" => Ok(Command::Daemon),
+        [command] if command == "import" => Ok(Command::Import),
+        [command] if matches!(command.as_str(), "--help" | "-h" | "help") => Ok(Command::Help),
+        [] => Err("missing command".into()),
+        [command] => Err(format!("unknown command: {command}")),
+        _ => Err("exactly one command is required".into()),
+    }
+}
+
+async fn run_daemon_from_environment() -> Result<(), StartupError> {
     let config = Config::from_environment().map_err(StartupError::Configuration)?;
     run_daemon(config).await.map_err(StartupError::Daemon)
+}
+
+fn run_import_from_environment() -> Result<(), StartupError> {
+    let config = ImportConfig::from_environment().map_err(StartupError::Configuration)?;
+    if let Some(parent) = config.data_path.parent() {
+        std::fs::create_dir_all(parent).map_err(StartupError::ImportIo)?;
+    }
+    let now_unix_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .try_into()
+        .unwrap_or(i64::MAX);
+    let mut store = Store::open(&config.data_path, now_unix_ms).map_err(StartupError::Store)?;
+    import_cutover_backfill_from_paths(
+        &mut store,
+        &config.legacy_data_path,
+        &config.opencode_data_path,
+        &mut SystemBackoffSleeper,
+        now_unix_ms,
+    )
+    .map_err(StartupError::Import)?;
+    Ok(())
 }
 
 #[derive(Debug)]
 enum StartupError {
     Configuration(ConfigError),
     Daemon(ServiceError),
+    Import(ImportError),
+    ImportIo(std::io::Error),
+    Store(StoreError),
 }
 
 fn exit_code_for(result: Result<(), StartupError>) -> ExitCode {
@@ -30,6 +93,18 @@ fn exit_code_for(result: Result<(), StartupError>) -> ExitCode {
         }
         Err(StartupError::Daemon(error)) => {
             eprintln!("session-reconciler stopped: {error:?}");
+            ExitCode::FAILURE
+        }
+        Err(StartupError::Import(error)) => {
+            eprintln!("session-reconciler import failed: {error:?}");
+            ExitCode::FAILURE
+        }
+        Err(StartupError::ImportIo(error)) => {
+            eprintln!("session-reconciler import failed: {error}");
+            ExitCode::FAILURE
+        }
+        Err(StartupError::Store(error)) => {
+            eprintln!("session-reconciler import failed: {error:?}");
             ExitCode::FAILURE
         }
     }

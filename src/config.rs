@@ -18,6 +18,13 @@ pub struct Config {
     pub schedule: Schedule,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ImportConfig {
+    pub data_path: PathBuf,
+    pub legacy_data_path: PathBuf,
+    pub opencode_data_path: PathBuf,
+}
+
 impl Config {
     pub fn for_xdg(runtime_root: &Path, data_root: &Path) -> Self {
         let runtime_dir = runtime_root.join("opencode-session-reconciler");
@@ -43,18 +50,7 @@ impl Config {
                     .map(|root| root.join("opencode-session-reconciler"))
             })
             .ok_or(ConfigError::MissingRuntimeDirectory)?;
-        let data_path = std::env::var_os("SESSION_RECONCILER_DATA_PATH")
-            .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("XDG_DATA_HOME")
-                    .map(PathBuf::from)
-                    .or_else(|| {
-                        std::env::var_os("HOME")
-                            .map(|home| PathBuf::from(home).join(".local/share"))
-                    })
-                    .map(|root| root.join("opencode/session-reconciler.db"))
-            })
-            .ok_or(ConfigError::MissingDataDirectory)?;
+        let data_path = reconciler_data_path()?;
         Ok(Self {
             snapshot_path: runtime_dir.join("polybar-snapshot.json"),
             runtime_dir,
@@ -67,6 +63,49 @@ impl Config {
             },
         })
     }
+}
+
+impl ImportConfig {
+    pub fn from_environment() -> Result<Self, ConfigError> {
+        Ok(Self {
+            data_path: path_from_environment_or_data_root(
+                "SESSION_RECONCILER_DATA_PATH",
+                "opencode/session-reconciler.db",
+            )?,
+            legacy_data_path: path_from_environment_or_data_root(
+                "SESSION_RECONCILER_LEGACY_DATA_PATH",
+                "opencode/session-tracker.db",
+            )?,
+            opencode_data_path: path_from_environment_or_data_root(
+                "SESSION_RECONCILER_OPENCODE_DATA_PATH",
+                "opencode/opencode.db",
+            )?,
+        })
+    }
+}
+
+fn path_from_environment_or_data_root(
+    variable: &str,
+    default_relative_path: &str,
+) -> Result<PathBuf, ConfigError> {
+    std::env::var_os(variable)
+        .map(PathBuf::from)
+        .map(Ok)
+        .unwrap_or_else(|| data_root().map(|root| root.join(default_relative_path)))
+}
+
+fn reconciler_data_path() -> Result<PathBuf, ConfigError> {
+    std::env::var_os("SESSION_RECONCILER_DATA_PATH")
+        .map(PathBuf::from)
+        .map(Ok)
+        .unwrap_or_else(|| data_root().map(|root| root.join("opencode/session-reconciler.db")))
+}
+
+fn data_root() -> Result<PathBuf, ConfigError> {
+    std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
+        .ok_or(ConfigError::MissingDataDirectory)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
