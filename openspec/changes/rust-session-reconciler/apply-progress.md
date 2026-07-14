@@ -1828,3 +1828,111 @@ any OpenCode action.
 - [ ] **C7:** User-directed daemon-only restart/readiness and paging evidence
   after a separately approved maintenance action. OpenCode restart/reload,
   Manual Cutover, and Rollback remain unchecked.
+
+## C7: Approved Daemon-Only Live Stage
+
+**Status:** The approved daemon-only stage passed. **C7 remains unchecked**:
+the separately approved OpenCode restart plus publisher and parent-UI recovery
+verification has not occurred. Manual Cutover and Rollback remain unchecked.
+
+### Scope and Safety Boundary
+
+- The only lifecycle action was exactly
+  `systemctl --user restart session-reconciler.service`.
+- No OpenCode, Polybar, i3, Kitty, or `oc-restore` process was stopped,
+  restarted, reloaded, or signalled.
+- All subsequent probes were read-only `status`/paged RPC requests, a
+  non-interactive `sessions-track --list --all` read, filesystem metadata
+  reads, and read-only SQLite integrity/count queries. No session content was
+  recorded in this artifact.
+
+### Pre-Restart Record
+
+Captured at `2026-07-14T15:00:52.877006+02:00`:
+
+- Daemon: PID `1571061`, start ticks `7736899`, executable inode
+  `259:2:23335070`, mapped to the expected prior `(deleted)` binary after the
+  C6 atomic replacement.
+- Prepared installed binary: inode `259:2:23335122`, SHA-256
+  `1b12a40fd7bb95ac904188919400672882cdc16cb7a070382fd988af3e2330e7`.
+- Status/snapshot generation was
+  `714067cd-d7eb-4d31-a8f1-2c80aa4ad22a`, revision `1`; the snapshot was
+  schema `1` with zero slots.
+- Database: `PRAGMA integrity_check=ok`, projection revision `1`,
+  `schema_migration=2`, `intent_session=8612`, `binding=0`,
+  `semantic_item=0`, `import_marker=1`, `import_source=2`, and the sole marker
+  was `cutover-backfill-v2`.
+- The daemon held zero legacy `session-tracker.db` descriptors and three new
+  `session-reconciler.db` descriptors. The five pre-existing OpenCode PIDs and
+  start ticks were recorded for comparison.
+
+### Live Readiness and Artifact Evidence
+
+- Bounded status readiness succeeded on attempt `1` in `15 ms`: new PID
+  `1857679`, start ticks `7935215`, status/snapshot generation
+  `97f82dc5-37b3-4666-b085-af6a2fd43161`, revision `1`.
+- The new daemon executable is `/home/ithril/.local/bin/session-reconciler`,
+  not deleted, and maps to the installed inode `259:2:23335122`; its SHA-256
+  exactly matches the C6 prepared checksum above.
+- `session-reconciler artifact-info` exited `0` with no stderr and exactly six
+  contract lines: version `0.1.0`; CLI
+  `daemon,import,help,artifact-info`; operations
+  `list_page,match_prefix_page,list_priority_page,restore_candidates_page,active_kitty_targets_page`;
+  default limit `100`; maximum limit `250`; reply limit `65536`.
+- The production status RPC reported that same exact `paging_v1` object. The
+  fresh schema-v1 snapshot carried the same new generation and revision, had
+  zero slots, and was `20 ms` old at validation.
+- The user unit stayed `active/running` with `ExecMainStatus=0`. Its
+  pre-restart `NRestarts=8` was reset to `0` by the explicit manual restart;
+  it was `0` both immediately after readiness and after all probes, so no
+  recovery restart occurred. The post-restart journal interval had four
+  entries and zero matches for fatal, panic, failed-result, main-process-exit,
+  or daemon-stopped errors.
+
+### Paging, CLI, and Disconnect Evidence
+
+All page requests used the production Unix socket, limit `250`, advancing
+cursors, and count-only summaries:
+
+| Operation | Pages | Items / advertised total | Largest reply bytes |
+|---|---:|---:|---:|
+| `list_page` | 17 | 3485 / 3485 | 65536 |
+| `match_prefix_page` | 1 | 1 / 1 | 399 |
+| `list_priority_page` | 1 | 0 / 0 | 134 |
+| `restore_candidates_page` | 1 | 0 / 0 | 134 |
+| `active_kitty_targets_page` | 1 | 0 / 0 | 134 |
+
+- Production `/home/ithril/.local/bin/sessions-track --list --all` exited `0`
+  with zero stderr. Its output was captured privately, not displayed; stripping
+  ANSI and counting rendered status rows produced `3485`, equal to the
+  completed paged-RPC total across `17` pages. It contained no protocol-limit
+  or `response-too-large` diagnostic. This proves the former 65,536-byte
+  one-shot-list failure is absent without exposing session data.
+- A harmless `status` client used a `1 ms` timeout and closed without reading
+  its reply. The same daemon PID remained active and a following status reply
+  was valid (`559` bytes), proving an aborted/short client cannot kill the
+  daemon.
+
+### Database and OpenCode Preservation Evidence
+
+- Post-restart database integrity, revision, all six table counts, marker
+  name/count, and import-source count exactly matched the pre-restart record.
+  The daemon still held zero legacy database descriptors and three new-database
+  descriptors.
+- OpenCode PIDs `163500`, `1415782`, `1571229`, `1595652`, and `1726941`
+  retained their original start ticks (`6769254`, `7617284`, `7736978`,
+  `7762457`, and `7863549` respectively). There were no missing,
+  start-time-changed, or new OpenCode PIDs in the comparison.
+
+### TDD Cycle Evidence
+
+| Task | Test File | Layer | Safety Net | RED | GREEN | TRIANGULATE | REFACTOR |
+|---|---|---|---|---|---|---|---|
+| C7 daemon-only live stage | `tests/{ipc,service,main_exit}.rs` | Hermetic Rust integration plus explicitly approved production read-only validation | ✅ `cargo test --locked --test service --test ipc --test main_exit`: 40/40 before the live action | ✅ Existing RED coverage retained for fresh generation/snapshot, reply-size boundary, client disconnect, and foreground/readiness contracts; this live-only stage added no production code | ✅ 40/40 green; bounded production readiness, exact artifact/status contract, all five paged operations, CLI traversal, and disconnect survival passed | ✅ Temp-socket disconnect/deadline cases plus five independent production page operations and the paged CLI exercised different paths | ➖ No source refactor; documentation-only evidence after the approved live action |
+
+### Remaining Work
+
+- [ ] **C7 remains pending:** obtain separate explicit approval before restarting
+  OpenCode, then verify publisher recovery and the parent priority-manager/UI
+  consumer. Do not update the parent gitlink until that full C7 work is
+  complete.
