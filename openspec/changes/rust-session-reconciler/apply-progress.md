@@ -1516,3 +1516,46 @@ available; C4/C5 consumers remain untouched.
 ### Remaining Next Unit
 
 - [ ] **C4:** Nested typed client-side page aggregation/package work only. C5–C7, Manual Cutover, and Rollback remain untouched.
+
+## C3 Gate Correction: Universal Reply Bound and Complete Collection Coverage
+
+**Status:** All C3 gate blockers are corrected. C4, parent consumers, installed
+artifacts, and live actions remain untouched.
+
+### Scope Delivered
+
+- The IPC-wide reply bound now re-checks a safe `response-too-large` fallback
+  with an empty request ID rather than retaining untrusted request data. A
+  deterministic minimal reply is retained as the final, independently bounded
+  fallback, so every reply—including an error for a maliciously oversized
+  request ID—fits the newline-inclusive 65,536-byte frame.
+- The temporary Unix-socket matrix now gives each of `list_page`,
+  `match_prefix_page`, `list_priority_page`, `restore_candidates_page`, and
+  `active_kitty_targets_page` 8,612 applicable rows. It mutates that operation's
+  own SQL eligibility predicate after page one, then proves every cursor page
+  retains the original total and contains every initial row exactly once.
+- Direct `PageRegistry` coverage allocates four live ~7 MiB typed snapshots,
+  proves the fifth is rejected at the 32 MiB cumulative budget without evicting
+  live cursors, then proves a small admitted snapshot deterministically evicts
+  only the oldest cursor.
+
+### TDD Cycle Evidence
+
+| Corrective scope | Test File | Layer | Safety Net | RED | GREEN | TRIANGULATE | REFACTOR |
+|---|---|---|---|---|---|---|---|
+| Bounded fallback | `src/ipc.rs` | Rust unit | ✅ `cargo test --locked --test paging`: 5/5 | ✅ Missing `tiny_reply` test symbol failed first; the prior gate independently reproduced the oversized-ID fallback. | ✅ Exact boundary, 131,072-byte malicious ID, and tiny fallback tests pass. | ✅ Checks preserved exact frame, safe fallback replacement, and final fallback independently. | ✅ Centralized reply fitting and removed untrusted request IDs from fallbacks. |
+| Collection/budget gate | `tests/paging.rs` | Actual temporary Unix sockets + direct registry | ✅ C3 suite 5/5 before expansion | Coverage test first exceeded its former 3-second read budget under the five 8,612-row fixtures; serial socket isolation exposed the intended complete traversal. | ✅ Seven paging tests and the full Rust suite pass. | ✅ Five independent eligibility mutations, stable totals/filters, no duplicate/omitted IDs, 32 MiB rejection, surviving cursors, and deterministic eviction. | ✅ Serialized the two high-volume socket tests and used an isolated long test read bound; production IPC/store behavior is unchanged. |
+
+### Verification
+
+- `cargo test --locked --test paging` — **7 passed**, 0 failed.
+- `cargo check --locked` and `cargo test --locked` — **122 passed**, 0 failed; 0 doc tests.
+- `cargo fmt --check` and `cargo clippy --locked -- -D warnings` — passed.
+- No installed daemon, restart, systemd action, parent artifact, OpenCode process,
+  or live socket was touched; all socket/database activity used temporary test
+  paths only.
+
+### Corrective Commit Boundary
+
+1. `1466d4a` — `fix(reconciler): bound fallback replies` (90 changed lines).
+2. `b1345a8` — `test(reconciler): cover paging gate boundaries` (377 changed lines).
