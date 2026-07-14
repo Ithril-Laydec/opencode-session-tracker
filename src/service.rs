@@ -19,7 +19,7 @@ use tokio::{
 };
 
 use crate::{
-    actor::{Actor, ActorError, Command, InventoryRequest, Timestamp},
+    actor::{Actor, ActorError, Command, InventoryRequest, RuntimeMetrics, Timestamp},
     collectors::{
         proc::{AdapterError, LinuxProc},
         CollectorOutcome, CommandRunner, LivenessCollector,
@@ -34,6 +34,103 @@ use crate::{
 pub const ACTOR_QUEUE_CAPACITY: usize = 1_024;
 const INVENTORY_BRIDGE_CAPACITY: usize = 128;
 const RPC_RESPONSE_DEADLINE: Duration = Duration::from_secs(2);
+const SNAPSHOT_RETRY_SECONDS: [u64; 3] = [1, 2, 5];
+const SNAPSHOT_RETRY_SUSTAINED_SECONDS: u64 = 60;
+
+pub trait SnapshotWriter {
+    fn write(&mut self, path: &Path, snapshot: &crate::snapshot::Snapshot) -> io::Result<()>;
+}
+
+pub struct AtomicSnapshotWriter;
+
+impl SnapshotWriter for AtomicSnapshotWriter {
+    fn write(&mut self, path: &Path, snapshot: &crate::snapshot::Snapshot) -> io::Result<()> {
+        write_atomic(path, snapshot)
+    }
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SnapshotRetryState {
+    consecutive_failures: u64,
+    next_attempt_at: Option<u64>,
+}
+
+impl SnapshotRetryState {
+    pub fn should_attempt(&self, now: u64) -> bool {
+        self.next_attempt_at.is_none_or(|next| now >= next)
+    }
+
+    pub fn record_failure(&mut self, now: u64) {
+        let delay = SNAPSHOT_RETRY_SECONDS
+            .get(self.consecutive_failures as usize)
+            .copied()
+            .unwrap_or(SNAPSHOT_RETRY_SUSTAINED_SECONDS);
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        self.next_attempt_at = Some(now.saturating_add(delay));
+    }
+
+    pub fn record_success(&mut self) {
+        self.consecutive_failures = 0;
+        self.next_attempt_at = None;
+    }
+
+    pub fn next_attempt_at(&self) -> Option<u64> {
+        self.next_attempt_at
+    }
+}
+
+pub struct SnapshotPublisher<W> {
+    writer: W,
+    metrics: RuntimeMetrics,
+    retry: SnapshotRetryState,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SnapshotPublishOutcome {
+    Published,
+    Deferred,
+    Failed,
+}
+
+impl<W> SnapshotPublisher<W>
+where
+    W: SnapshotWriter,
+{
+    pub fn new(writer: W, metrics: RuntimeMetrics) -> Self {
+        Self {
+            writer,
+            metrics,
+            retry: SnapshotRetryState::default(),
+        }
+    }
+
+    pub fn publish(
+        &mut self,
+        path: &Path,
+        snapshot: &crate::snapshot::Snapshot,
+        now: u64,
+    ) -> SnapshotPublishOutcome {
+        if !self.retry.should_attempt(now) {
+            return SnapshotPublishOutcome::Deferred;
+        }
+        match self.writer.write(path, snapshot) {
+            Ok(()) => {
+                self.retry.record_success();
+                self.metrics.record_snapshot_success();
+                SnapshotPublishOutcome::Published
+            }
+            Err(_) => {
+                self.retry.record_failure(now);
+                self.metrics.record_snapshot_failure();
+                SnapshotPublishOutcome::Failed
+            }
+        }
+    }
+
+    pub fn retry_state(&self) -> &SnapshotRetryState {
+        &self.retry
+    }
+}
 
 #[derive(Clone)]
 pub struct CommandSender {
@@ -317,7 +414,8 @@ where
         shutdown,
     )
     .await?;
-    write_snapshot(&mut actor, snapshot_path, clock.now())
+    let mut snapshots = SnapshotPublisher::new(AtomicSnapshotWriter, actor.metrics());
+    write_snapshot(&mut actor, &mut snapshots, snapshot_path, clock.now())
 }
 
 async fn run_until_shutdown_with_liveness<C, L, R, F>(
@@ -336,6 +434,7 @@ where
     F: Future<Output = ()>,
 {
     let mut schedule = ReconciliationSchedule::new();
+    let mut snapshots = SnapshotPublisher::new(AtomicSnapshotWriter, actor.metrics());
     let initial = clock.now();
     reconcile_due(
         &mut actor,
@@ -345,7 +444,7 @@ where
         initial,
     )
     .await?;
-    write_snapshot(&mut actor, snapshot_path, initial)?;
+    write_snapshot(&mut actor, &mut snapshots, snapshot_path, initial)?;
 
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -356,9 +455,9 @@ where
             command = receiver.recv() => match command {
                 Some(command) => {
                     let now = clock.now();
-                    actor.handle(command, now)?;
+                    actor.handle(command, now).map_err(ServiceError::Actor)?;
                     inventory.synchronize(actor.inventory_requests());
-                    write_snapshot(&mut actor, snapshot_path, now)?;
+                    write_snapshot(&mut actor, &mut snapshots, snapshot_path, now)?;
                 }
                 None => break,
             },
@@ -366,7 +465,7 @@ where
                 let now = clock.now();
                 let due = schedule.due(now.monotonic_seconds);
                 reconcile_due(&mut actor, liveness.clone(), &inventory, due, now).await?;
-                write_snapshot(&mut actor, snapshot_path, now)?;
+                write_snapshot(&mut actor, &mut snapshots, snapshot_path, now)?;
             },
         }
     }
@@ -388,10 +487,14 @@ where
         reconcile_liveness(actor, liveness, now).await?;
     }
     if due.inventory {
-        actor.handle(Command::InventoryDue, now)?;
+        actor
+            .handle(Command::InventoryDue, now)
+            .map_err(ServiceError::Actor)?;
         inventory.request(actor.inventory_requests());
     }
-    actor.handle(Command::Tick, now)?;
+    actor
+        .handle(Command::Tick, now)
+        .map_err(ServiceError::Actor)?;
     inventory.synchronize(actor.inventory_requests());
     Ok(())
 }
@@ -417,7 +520,9 @@ where
     .await
     .map_err(ServiceError::Task)?;
     for (binding, outcome) in reports {
-        actor.handle(Command::Liveness { binding, outcome }, now)?;
+        actor
+            .handle(Command::Liveness { binding, outcome }, now)
+            .map_err(ServiceError::Actor)?;
     }
     Ok(())
 }
@@ -439,19 +544,29 @@ where
     F: Future<Output = ()>,
 {
     if let Some(parent) = config.data_path.parent() {
-        std::fs::create_dir_all(parent)?;
+        std::fs::create_dir_all(parent).map_err(ServiceError::Startup)?;
     }
     let clock = SystemClock::new();
-    let actor = Actor::restore(
-        Store::open(&config.data_path, clock.now().unix_ms)?,
+    let metrics = RuntimeMetrics::default();
+    let actor = Actor::restore_with_metrics(
+        Store::open(&config.data_path, clock.now().unix_ms).map_err(ServiceError::Store)?,
         fresh_generation(),
-    )?;
+        metrics.clone(),
+    )
+    .map_err(ServiceError::Actor)?;
     let (sender, receiver) = command_channel();
-    let ipc = IpcServer::bind(IpcConfig::for_runtime(&config.runtime_dir))?;
-    ipc.set_nonblocking(true)?;
+    let ipc = IpcServer::bind(IpcConfig::for_runtime(&config.runtime_dir))
+        .map_err(ServiceError::Listener)?;
+    ipc.set_nonblocking(true).map_err(ServiceError::Listener)?;
     let running = Arc::new(AtomicBool::new(true));
     let (inventory, inventory_bridge) = managed_inventory_bridge();
-    let bridge = spawn_publisher_bridge(ipc, sender, inventory_bridge, Arc::clone(&running));
+    let bridge = spawn_publisher_bridge(
+        ipc,
+        sender,
+        inventory_bridge,
+        Arc::clone(&running),
+        metrics.clone(),
+    );
     let result = run_until_shutdown_with_liveness(
         actor,
         receiver,
@@ -465,7 +580,13 @@ where
     match result {
         Ok(mut actor) => {
             finish_bridge(running, bridge)?;
-            write_snapshot(&mut actor, &config.snapshot_path, clock.now())
+            let mut snapshots = SnapshotPublisher::new(AtomicSnapshotWriter, metrics);
+            write_snapshot(
+                &mut actor,
+                &mut snapshots,
+                &config.snapshot_path,
+                clock.now(),
+            )
         }
         Err(error) => {
             finish_bridge(running, bridge)?;
@@ -476,8 +597,10 @@ where
 
 #[cfg(unix)]
 pub async fn run_daemon(config: Config) -> Result<(), ServiceError> {
-    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .map_err(ServiceError::Signal)?;
+    let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+        .map_err(ServiceError::Signal)?;
     run_daemon_until_shutdown(config, async move {
         tokio::select! {
             _ = terminate.recv() => {},
@@ -497,6 +620,7 @@ fn spawn_publisher_bridge(
     sender: CommandSender,
     mut inventory: ManagedInventoryBridge,
     running: Arc<AtomicBool>,
+    metrics: RuntimeMetrics,
 ) -> thread::JoinHandle<io::Result<IpcServer>> {
     thread::spawn(move || {
         let mut publishers = PublisherGate::default();
@@ -520,7 +644,9 @@ fn spawn_publisher_bridge(
                 },
                 |request| dispatch_rpc(&sender, request),
             ) {
-                Ok(()) => {}
+                Ok(()) => {
+                    metrics.record_ipc_reply_failures(ipc.take_recoverable_reply_failures());
+                }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     thread::sleep(Duration::from_millis(5));
                 }
@@ -562,27 +688,34 @@ fn finish_bridge(
     running.store(false, Ordering::Release);
     let ipc = bridge
         .join()
-        .map_err(|_| ServiceError::Ipc(io::Error::other("publisher bridge panicked")))??;
-    ipc.remove_socket()?;
+        .map_err(|_| ServiceError::Bridge(io::Error::other("publisher bridge panicked")))?
+        .map_err(ServiceError::Bridge)?;
+    ipc.remove_socket().map_err(ServiceError::Listener)?;
     Ok(())
 }
 
-fn write_snapshot(
+fn write_snapshot<W>(
     actor: &mut Actor,
+    publisher: &mut SnapshotPublisher<W>,
     snapshot_path: &Path,
     now: Timestamp,
-) -> Result<(), ServiceError> {
-    let snapshot = actor.projection(now)?;
-    write_atomic(snapshot_path, &snapshot)?;
+) -> Result<(), ServiceError>
+where
+    W: SnapshotWriter,
+{
+    let snapshot = actor.projection(now).map_err(ServiceError::Projection)?;
+    let _ = publisher.publish(snapshot_path, &snapshot, now.monotonic_seconds);
     Ok(())
 }
 
 #[derive(Debug)]
 pub enum ServiceError {
+    Startup(std::io::Error),
     Actor(ActorError),
-    Snapshot(std::io::Error),
+    Projection(ActorError),
     Store(StoreError),
-    Ipc(std::io::Error),
+    Listener(std::io::Error),
+    Bridge(std::io::Error),
     Signal(std::io::Error),
     Task(tokio::task::JoinError),
 }
@@ -590,12 +723,6 @@ pub enum ServiceError {
 impl From<ActorError> for ServiceError {
     fn from(error: ActorError) -> Self {
         Self::Actor(error)
-    }
-}
-
-impl From<std::io::Error> for ServiceError {
-    fn from(error: std::io::Error) -> Self {
-        Self::Snapshot(error)
     }
 }
 

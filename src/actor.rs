@@ -1,4 +1,11 @@
-use std::{collections::BTreeMap, sync::mpsc::Sender};
+use std::{
+    collections::BTreeMap,
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc::Sender,
+        Arc,
+    },
+};
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -19,6 +26,51 @@ use crate::{
 pub struct Timestamp {
     pub monotonic_seconds: u64,
     pub unix_ms: i64,
+}
+
+#[derive(Clone, Default)]
+pub struct RuntimeMetrics {
+    inner: Arc<RuntimeMetricsInner>,
+}
+
+#[derive(Default)]
+struct RuntimeMetricsInner {
+    ipc_reply_failures: AtomicU64,
+    snapshot_failures: AtomicU64,
+    snapshot_retry_pending: AtomicBool,
+}
+
+impl RuntimeMetrics {
+    pub fn record_ipc_reply_failures(&self, failures: u64) {
+        self.inner
+            .ipc_reply_failures
+            .fetch_add(failures, Ordering::Relaxed);
+    }
+
+    pub fn record_snapshot_failure(&self) {
+        self.inner.snapshot_failures.fetch_add(1, Ordering::Relaxed);
+        self.inner
+            .snapshot_retry_pending
+            .store(true, Ordering::Relaxed);
+    }
+
+    pub fn record_snapshot_success(&self) {
+        self.inner
+            .snapshot_retry_pending
+            .store(false, Ordering::Relaxed);
+    }
+
+    pub fn ipc_reply_failures(&self) -> u64 {
+        self.inner.ipc_reply_failures.load(Ordering::Relaxed)
+    }
+
+    pub fn snapshot_failures(&self) -> u64 {
+        self.inner.snapshot_failures.load(Ordering::Relaxed)
+    }
+
+    pub fn snapshot_retry_pending(&self) -> bool {
+        self.inner.snapshot_retry_pending.load(Ordering::Relaxed)
+    }
 }
 
 pub enum Command {
@@ -63,6 +115,7 @@ pub struct Actor {
     pending: Vec<PendingAssociation>,
     active_sources: Vec<InventoryRequest>,
     inventory_due: Vec<InventoryRequest>,
+    metrics: RuntimeMetrics,
 }
 
 #[derive(Clone)]
@@ -75,6 +128,14 @@ struct PendingAssociation {
 
 impl Actor {
     pub fn new(store: Store, daemon_generation: impl Into<String>) -> Self {
+        Self::new_with_metrics(store, daemon_generation, RuntimeMetrics::default())
+    }
+
+    pub fn new_with_metrics(
+        store: Store,
+        daemon_generation: impl Into<String>,
+        metrics: RuntimeMetrics,
+    ) -> Self {
         Self {
             store,
             reducer: DomainReducer::default(),
@@ -83,10 +144,19 @@ impl Actor {
             pending: Vec::new(),
             active_sources: Vec::new(),
             inventory_due: Vec::new(),
+            metrics,
         }
     }
 
     pub fn restore(store: Store, daemon_generation: impl Into<String>) -> Result<Self, ActorError> {
+        Self::restore_with_metrics(store, daemon_generation, RuntimeMetrics::default())
+    }
+
+    pub fn restore_with_metrics(
+        store: Store,
+        daemon_generation: impl Into<String>,
+        metrics: RuntimeMetrics,
+    ) -> Result<Self, ActorError> {
         let pending = store
             .active_associations()?
             .into_iter()
@@ -105,6 +175,7 @@ impl Actor {
             pending,
             active_sources: Vec::new(),
             inventory_due: Vec::new(),
+            metrics,
         })
     }
 
@@ -278,7 +349,9 @@ impl Actor {
                 rejected_messages: 0,
                 inventory_failures: 0,
                 collector_failures: 0,
-                snapshot_failures: 0,
+                ipc_reply_failures: self.metrics.ipc_reply_failures(),
+                snapshot_failures: self.metrics.snapshot_failures(),
+                snapshot_retry_pending: self.metrics.snapshot_retry_pending(),
             }),
         }
     }
@@ -288,6 +361,10 @@ impl Actor {
             .projection_state()
             .map(|state| state.revision)
             .map_err(Into::into)
+    }
+
+    pub fn metrics(&self) -> RuntimeMetrics {
+        self.metrics.clone()
     }
 
     pub fn active_bindings(&self) -> Vec<BindingId> {

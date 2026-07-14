@@ -1368,3 +1368,58 @@ manual cutover or rollback checkbox was changed.
 - [ ] **Manual cutover / rollback:** Remain user-directed and unchecked. The
   gitlink delivery must not install, start, stop, reload, or otherwise touch a
   live service or desktop consumer.
+
+## C1–C2: Post-P5 Plugin and Service Recovery Corrections
+
+**Status:** C1 and C2 are complete. C3 and later work remain unchecked.
+
+### Scope Delivered
+
+- C1 makes the auto-discovered `plugin.ts` expose only a default V1 module with
+  `id: "session-tracker"` and its `server` factory. The hook helper and its
+  controller type now live in `publisher.ts`, which remains a packaged runtime
+  dependency and directly testable.
+- C2 treats only per-client reply `BrokenPipe`, reset, aborted, and not-connected
+  errors as recoverable. The IPC listener records them and continues accepting;
+  the managed bridge surfaces their counter through `status` without treating
+  them as listener or bridge failures.
+- Snapshot publication now owns explicit retry state: a failed write retains the
+  prior atomic file, increments `snapshot_failures`, sets
+  `snapshot_retry_pending`, and retries after 1, 2, 5, then 60 seconds. A
+  successful retry clears only the pending state; the cumulative failure count
+  remains observable. Fatal startup, actor, projection, listener, bridge,
+  signal, and joined-task errors are explicitly classified, with no generic
+  `io::Error`-to-snapshot conversion.
+
+### Files
+
+| File | Action | Purpose |
+|---|---|---|
+| `plugin.ts`, `publisher.ts`, `plugin.test.ts` | Modified | Default-only V1 entry and relocated hook helper/export regression. |
+| `src/{actor,ipc,rpc,service}.rs` | Modified | Recoverable reply handling, runtime metrics, explicit service errors, and snapshot retry state. |
+| `tests/{ipc,service}.rs` | Modified | Temporary-socket listener/daemon survival, metric, retention, and retry coverage. |
+| `tasks.md`, `apply-progress.md` | Modified | Marks C1/C2 only and records cumulative evidence. |
+
+### TDD Cycle Evidence
+
+| Task | Test File | Layer | Safety Net | RED | GREEN | TRIANGULATE | REFACTOR |
+|---|---|---|---|---|---|---|---|
+| C1 | `plugin.test.ts` | Bun module/package integration | ✅ `bun test plugin.test.ts`: 8/8; package contract: 6/6 | ✅ Entry-export regression first failed because `publisher.ts` did not export `createSessionTrackerHooks`. | ✅ 9/9 focused tests, typecheck, and package contract pass. | ✅ Inspects the exact entry export set/module shape and invokes the relocated helper through the existing hook lifecycle coverage. | ✅ Moved only the helper/type; preserved the package runtime graph. |
+| C2 | `tests/{ipc,service,snapshot}.rs` | Rust temporary Unix-socket/service integration | ✅ IPC 14/14, service 11/11, snapshot 2/2 | ✅ New IPC/service tests first failed on missing recoverable-error, metric, retry, and explicit-error APIs. | ✅ IPC 16/16, service 16/16, snapshot 2/2 pass. | ✅ Covers all four recoverable error kinds; direct listener and managed temporary-daemon survival; retained old snapshot then successful retry; 1/2/5/60-second backoff; and status metric state. | ✅ Extracted `RuntimeMetrics`, `SnapshotPublisher`, and `SnapshotRetryState`; targeted tests, fmt, and Clippy remain green. |
+
+### Verification
+
+- `cargo metadata --locked --no-deps --format-version 1`, `cargo check --locked`, `cargo test --locked` — passed (**112 tests**, 0 failed; 0 doc tests).
+- `cargo fmt --check` and `cargo clippy --locked -- -D warnings` — passed.
+- `bun test` — **136 passed**, 0 failed; `bun run typecheck` — passed.
+- `bun run test:contract`, `bun run pack:check`, and `bun pm pack --dry-run --ignore-scripts` — passed; package remains **17 files**, including `plugin.ts` and `publisher.ts`.
+- No installed daemon, OpenCode process, systemd user service, parent artifact, or live socket was touched. C2 uses only temporary test directories, sockets, and an in-process test daemon.
+
+### Commit Boundary
+
+1. `fa731ea` — `fix(plugin): export only the V1 entry module` (42 changed lines).
+2. C2 implementation, tests, and this task/progress evidence are committed as one local review batch below the 800-line limit; its final hash is reported in the apply result.
+
+### Remaining Next Unit
+
+- [ ] **C3:** Paginated RPC core/server work only. C4–C7, Manual Cutover, and Rollback remain untouched.

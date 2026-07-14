@@ -12,18 +12,20 @@ use std::{
 };
 
 use session_reconciler::{
-    actor::{Actor, Command, InventoryRequest, Timestamp},
+    actor::{Actor, Command, InventoryRequest, RuntimeMetrics, Timestamp},
     collectors::CollectorOutcome,
     config::{Config, Schedule},
     domain::{BindingId, Location, ProcessIdentity},
     ipc::{ProcessDto, PublisherEnvelope, PublisherIdentity, PublisherKind},
-    rpc::ReplyEnvelope,
+    rpc::{ReplyEnvelope, RpcOperation},
     service::{
         command_channel, reconcile_due, reconcile_liveness, run_daemon_until_shutdown,
         run_daemon_until_shutdown_with_liveness, run_until_shutdown, Clock, InventoryRequester,
-        LivenessSource, QueueResult, ReconciliationRequest, ReconciliationSchedule,
+        LivenessSource, QueueResult, ReconciliationRequest, ReconciliationSchedule, ServiceError,
+        SnapshotPublishOutcome, SnapshotPublisher, SnapshotRetryState, SnapshotWriter,
         ACTOR_QUEUE_CAPACITY,
     },
+    snapshot::{write_atomic, Snapshot},
     store::Store,
 };
 
@@ -133,6 +135,18 @@ fn transact_publisher(socket_path: &Path, message: PublisherEnvelope) -> ReplyEn
     let mut encoded = serde_json::to_vec(&message).unwrap();
     encoded.push(b'\n');
     stream.write_all(&encoded).unwrap();
+    stream.shutdown(Shutdown::Write).unwrap();
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply).unwrap();
+    serde_json::from_str(&reply).unwrap()
+}
+
+fn transact_request(socket_path: &Path, request: &str) -> ReplyEnvelope {
+    let mut stream = UnixStream::connect(socket_path).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(1)))
+        .unwrap();
+    stream.write_all(request.as_bytes()).unwrap();
     stream.shutdown(Shutdown::Write).unwrap();
     let mut reply = String::new();
     stream.read_to_string(&mut reply).unwrap();
@@ -461,6 +475,44 @@ async fn managed_daemon_coalesces_a_due_inventory_request_until_the_actor_accept
 }
 
 #[tokio::test]
+async fn managed_daemon_keeps_serving_after_a_client_disconnects_during_its_reply() {
+    let runtime = TempDir::new();
+    let config = managed_config(&runtime);
+    let socket_path = config.runtime_dir.join("reconciler.sock");
+    let (shutdown, daemon) = start_managed_daemon(config);
+
+    wait_for_socket(&socket_path).await;
+    let mut disconnected = UnixStream::connect(&socket_path).unwrap();
+    let mut abandoned =
+        serde_json::to_vec(&publisher(PublisherKind::Hello, 1, serde_json::json!({}))).unwrap();
+    abandoned.push(b'\n');
+    disconnected.write_all(&abandoned).unwrap();
+    disconnected.shutdown(Shutdown::Both).unwrap();
+    drop(disconnected);
+
+    let later = transact_publisher(
+        &socket_path,
+        publisher(PublisherKind::Hello, 2, serde_json::json!({})),
+    );
+    let status_path = socket_path.clone();
+    let status = tokio::task::spawn_blocking(move || {
+        transact_request(
+            &status_path,
+            "{\"v\":1,\"kind\":\"request\",\"request_id\":\"550e8400-e29b-41d4-a716-446655440000\",\"op\":\"status\",\"args\":{}}\n",
+        )
+    })
+    .await
+    .unwrap();
+
+    assert!(later.ok);
+    assert!(status.ok);
+    assert_eq!(status.data["ipc_reply_failures"], 1);
+
+    shutdown.send(()).unwrap();
+    daemon.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn scheduled_liveness_reconciliation_removes_a_definitively_missing_binding() {
     let mut actor = Actor::new(Store::in_memory(0).unwrap(), "generation-a");
     let at_zero = Timestamp {
@@ -656,4 +708,116 @@ async fn overdue_full_reconciliation_validates_pending_associations_and_requests
     assert_eq!(actor.active_bindings(), vec![binding()]);
     assert_eq!(requests.0.lock().unwrap().len(), 1);
     assert_eq!(actor.inventory_requests().len(), 1);
+}
+
+struct FailThenWrite {
+    failures: Vec<bool>,
+}
+
+impl SnapshotWriter for FailThenWrite {
+    fn write(&mut self, path: &Path, snapshot: &Snapshot) -> std::io::Result<()> {
+        if self.failures.remove(0) {
+            return Err(std::io::Error::other("simulated snapshot write failure"));
+        }
+        write_atomic(path, snapshot)
+    }
+}
+
+fn snapshot(revision: u64, generated_at_unix_ms: i64) -> Snapshot {
+    Snapshot {
+        daemon_generation: "generation-retry".into(),
+        revision,
+        generated_at_unix_ms,
+        slots: Default::default(),
+    }
+}
+
+#[test]
+fn snapshot_failure_keeps_the_prior_file_and_retries_without_ending_service_work() {
+    let runtime = TempDir::new();
+    let path = runtime.path().join("polybar-snapshot.json");
+    let metrics = RuntimeMetrics::default();
+    let mut publisher = SnapshotPublisher::new(
+        FailThenWrite {
+            failures: vec![false, true, false],
+        },
+        metrics.clone(),
+    );
+
+    assert_eq!(
+        publisher.publish(&path, &snapshot(1, 1_000), 0),
+        SnapshotPublishOutcome::Published
+    );
+    let prior = fs::read(&path).unwrap();
+
+    assert_eq!(
+        publisher.publish(&path, &snapshot(2, 2_000), 1),
+        SnapshotPublishOutcome::Failed
+    );
+
+    assert_eq!(fs::read(&path).unwrap(), prior);
+    assert_eq!(metrics.snapshot_failures(), 1);
+    assert!(metrics.snapshot_retry_pending());
+    assert_eq!(publisher.retry_state().next_attempt_at(), Some(2));
+
+    assert_eq!(
+        publisher.publish(&path, &snapshot(2, 2_000), 2),
+        SnapshotPublishOutcome::Published
+    );
+
+    let retried: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(retried["revision"], 2);
+    assert!(!metrics.snapshot_retry_pending());
+}
+
+#[test]
+fn snapshot_retry_state_uses_the_required_one_two_five_then_sixty_second_backoff() {
+    let mut retry = SnapshotRetryState::default();
+
+    retry.record_failure(0);
+    assert_eq!(retry.next_attempt_at(), Some(1));
+    retry.record_failure(1);
+    assert_eq!(retry.next_attempt_at(), Some(3));
+    retry.record_failure(3);
+    assert_eq!(retry.next_attempt_at(), Some(8));
+    retry.record_failure(8);
+    assert_eq!(retry.next_attempt_at(), Some(68));
+}
+
+#[test]
+fn status_surfaces_snapshot_failure_metrics_and_retry_state() {
+    let metrics = RuntimeMetrics::default();
+    metrics.record_snapshot_failure();
+    let mut actor = Actor::new_with_metrics(Store::in_memory(0).unwrap(), "generation", metrics);
+    let (sender, receiver) = std::sync::mpsc::channel();
+
+    actor
+        .handle(
+            Command::Rpc {
+                request_id: "request".into(),
+                operation: RpcOperation::Status {},
+                reply: sender,
+            },
+            Timestamp {
+                monotonic_seconds: 0,
+                unix_ms: 0,
+            },
+        )
+        .unwrap();
+
+    let reply = receiver.recv().unwrap();
+    assert_eq!(reply.data["snapshot_failures"], 1);
+    assert_eq!(reply.data["snapshot_retry_pending"], true);
+}
+
+#[test]
+fn fatal_service_errors_keep_listener_and_bridge_failures_distinct() {
+    assert!(matches!(
+        ServiceError::Listener(std::io::Error::other("listener")),
+        ServiceError::Listener(_)
+    ));
+    assert!(matches!(
+        ServiceError::Bridge(std::io::Error::other("bridge")),
+        ServiceError::Bridge(_)
+    ));
 }

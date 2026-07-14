@@ -261,7 +261,9 @@ pub struct StatusData {
     pub rejected_messages: u64,
     pub inventory_failures: u64,
     pub collector_failures: u64,
+    pub ipc_reply_failures: u64,
     pub snapshot_failures: u64,
+    pub snapshot_retry_pending: bool,
 }
 
 fn is_uuid_v4(value: &str) -> bool {

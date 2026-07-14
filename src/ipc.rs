@@ -7,7 +7,10 @@ use std::{
         net::{UnixListener, UnixStream},
     },
     path::{Path, PathBuf},
-    sync::mpsc,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
     thread,
     time::Duration,
 };
@@ -277,6 +280,7 @@ impl SocketPath {
 pub struct IpcServer {
     listener: UnixListener,
     config: IpcConfig,
+    recoverable_reply_failures: AtomicU64,
 }
 
 pub trait SocketConnector {
@@ -407,7 +411,11 @@ impl IpcServer {
             config.socket_path.as_path(),
             fs::Permissions::from_mode(0o600),
         )?;
-        Ok(Self { listener, config })
+        Ok(Self {
+            listener,
+            config,
+            recoverable_reply_failures: AtomicU64::new(0),
+        })
     }
 
     pub fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
@@ -420,6 +428,14 @@ impl IpcServer {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(error),
         }
+    }
+
+    pub fn recoverable_reply_failures(&self) -> u64 {
+        self.recoverable_reply_failures.load(Ordering::Relaxed)
+    }
+
+    pub fn take_recoverable_reply_failures(&self) -> u64 {
+        self.recoverable_reply_failures.swap(0, Ordering::Relaxed)
     }
 
     pub fn serve_publisher(&self, publishers: &mut PublisherGate) -> io::Result<()> {
@@ -537,7 +553,15 @@ impl IpcServer {
             ),
             Err(ReadLineError::Io(error)) => return Err(error),
         };
-        write_reply(&mut stream, &reply)
+        match write_reply(&mut stream, &reply) {
+            Ok(()) => Ok(()),
+            Err(error) if is_recoverable_reply_error(&error) => {
+                self.recoverable_reply_failures
+                    .fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
     }
 }
 
@@ -545,6 +569,16 @@ fn write_reply(stream: &mut UnixStream, reply: &ReplyEnvelope) -> io::Result<()>
     let mut encoded = serde_json::to_vec(reply).expect("reply DTO is serializable");
     encoded.push(b'\n');
     stream.write_all(&encoded)
+}
+
+pub fn is_recoverable_reply_error(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::BrokenPipe
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::NotConnected
+    )
 }
 
 enum ReadLineError {

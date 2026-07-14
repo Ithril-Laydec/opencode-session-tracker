@@ -14,8 +14,8 @@ use std::{
 
 use session_reconciler::{
     ipc::{
-        Deadlines, IpcClient, IpcConfig, IpcServer, PublisherGate, SocketConnector, SocketPath,
-        MAX_LINE_BYTES,
+        is_recoverable_reply_error, Deadlines, IpcClient, IpcConfig, IpcServer, PublisherGate,
+        SocketConnector, SocketPath, MAX_LINE_BYTES,
     },
     rpc::ReplyEnvelope,
 };
@@ -464,4 +464,43 @@ fn listener_keeps_an_active_daemon_socket_instead_of_unlinking_it() {
     assert_eq!(error.kind(), io::ErrorKind::AddrInUse);
     assert!(socket_path.as_path().exists());
     server_thread.join().unwrap();
+}
+
+#[test]
+fn reply_disconnect_errors_are_recoverable_client_failures() {
+    for kind in [
+        io::ErrorKind::BrokenPipe,
+        io::ErrorKind::ConnectionReset,
+        io::ErrorKind::ConnectionAborted,
+        io::ErrorKind::NotConnected,
+    ] {
+        assert!(is_recoverable_reply_error(&io::Error::from(kind)));
+    }
+    assert!(!is_recoverable_reply_error(&io::Error::other(
+        "storage failure"
+    )));
+}
+
+#[test]
+fn listener_discards_a_reply_disconnect_and_serves_the_next_client() {
+    let temp_socket = TempSocket::new();
+    let config = IpcConfig::for_runtime(temp_socket.runtime_dir());
+    let socket_path = SocketPath::from_runtime(temp_socket.runtime_dir());
+    let server = IpcServer::bind(config).unwrap();
+    let server_thread = thread::spawn(move || {
+        let mut publishers = PublisherGate::default();
+        server.serve_publisher(&mut publishers).unwrap();
+        server.serve_publisher(&mut publishers).unwrap();
+        server.recoverable_reply_failures()
+    });
+
+    let mut disconnected = UnixStream::connect(socket_path.as_path()).unwrap();
+    disconnected.write_all(hello(1).as_bytes()).unwrap();
+    disconnected.shutdown(Shutdown::Both).unwrap();
+    drop(disconnected);
+
+    let later_reply = transact(socket_path.as_path(), &hello(2));
+
+    assert!(later_reply.ok);
+    assert_eq!(server_thread.join().unwrap(), 1);
 }
