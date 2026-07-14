@@ -47,3 +47,22 @@ Each live publisher MUST send a complete semantic inventory at startup, on recon
 - GIVEN a bound publisher sends `goodbye` and its process/window still validate
 - WHEN the reconciler projects the binding
 - THEN it remains displayed while becoming ineligible for automatic restore
+
+### Requirement: Auto-Discovered Plugin Entrypoint
+
+The auto-discovered OpenCode plugin entry module MUST expose exactly one plugin factory and MUST NOT export test helpers. A load failure of that entry module MUST be observable and MUST have automated coverage.
+
+#### Scenario: Discover the production factory
+- GIVEN OpenCode auto-discovers the configured plugin entry module
+- WHEN it loads the module
+- THEN the module exposes exactly one plugin factory
+
+#### Scenario: Keep helpers out of the entry module
+- GIVEN publisher test helpers exist
+- WHEN the production entry module is inspected
+- THEN no test helper is exported from that module
+
+#### Scenario: Observe a failed load
+- GIVEN the auto-discovered entry module cannot load
+- WHEN OpenCode attempts plugin discovery
+- THEN the load failure is observable and an automated test verifies that outcome

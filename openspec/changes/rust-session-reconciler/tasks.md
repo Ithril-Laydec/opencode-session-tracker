@@ -4,7 +4,7 @@
 
 | Field | Value |
 |---|---|
-| Estimated changed lines | 3,350–3,950 total; 120–260 per local commit |
+| Estimated changed lines | 4,950–5,650 total; 100–360 per local commit |
 | 400-line budget risk | Low per commit; High if combined |
 | Chained PRs recommended | No — PRs are excluded; use local commits |
 | Delivery strategy | no-PR local work-unit commits |
@@ -29,6 +29,14 @@ Chain strategy: none
 | N8d | Historical safety | 170 |
 | N8e | Legacy removal/docs | 140 |
 | P5 | Gitlink/cutover | 100 |
+| C1 | Plugin entry export/load | 100 |
+| C2 | IPC recovery and snapshot retry | 260 |
+| C3a | Rust paging DTO/registry core | 250 |
+| C3b | Rust paging RPC server operations | 340 |
+| C4 | Typed CLI page aggregation/package | 240 |
+| C5 | Priority-manager paged consumer | 180 |
+| C6 | Safe checks and corrected-artifact install | 180 |
+| C7 | Controlled restart/live evidence | 80 |
 
 **TDD:** For every unit, write and run RED tests first, implement GREEN, then REFACTOR before its commit. Rust units run `cargo test`; TypeScript units run `bun test`.
 
@@ -72,6 +80,18 @@ Chain strategy: none
 - [x] 5.8 **N9 corrective:** RED actual-binary integration tests; GREEN exact `daemon`/help/error CLI behavior, explicit fail-closed `import`, and all 13 stateful RPC DTO dispatches through the managed Unix socket with no direct database fallback.
 - [x] 5.9 **P5 corrective:** RED parent installer/unit and end-to-end cutover BATS/Rust integration tests; GREEN import while OpenCode is quiesced before daemon/restore service actions, with import failure preventing service actions and an isolated legacy/OpenCode/import/daemon/RPC flow.
 - [x] 5.10 **P5 final gitlink:** After 5.8–5.9 and the full relevant Rust/Bun/BATS checks passed, this final nested evidence is ready for the immediately following separate parent commit containing only the corrected gitlink.
+
+## Corrective Strict-TDD Units (After P5; Before Manual Cutover)
+
+`C1` and `C2` may proceed independently; then `C3a` → `C3b` → (`C4` and `C5` in parallel) → `C6` → `C7` → manual Cutover. Commit C3 as two local review batches (`C3a`, then `C3b`); every other C unit is one green local commit with its tests.
+
+- [ ] **C1:** RED `plugin.test.ts` entry-load/sole-export tests; GREEN `plugin.ts` default-only V1 module and testable `publisher.ts` helper; REFACTOR and commit C1.
+- [ ] **C2:** RED `src/{ipc.rs,service.rs,snapshot.rs}` socket tests for disconnects and retained snapshots; GREEN recoverable reply-error taxonomy, explicit fatal `ServiceError`s, counters, and 1/2/5s-then-60s snapshot retry; REFACTOR and commit C2.
+- [ ] **C3:** RED `src/{actor.rs,rpc.rs,service.rs}` cursor/byte-limit and exact `status.capabilities.paging_v1` `operations`/`default_limit`/`max_limit`/`max_reply_bytes` tests; GREEN immutable paged snapshots, that exact capability metadata, and `list_page`, `match_prefix_page`, `list_priority_page`, `restore_candidates_page`, and `active_kitty_targets_page` server operations with default 100/max 250 rows and `row-too-large`, `response-too-large`, `snapshot-expired`, or `invalid-cursor`; REFACTOR, commit C3a core then C3b server.
+- [ ] **C4:** RED `bin/lib/{rpc,core,cli}.test.ts` exact `status.capabilities.paging_v1` validation before `*_page` loops/package-contract fakes; GREEN typed cursor aggregation only after validation, bounded legacy fallback otherwise, one full retry on `snapshot-expired`, immediate failure on `invalid-cursor`, and surfaced `row-too-large`/`response-too-large` errors in `bin/lib/{rpc.ts,core.ts,cli.ts}` and `package.json`; REFACTOR and commit C4.
+- [ ] **C5:** RED `ai/opencode-personal/plugins/priority-manager.test.ts` `list_priority_page` multi-page/`snapshot-expired` fakes; GREEN capability-gated ordered aggregation with default 100/max 250 rows in `priority-manager.ts` while retaining atomic `swap_priority`; REFACTOR and commit C5.
+- [ ] **C6:** RED mocked `system/session-reconciler/tests/install.bats` marker/artifact gates; GREEN safe corrected-artifact staging/install in `scripts/install.sh` and units, then REFACTOR and run hermetic Rust, Bun, and BATS checks before commit C6.
+- [ ] **C7:** RED hermetic daemon restart/readiness assertions; GREEN corrected artifacts until they pass, then—with explicit approval—restart only `session-reconciler`, verify status/snapshot/`paging_v1`, and separately wait for approval before OpenCode restart and publisher/UI verification; record evidence without completing Cutover or Rollback.
 
 ## Manual Cutover and Rollback (Never Execute Automatically)
 

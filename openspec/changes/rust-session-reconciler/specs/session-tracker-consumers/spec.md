@@ -66,3 +66,22 @@ Consumer tests MUST use snapshot fixtures and mocked desktop interfaces. Tests M
 - GIVEN a fixture snapshot and mocked `i3-msg` response
 - WHEN the consumer test runs
 - THEN it verifies parsing and rendering deterministically without sending a live desktop command
+
+### Requirement: Paginated RPC Client Compatibility
+
+Consumers MUST read reconciler capability metadata and use v1 page operations for `list`, `list_priority`, `match_prefix`, `restore_candidates`, and `active_kitty_targets` when advertised. They MUST aggregate cursor pages in order, handle `snapshot-expired` by restarting the operation, and surface `row-too-large` or `response-too-large` without silently truncating data. For result sets that fit the reply limit, legacy calls and paginated aggregation MUST preserve existing command behavior.
+
+#### Scenario: Aggregate a multi-page listing
+- GIVEN the reconciler advertises v1 pagination and a listing spans multiple pages
+- WHEN a consumer performs the listing operation
+- THEN it aggregates every page in order and preserves the compatible output
+
+#### Scenario: Restart an expired pagination snapshot
+- GIVEN a consumer receives `snapshot-expired` while aggregating pages
+- WHEN it retries the operation
+- THEN it starts a new paginated operation rather than combining snapshots
+
+#### Scenario: Preserve fitting legacy behavior
+- GIVEN a legacy RPC result fits within the encoded-reply limit
+- WHEN a compatible command requests that result
+- THEN its output, diagnostics, and exit behavior remain unchanged

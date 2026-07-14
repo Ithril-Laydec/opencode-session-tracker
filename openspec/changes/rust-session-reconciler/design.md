@@ -581,6 +581,116 @@ None. The user authorized completion of these contracts.
 
 ---
 
+## Post-Cutover Recovery and Paging v1 (Additive Amendment)
+
+This amendment retains every sole-writer, schema, and legacy RPC contract above.
+It fixes post-cutover availability without reintroducing a database fallback, and
+adds `paging_v1` beside (not in place of) the existing collection RPCs.
+
+### Plugin and service recovery
+
+`plugin.ts` has exactly one export: the default V1 plugin module
+`{ id: "session-tracker", server }`. `createSessionTrackerHooks` moves to
+`publisher.ts` as the testable helper used by that entrypoint; no named helper,
+plugin function, or test seam is exported from the plugin entry file. This avoids
+OpenCode treating helper exports as plugins.
+
+| Area | Choice | Rationale |
+|---|---|---|
+| Disconnected IPC client | A per-connection read/write `BrokenPipe`, reset, EOF, timeout, or aborted connection is counted, discarded, and the accept loop continues. Only listener/bridge failure is fatal. | A client that vanishes must not restart the daemon. |
+| `ServiceError` | Use explicit fatal variants for startup/store, actor/projection-store, listener/bridge, signal, and joined-task failures; remove the generic `From<io::Error>` mapping that labels unrelated I/O as `Snapshot`. | Journald and restart policy must identify the failing subsystem. |
+| Snapshot failure | Snapshot serialization/write/fsync errors increment `snapshot_failures`, retain the last complete file, and schedule retries at 1/2/5 seconds, then every 60 seconds until success. RPC and reduction continue. | A transient runtime-file failure cannot discard durable state or kill the service. |
+
+Malformed but connected clients retain the existing protocol reply. A reply that
+cannot be delivered is only a disconnected-client event. `status` exposes the
+new counters/error class and this additive capability metadata:
+
+```json
+{
+  "capabilities": {
+    "paging_v1": {
+      "operations": [
+        "list_page",
+        "match_prefix_page",
+        "list_priority_page",
+        "restore_candidates_page",
+        "active_kitty_targets_page"
+      ],
+      "default_limit": 100,
+      "max_limit": 250,
+      "max_reply_bytes": 65536
+    }
+  }
+}
+```
+
+Old clients ignore the unknown `capabilities` metadata. A paging-aware client
+uses page operations only after verifying this exact `capabilities.paging_v1`
+object, including operation order and every numeric value; absent, malformed, or
+different metadata selects the legacy collection RPC fallback.
+
+### Additive paged collections
+
+New `list_page`, `match_prefix_page`, `list_priority_page`,
+`restore_candidates_page`, and `active_kitty_targets_page` operations cover
+every variable-size result. Existing operations and DTOs remain for old clients.
+The first page materializes the correctly ordered, typed result inside the
+actor into an immutable snapshot; later pages never re-query SQLite. Filters are
+part of that snapshot: each cursor embeds the operation, snapshot UUID, and
+offset, while the registry stores its canonical typed filter. A later request
+whose operation or supplied filter differs is rejected as `invalid-cursor`.
+
+```json
+{"items":[/* existing row/candidate DTO */],"next_cursor":{"v":1,"op":"list","snapshot_id":"UUID","offset":50}}
+```
+
+`limit` defaults to 100 and is constrained to 1--250. Before writing a
+reply, the daemon incrementally encodes the envelope and stops before the
+65,536-byte NDJSON limit. A single DTO that cannot fit returns
+`row-too-large`; a page envelope that cannot fit returns `response-too-large`.
+Neither condition truncates data or creates a non-advancing cursor. A malformed
+cursor, filter mismatch, or operation mismatch returns `invalid-cursor`.
+Cursor expiry, eviction, an unknown snapshot, or daemon restart returns
+`snapshot-expired`.
+
+The actor-owned registry permits at most four snapshots, expires one after 60
+seconds idle or five minutes absolute lifetime, and never refreshes the latter.
+It admits at most 8 MiB per snapshot and 32 MiB total, measured from canonical
+serialized DTOs; exhaustion returns `RESOURCE_EXHAUSTED` rather than evicting a
+live cursor. The regular service tick purges expired entries. This bounds memory,
+file descriptors (none are retained), and request work while preserving a stable
+multi-page view during concurrent mutations.
+
+### Consumers, rollout, and verification
+
+`bin/lib/rpc.ts` gains typed page/cursor DTOs and a page-loop helper. The CLI
+and `ai/opencode-personal/plugins/priority-manager.ts` consume all pages before
+their existing sort/render/dialog flow. They use legacy collection RPC unless
+`status.capabilities.paging_v1` exactly matches the advertised schema above;
+once verified, only `snapshot-expired` restarts the whole traversal once and
+never falls back to an oversized legacy reply. `invalid-cursor` is surfaced
+immediately as an actionable failure and never restarts the traversal. Priority
+moves still use the existing atomic `swap_priority`.
+
+Rust tests cover sole plugin export, client disconnects during read/reply,
+fatal-error classification, snapshot backoff/recovery, immutable ordering,
+cursor/filter validation, byte boundaries, single-item overflow, registry limits
+and expiry. Bun/parent tests cover typed page loops, old-daemon fallback, one
+`snapshot-expired` restart, actionable `invalid-cursor` failure, and
+priority-manager paging; all use fakes or temporary sockets/databases.
+
+Live remediation is daemon-first: build/test and stage artifacts; verify the
+committed import marker; atomically install the binary/units; daemon-reload and
+restart **only** `session-reconciler`; then health-check recovery, snapshot, and
+`paging_v1`. A completed import is a no-op and does not require stopping
+OpenCode; an absent marker fails closed and requires a separately approved
+quiescent import. Stage the plugin and priority-manager changes but do not stop,
+reload, or restart OpenCode. Warn the user and wait for explicit approval before
+the final OpenCode restart that loads them; only then verify publisher recovery
+and the parent UI. No automatic live graphical or OpenCode action is permitted.
+
+---
+
 ## Historical OpenCode Backfill Design (Additive Amendment)
 
 This section extends the original one-time legacy import; every binding,

@@ -106,3 +106,41 @@ At cutover, the reconciler MUST read the persisted OpenCode SQLite session store
 - WHEN cutover runs
 - THEN old and new state remain unchanged atomically and no completion marker is written
 - AND a later explicit full retry reruns the entire import when the source is available
+
+### Requirement: Recoverable Reply and Snapshot Failures
+
+The reconciler MUST classify per-client reply `BrokenPipe`, connection-reset, connection-aborted, and not-connected failures as recoverable IPC errors and MUST NOT terminate the daemon. IPC reply errors MUST remain distinguishable from snapshot publication errors. A genuine snapshot publication failure MUST retain the prior successfully published snapshot and MUST retry publication on a later projection.
+
+#### Scenario: Client disconnects during a reply
+- GIVEN a client disconnects while its reply is written with a `BrokenPipe`, reset, aborted, or not-connected error
+- WHEN the reconciler handles that reply failure
+- THEN it records a recoverable IPC error and continues serving later clients
+
+#### Scenario: Distinguish publication failure
+- GIVEN a snapshot publication fails independently of a client reply
+- WHEN the reconciler reports the failure
+- THEN it identifies the failure as snapshot publication rather than IPC
+
+#### Scenario: Retry after snapshot failure
+- GIVEN a prior snapshot was published and a later publication fails
+- WHEN a subsequent projection can be published
+- THEN the prior snapshot remains available until the retry succeeds
+
+### Requirement: Bounded Additive RPC Pagination
+
+RPC v1 MUST add `list_page`, `list_priority_page`, `match_prefix_page`, `restore_candidates_page`, and `active_kitty_targets_page` without changing their legacy counterparts. Each page operation MUST use an immutable cursor snapshot, default to 100 rows, accept at most 250 rows, and encode a reply no larger than 65,536 bytes. The daemon MUST return `row-too-large` when one row cannot fit, `response-too-large` when a reply cannot fit, and `snapshot-expired` when a cursor's snapshot is unavailable. Cursor snapshots MUST use a bounded registry and TTL; expiry, eviction, and daemon restart MUST invalidate affected cursors. Capability metadata MUST advertise v1 pagination, the page operations, limits, and encoded-reply limit. Legacy operations MUST succeed only when their complete reply fits the same limit.
+
+#### Scenario: Page a stable result set
+- GIVEN a client starts `list_page` with no cursor and later data changes
+- WHEN it requests the next page with the returned cursor
+- THEN it receives the next rows from the immutable initial snapshot
+
+#### Scenario: Reject an unavailable cursor
+- GIVEN a cursor snapshot expired, was evicted, or the daemon restarted
+- WHEN a client requests its next page
+- THEN the daemon returns `snapshot-expired`
+
+#### Scenario: Enforce reply bounds
+- GIVEN a requested page contains an oversized row or cannot encode within 65,536 bytes
+- WHEN the daemon forms the reply
+- THEN it returns `row-too-large` or `response-too-large` respectively
