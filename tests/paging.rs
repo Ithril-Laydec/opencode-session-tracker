@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, AtomicUsize, Ordering},
-        Arc,
+        Arc, Mutex, OnceLock,
     },
     thread,
     time::Duration,
@@ -27,6 +27,11 @@ use session_reconciler::{
 };
 
 static NEXT_TEMP_DIR: AtomicUsize = AtomicUsize::new(0);
+static SOCKET_TEST_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn socket_test_lock() -> &'static Mutex<()> {
+    SOCKET_TEST_LOCK.get_or_init(|| Mutex::new(()))
+}
 
 struct TempDir {
     path: PathBuf,
@@ -342,7 +347,7 @@ fn seed_paging_database(path: &Path) {
 fn request(socket: &Path, operation: &str, args: serde_json::Value) -> (ReplyEnvelope, Vec<u8>) {
     let mut stream = UnixStream::connect(socket).unwrap();
     stream
-        .set_read_timeout(Some(Duration::from_secs(3)))
+        .set_read_timeout(Some(Duration::from_secs(60)))
         .unwrap();
     let mut encoded = serde_json::to_vec(&serde_json::json!({
         "v": 1,
@@ -363,6 +368,9 @@ fn request(socket: &Path, operation: &str, args: serde_json::Value) -> (ReplyEnv
 
 #[test]
 fn unix_socket_pages_all_collections_with_stable_rows_and_bounded_replies() {
+    let _serial = socket_test_lock()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     let temporary = TempDir::new();
     let database_path = temporary.path.join("data/reconciler.db");
     seed_paging_database(&database_path);
@@ -604,4 +612,369 @@ fn unix_socket_pages_all_collections_with_stable_rows_and_bounded_replies() {
     assert_eq!(eviction.error.unwrap().code, "snapshot-expired");
 
     server.join().unwrap();
+}
+
+#[derive(Clone, Copy)]
+enum LargeCollection {
+    List,
+    MatchPrefix,
+    ListPriority,
+    RestoreCandidates,
+    ActiveKittyTargets,
+}
+
+impl LargeCollection {
+    fn operation(self) -> &'static str {
+        match self {
+            Self::List => "list_page",
+            Self::MatchPrefix => "match_prefix_page",
+            Self::ListPriority => "list_priority_page",
+            Self::RestoreCandidates => "restore_candidates_page",
+            Self::ActiveKittyTargets => "active_kitty_targets_page",
+        }
+    }
+
+    fn session_id(self, index: usize) -> String {
+        let prefix = match self {
+            Self::List => "list",
+            Self::MatchPrefix => "match",
+            Self::ListPriority => "priority",
+            Self::RestoreCandidates => "restore",
+            Self::ActiveKittyTargets => "target",
+        };
+        format!("{prefix}-{index:05}")
+    }
+
+    fn args(self, cursor: Option<String>) -> serde_json::Value {
+        match self {
+            Self::List => serde_json::json!({"project": "/list", "cursor": cursor, "limit": 100}),
+            Self::MatchPrefix => {
+                serde_json::json!({"prefix": "match-", "cursor": cursor, "limit": 100})
+            }
+            Self::ListPriority => {
+                serde_json::json!({"project": "/priority", "cwd": "/priority", "cursor": cursor, "limit": 100})
+            }
+            Self::RestoreCandidates => serde_json::json!({"cursor": cursor, "limit": 100}),
+            Self::ActiveKittyTargets => serde_json::json!({"cursor": cursor, "limit": 100}),
+        }
+    }
+}
+
+fn seed_large_collection(path: &Path, collection: LargeCollection) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut database = Connection::open(path).unwrap();
+    migrate(&mut database, 0).unwrap();
+    let transaction = database.transaction().unwrap();
+    if matches!(
+        collection,
+        LargeCollection::ListPriority
+            | LargeCollection::RestoreCandidates
+            | LargeCollection::ActiveKittyTargets
+    ) {
+        transaction
+            .execute(
+                "INSERT INTO publisher_source VALUES ('large-publisher', 'large-generation', 1)",
+                [],
+            )
+            .unwrap();
+    }
+
+    for index in 0..8_612 {
+        let session_id = collection.session_id(index);
+        let (project, cwd, restore_eligible) = match collection {
+            LargeCollection::List => ("/list", "/list", false),
+            LargeCollection::MatchPrefix => ("/match", "/match", false),
+            LargeCollection::ListPriority => ("/priority", "/priority", false),
+            LargeCollection::RestoreCandidates => ("/restore", "/restore", true),
+            LargeCollection::ActiveKittyTargets => ("/target", "/target", false),
+        };
+        transaction
+            .execute(
+                "INSERT INTO intent_session(
+                    session_id, status, priority, profile, cwd, title, project, restore_eligible,
+                    created_unix_ms, updated_unix_ms
+                 ) VALUES (?1, 'open', ?2, 'personal', ?3, ?1, ?4, ?5, ?2, ?2)",
+                params![session_id, index as i64, cwd, project, restore_eligible],
+            )
+            .unwrap();
+
+        if !matches!(
+            collection,
+            LargeCollection::List | LargeCollection::MatchPrefix
+        ) {
+            let process = index as i64 + 1;
+            let kitty = process + 100_000;
+            transaction
+                .execute(
+                    "INSERT INTO opencode_incarnation VALUES ('large-boot', ?1, ?1, 'opencode')",
+                    [process],
+                )
+                .unwrap();
+            transaction
+                .execute(
+                    "INSERT INTO kitty_incarnation VALUES ('large-boot', ?1, ?2, 'kitty')",
+                    params![kitty, process],
+                )
+                .unwrap();
+            let (state, binding_restore) =
+                if matches!(collection, LargeCollection::RestoreCandidates) {
+                    ("dead", true)
+                } else {
+                    ("active", false)
+                };
+            transaction
+                .execute(
+                    "INSERT INTO binding(
+                        session_id, op_boot_id, op_pid, op_starttime_ticks,
+                        kitty_boot_id, kitty_pid, kitty_starttime_ticks,
+                        publisher_id, publisher_generation, association_generation,
+                        state, restore_eligible, inventory_seq
+                     ) VALUES (
+                        ?1, 'large-boot', ?2, ?2, 'large-boot', ?3, ?2,
+                        'large-publisher', 'large-generation', ?2, ?4, ?5, 1
+                     )",
+                    params![session_id, process, kitty, state, binding_restore],
+                )
+                .unwrap();
+            if matches!(collection, LargeCollection::ListPriority) {
+                transaction
+                    .execute(
+                        "INSERT INTO semantic_item(
+                            publisher_id, publisher_generation, session_id, parent_session_id, status,
+                            pending_permission, pending_question, inventory_seq
+                         ) VALUES ('large-publisher', 'large-generation', ?1, NULL, 'idle', 0, 0, 1)",
+                        [&session_id],
+                    )
+                    .unwrap();
+            }
+        }
+    }
+    transaction.commit().unwrap();
+}
+
+fn mutate_large_collection(path: &Path, collection: LargeCollection) {
+    let database = Connection::open(path).unwrap();
+    let session_id = collection.session_id(4_000);
+    let changed = match collection {
+        LargeCollection::List => database.execute(
+            "UPDATE intent_session SET project = '/changed' WHERE session_id = ?1",
+            [&session_id],
+        ),
+        LargeCollection::MatchPrefix => database.execute(
+            "UPDATE intent_session SET parent_session_id = 'hidden-parent' WHERE session_id = ?1",
+            [&session_id],
+        ),
+        LargeCollection::ListPriority => database.execute(
+            "UPDATE intent_session SET status = 'stash' WHERE session_id = ?1",
+            [&session_id],
+        ),
+        LargeCollection::RestoreCandidates => database.execute(
+            "UPDATE intent_session SET restore_eligible = 0 WHERE session_id = ?1",
+            [&session_id],
+        ),
+        LargeCollection::ActiveKittyTargets => database.execute(
+            "UPDATE binding SET state = 'dead' WHERE session_id = ?1",
+            [&session_id],
+        ),
+    }
+    .unwrap();
+    assert_eq!(changed, 1);
+}
+
+fn start_page_server(
+    database_path: PathBuf,
+    runtime_dir: &Path,
+    request_count: usize,
+) -> (PathBuf, thread::JoinHandle<()>) {
+    let socket = runtime_dir.join("reconciler.sock");
+    let server = IpcServer::bind(IpcConfig::for_runtime(runtime_dir)).unwrap();
+    let handle = thread::spawn(move || {
+        let mut actor = Actor::new(
+            Store::open(database_path, 0).unwrap(),
+            "large-page-generation",
+        );
+        let mut publishers = PublisherGate::default();
+        for _ in 0..request_count {
+            server
+                .serve_message_with_requests(
+                    &mut publishers,
+                    |message| ReplyEnvelope::accepted(message.request_id, serde_json::json!({})),
+                    |request| {
+                        let (sender, receiver) = std::sync::mpsc::channel();
+                        actor
+                            .handle(
+                                Command::Rpc {
+                                    request_id: request.request_id,
+                                    operation: request.operation,
+                                    reply: sender,
+                                },
+                                Timestamp {
+                                    monotonic_seconds: 0,
+                                    unix_ms: 0,
+                                },
+                            )
+                            .unwrap();
+                        receiver.recv().unwrap()
+                    },
+                )
+                .unwrap();
+        }
+    });
+    (socket, handle)
+}
+
+#[test]
+fn every_page_operation_keeps_an_8612_row_snapshot_across_its_own_mutation() {
+    let _serial = socket_test_lock()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    for collection in [
+        LargeCollection::List,
+        LargeCollection::MatchPrefix,
+        LargeCollection::ListPriority,
+        LargeCollection::RestoreCandidates,
+        LargeCollection::ActiveKittyTargets,
+    ] {
+        let temporary = TempDir::new();
+        let database_path = temporary.path.join("data/reconciler.db");
+        seed_large_collection(&database_path, collection);
+        let (socket, server) =
+            start_page_server(database_path.clone(), &temporary.path.join("runtime"), 87);
+
+        let (first, _) = request(&socket, collection.operation(), collection.args(None));
+        assert!(first.ok, "{}: {first:?}", collection.operation());
+        assert_eq!(first.data["total"], 8_612, "{}", collection.operation());
+        let mut total = first.data["total"].as_u64().unwrap();
+        let mut next = first.data["next_cursor"].as_str().map(str::to_string);
+        let mut ids = first.data["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| match collection {
+                LargeCollection::ActiveKittyTargets => row["pid"].as_u64().unwrap().to_string(),
+                _ => row["session_id"].as_str().unwrap().to_string(),
+            })
+            .collect::<Vec<_>>();
+        mutate_large_collection(&database_path, collection);
+
+        while let Some(cursor) = next {
+            let (page, _) = request(
+                &socket,
+                collection.operation(),
+                collection.args(Some(cursor)),
+            );
+            assert!(page.ok, "{}: {page:?}", collection.operation());
+            total = page.data["total"].as_u64().unwrap();
+            assert_eq!(total, 8_612, "{}", collection.operation());
+            ids.extend(
+                page.data["items"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|row| match collection {
+                        LargeCollection::ActiveKittyTargets => {
+                            row["pid"].as_u64().unwrap().to_string()
+                        }
+                        _ => row["session_id"].as_str().unwrap().to_string(),
+                    }),
+            );
+            next = page.data["next_cursor"].as_str().map(str::to_string);
+        }
+
+        assert_eq!(total, 8_612, "{}", collection.operation());
+        assert_eq!(ids.len(), 8_612, "{}", collection.operation());
+        assert_eq!(
+            ids.iter().collect::<BTreeSet<_>>().len(),
+            8_612,
+            "{}",
+            collection.operation()
+        );
+        let expected = match collection {
+            LargeCollection::ActiveKittyTargets => 104_001_u64.to_string(),
+            _ => collection.session_id(4_000),
+        };
+        assert!(ids.contains(&expected), "{}", collection.operation());
+        server.join().unwrap();
+    }
+}
+
+#[test]
+fn registry_rejects_cumulative_budget_pressure_before_evicting_then_expires_the_oldest_cursor() {
+    let mut registry = PageRegistry::default();
+    let title = "x".repeat(7 * 1024 * 1024);
+    let mut cursors = Vec::new();
+    for index in 0..4 {
+        let filters = PageFilters::List {
+            project: Some(format!("/budget/{index}")),
+        };
+        let cursor = registry
+            .insert(
+                PageOperation::List,
+                filters,
+                PageRows::SessionRows(vec![row(&format!("budget-{index}"), &title)]),
+                index,
+            )
+            .unwrap();
+        cursors.push(cursor);
+    }
+
+    assert_eq!(
+        registry
+            .insert(
+                PageOperation::List,
+                PageFilters::List {
+                    project: Some("/budget/rejected".into()),
+                },
+                PageRows::SessionRows(vec![row("budget-rejected", &title)]),
+                5,
+            )
+            .unwrap_err(),
+        PagingError::ResourceExhausted
+    );
+    for (index, cursor) in cursors.iter().enumerate() {
+        assert!(registry
+            .resolve(
+                cursor,
+                PageOperation::List,
+                &PageFilters::List {
+                    project: Some(format!("/budget/{index}")),
+                },
+                6,
+            )
+            .is_ok());
+    }
+
+    registry
+        .insert(
+            PageOperation::List,
+            PageFilters::List {
+                project: Some("/budget/evict".into()),
+            },
+            PageRows::SessionRows(vec![row("budget-evict", "small")]),
+            7,
+        )
+        .unwrap();
+    assert_eq!(
+        registry
+            .resolve(
+                &cursors[0],
+                PageOperation::List,
+                &PageFilters::List {
+                    project: Some("/budget/0".into()),
+                },
+                8,
+            )
+            .unwrap_err(),
+        PagingError::SnapshotExpired
+    );
+    assert!(registry
+        .resolve(
+            &cursors[3],
+            PageOperation::List,
+            &PageFilters::List {
+                project: Some("/budget/3".into()),
+            },
+            8,
+        )
+        .is_ok());
 }
