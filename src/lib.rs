@@ -5,6 +5,7 @@ pub mod domain;
 pub mod import;
 pub mod ipc;
 pub mod migration;
+pub mod paging;
 pub mod rpc;
 pub mod service;
 pub mod snapshot;

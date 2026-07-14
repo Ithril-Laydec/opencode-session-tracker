@@ -311,6 +311,11 @@ impl Actor {
     ) -> Result<Value, StoreError> {
         match operation {
             RpcOperation::List { project } => to_json(self.store.list(project.as_deref())?),
+            RpcOperation::ListPage { .. }
+            | RpcOperation::MatchPrefixPage { .. }
+            | RpcOperation::ListPriorityPage { .. }
+            | RpcOperation::RestoreCandidatesPage { .. }
+            | RpcOperation::ActiveKittyTargetsPage { .. } => Err(StoreError::InvalidArgument),
             RpcOperation::MatchPrefix { prefix } => to_json(self.store.match_prefix(&prefix)?),
             RpcOperation::SessionDetail { session_id } => {
                 to_json(self.store.session_detail(&session_id)?)

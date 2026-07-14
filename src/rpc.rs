@@ -5,6 +5,10 @@ use crate::ipc::PROTOCOL_VERSION;
 
 pub type RpcReply = ReplyEnvelope;
 
+pub const DEFAULT_PAGE_LIMIT: u16 = 100;
+pub const MAX_PAGE_LIMIT: u16 = 250;
+pub const MAX_REPLY_BYTES: usize = 65_536;
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProtocolError {
     pub code: &'static str,
@@ -104,8 +108,18 @@ pub enum RpcOperation {
     List {
         project: Option<String>,
     },
+    ListPage {
+        project: Option<String>,
+        cursor: Option<String>,
+        limit: Option<u16>,
+    },
     MatchPrefix {
         prefix: String,
+    },
+    MatchPrefixPage {
+        prefix: String,
+        cursor: Option<String>,
+        limit: Option<u16>,
     },
     SessionDetail {
         session_id: String,
@@ -117,6 +131,12 @@ pub enum RpcOperation {
     ListPriority {
         project: Option<String>,
         cwd: Option<String>,
+    },
+    ListPriorityPage {
+        project: Option<String>,
+        cwd: Option<String>,
+        cursor: Option<String>,
+        limit: Option<u16>,
     },
     SetPriority {
         session_id: String,
@@ -134,10 +154,18 @@ pub enum RpcOperation {
         cwd: String,
     },
     RestoreCandidates {},
+    RestoreCandidatesPage {
+        cursor: Option<String>,
+        limit: Option<u16>,
+    },
     JumpCandidate {
         focused_mark: Option<String>,
     },
     ActiveKittyTargets {},
+    ActiveKittyTargetsPage {
+        cursor: Option<String>,
+        limit: Option<u16>,
+    },
     Status {},
 }
 
@@ -171,7 +199,23 @@ impl RpcRequest {
             | RpcOperation::RestoreCandidates {}
             | RpcOperation::ActiveKittyTargets {}
             | RpcOperation::Status {} => true,
+            RpcOperation::ListPage { cursor, limit, .. }
+            | RpcOperation::ListPriorityPage { cursor, limit, .. }
+            | RpcOperation::RestoreCandidatesPage { cursor, limit }
+            | RpcOperation::ActiveKittyTargetsPage { cursor, limit } => {
+                cursor.as_deref().is_none_or(non_empty)
+                    && limit.is_none_or(|limit| (1..=MAX_PAGE_LIMIT).contains(&limit))
+            }
             RpcOperation::MatchPrefix { prefix } => non_empty(prefix),
+            RpcOperation::MatchPrefixPage {
+                prefix,
+                cursor,
+                limit,
+            } => {
+                non_empty(prefix)
+                    && cursor.as_deref().is_none_or(non_empty)
+                    && limit.is_none_or(|limit| (1..=MAX_PAGE_LIMIT).contains(&limit))
+            }
             RpcOperation::SessionDetail { session_id }
             | RpcOperation::SetPriority { session_id, .. }
             | RpcOperation::PrepareLaunch { session_id, .. }
