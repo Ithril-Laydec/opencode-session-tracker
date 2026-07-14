@@ -1687,3 +1687,66 @@ live action.
 
 1. The nested Rust handoff implementation and its hermetic regression tests are one local review batch below the 800-line limit.
 2. The OpenSpec correction evidence is a separate local documentation batch. C1–C4 remain checked and C5–C7 remain untouched.
+
+## C5: Parent Priority-Manager Paged Consumer
+
+**Status:** C5 is complete. The parent priority manager reads `list_priority`
+through the exact `paging_v1` contract while retaining its existing dialog,
+open/reopen daemon ordering, TUI fields, atomic `swap_priority`, and error-toast
+behavior. No C6/C7, installed artifact, daemon, or OpenCode action was taken.
+
+### Scope Delivered
+
+- The priority manager injects a `ReconcilerRpcClient` for hermetic fake-RPC
+  tests. Its normal path remains short-lived Unix RPC: it validates the complete
+  `status.capabilities.paging_v1` metadata before requesting
+  `list_priority_page` with `{project:null,cwd:null}`, `cursor`, and limit 250.
+- Ordered pages preserve every daemon row and current workspace, effective-state,
+  branch, title truncation, and priority dialog field. An 8,612-row fake snapshot
+  remains immutable after a concurrent backing-list mutation.
+- Only one full traversal restarts on `snapshot-expired`; invalid cursors,
+  oversized rows/replies, repeated cursors, and changing totals stop without
+  looping and surface actionable existing error toasts.
+- Absent or mismatched capability metadata uses only the legacy `list_priority`
+  request. `swap_priority` remains unchanged and preserves its expected-priority
+  conflict toast without replacing the dialog from stale data.
+
+### Files
+
+| File | Action | Purpose |
+|---|---|---|
+| parent `ai/opencode-personal/plugins/priority-manager.ts` | Modified | Routes priority collection reads through the injected capability-gated page aggregator. |
+| parent `ai/opencode-personal/plugins/priority-manager.test.ts` | Modified | Adds dependency-injected fake-RPC pagination, mutation, retry, fallback, guard, conflict, and outage coverage without `mock.module`. |
+| `tasks.md`, `apply-progress.md` | Modified | Marks C5 complete and records strict-TDD evidence. |
+
+### TDD Cycle Evidence
+
+| Task | Test File | Layer | Safety Net | RED | GREEN | TRIANGULATE | REFACTOR |
+|---|---|---|---|---|---|---|---|
+| C5 | parent `ai/opencode-personal/plugins/priority-manager.test.ts` | Bun TUI integration with dependency-injected fake RPC | ✅ Focused priority-manager suite: 5/5 before C5. | ✅ Added the paged fake-RPC cases first; all eight new cases failed because `reconcilerClient` was ignored and no fake RPC calls reached `status`/`list_priority_page`. | ✅ Focused and parent Bun suites: 13/13 after routing `listPriority` through `requestVariableCollection`. | ✅ Exact metadata/pages and UI fields; 8,612 immutable rows after mutation; one expiry restart; invalid/oversized toasts; repeated cursor/total guards; absent/mismatched legacy fallback; swap conflict; outage. | ✅ Kept the existing high-level RPC seam for prior tests, added only the injected raw-client seam, and retained atomic swap behavior. |
+
+### Verification
+
+- Parent `bun test plugins/priority-manager.test.ts` — **13 passed**, 0 failed.
+- Parent `bun test` — **13 passed**, 0 failed.
+- Nested `bun test bin/lib/rpc.test.ts` — **10 passed**, 0 failed.
+- Nested `bun run typecheck` — passed.
+- Nested `cargo test --locked --test rpc` — **2 passed**, 0 failed.
+- The parent raw TypeScript command using the nested Bun/Node types reported the
+  pre-existing unchanged `TS18048` at `priority-manager.ts`'s
+  `api.command.register` call (`api.command` possibly undefined). The C5 diff
+  does not touch that call; it was not broadened beyond the assigned paging work.
+- No live OpenCode reload, daemon restart, installed-artifact change, socket
+  daemon, desktop, or graphical-session script was run.
+
+### Commit Boundary
+
+1. Parent `323259d` — `feat(priority): page priority manager RPC` (307 changed
+   lines; only `priority-manager.ts` and `priority-manager.test.ts`, below 800).
+2. This nested OpenSpec C5 evidence is a separate documentation-only local
+   commit. The parent gitlink remains unstaged.
+
+### Remaining Next Unit
+
+- [ ] **C6:** corrected-artifact staging/install gates only. C7 and all live
+  restart/OpenCode evidence remain untouched.

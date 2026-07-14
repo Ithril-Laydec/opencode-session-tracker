@@ -96,7 +96,7 @@ C1–C4 remain complete; this evidence-only correction does not change any compl
 
 See `apply-progress.md` for the strict-TDD RED/GREEN evidence and serial/parallel stress results.
 
-- [ ] **C5:** RED `ai/opencode-personal/plugins/priority-manager.test.ts` `list_priority_page` multi-page/`snapshot-expired` fakes; GREEN capability-gated ordered aggregation with default 100/max 250 rows in `priority-manager.ts` while retaining atomic `swap_priority`; REFACTOR and commit C5.
+- [x] **C5:** RED `ai/opencode-personal/plugins/priority-manager.test.ts` `list_priority_page` multi-page/`snapshot-expired` fakes; GREEN capability-gated ordered aggregation with default 100/max 250 rows in `priority-manager.ts` while retaining atomic `swap_priority`; REFACTOR and commit C5.
 - [ ] **C6:** RED mocked `system/session-reconciler/tests/install.bats` marker/artifact gates; GREEN safe corrected-artifact staging/install in `scripts/install.sh` and units, then REFACTOR and run hermetic Rust, Bun, and BATS checks before commit C6.
 - [ ] **C7:** RED hermetic daemon restart/readiness assertions; GREEN corrected artifacts until they pass, then—with explicit approval—restart only `session-reconciler`, verify status/snapshot/`paging_v1`, and separately wait for approval before OpenCode restart and publisher/UI verification; record evidence without completing Cutover or Rollback.
 
