@@ -68,10 +68,10 @@ Chain strategy: none
 - [x] 5.4 **N8c:** RED replay, malformed row, lock retry, and missing/unreadable/incompatible source tests; GREEN rollback, `cutover-backfill-v2` last-marker, three retries, and fail-closed no partial import.
 - [x] 5.5 **N8d:** RED actor/projection fakes for a backfilled row; GREEN historical-only storage with no binding, semantic item, liveness, restore candidate, or snapshot slot before validation.
 - [x] 5.6 **N8e:** RED no-legacy-writer/package tests; remove `bin/lib/{db.ts,schema.ts,writers.ts,trigger.ts}` and tests, then update `package.json` and `README.md` for daemon ownership.
-- [ ] 5.7 **P5 (reopened):** Do not update the parent gitlink yet. Correct the production CLI/import/RPC and installer-cutover gaps below with strict-TDD hermetic proof; only then rerun the final parent-gitlink gate.
+- [x] 5.7 **P5 (reopened):** Corrected production CLI/import/RPC and installer-cutover gaps with strict-TDD hermetic proof; the separate parent gitlink delivery is authorized by task 5.10 only.
 - [x] 5.8 **N9 corrective:** RED actual-binary integration tests; GREEN exact `daemon`/help/error CLI behavior, explicit fail-closed `import`, and all 13 stateful RPC DTO dispatches through the managed Unix socket with no direct database fallback.
 - [x] 5.9 **P5 corrective:** RED parent installer/unit and end-to-end cutover BATS/Rust integration tests; GREEN import while OpenCode is quiesced before daemon/restore service actions, with import failure preventing service actions and an isolated legacy/OpenCode/import/daemon/RPC flow.
-- [ ] 5.10 **P5 final gitlink:** After 5.8–5.9 and the full relevant Rust/Bun/BATS checks are green, commit nested final evidence first, then make one separate parent commit containing only the corrected gitlink.
+- [x] 5.10 **P5 final gitlink:** After 5.8–5.9 and the full relevant Rust/Bun/BATS checks passed, this final nested evidence is ready for the immediately following separate parent commit containing only the corrected gitlink.
 
 ## Manual Cutover and Rollback (Never Execute Automatically)
 

@@ -1298,9 +1298,9 @@ restore scripts, or the user's active conversation.
 ## N9 / P5 Corrective: Production Command, RPC, and Cutover Proof
 
 **Status:** Corrective tasks 5.8 and 5.9 are complete. The final P5 gitlink
-task 5.10 remains deliberately unchecked: it must point at the eventual nested
-evidence commit in a separate parent-only commit, after a final parent review.
-No manual cutover or rollback checkbox was changed.
+gate has passed its complete hermetic proof and this nested evidence is the
+target for the immediately following separate parent-only gitlink commit. No
+manual cutover or rollback checkbox was changed.
 
 ### Scope Delivered
 
@@ -1360,9 +1360,11 @@ No manual cutover or rollback checkbox was changed.
 - `git diff --check` passed for the nested correction and parent service paths.
 - No installed daemon, systemd user service, OpenCode session, i3, Kitty, Polybar, restore script, or user database was touched. The two actual-binary daemon tests used isolated temporary paths and terminated only their own child processes.
 
-### Remaining Gate
+### Final Gitlink Handoff
 
-- [ ] **5.7 / P5 final gitlink:** Run the final nested/parent review, commit this
-  nested correction and OpenSpec evidence, then make one separately staged
-  parent commit containing only the gitlink update. Do not execute manual
-  cutover or rollback as part of that delivery.
+- [x] **5.7 / 5.10 P5:** Final nested/parent review and all hermetic checks
+  passed. The immediately following parent commit changes only the nested
+  gitlink to this final evidence commit.
+- [ ] **Manual cutover / rollback:** Remain user-directed and unchecked. The
+  gitlink delivery must not install, start, stop, reload, or otherwise touch a
+  live service or desktop consumer.
