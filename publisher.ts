@@ -389,6 +389,7 @@ export class SessionObservationPublisher {
       this.inventoryRequested = false
       try {
         const payload = await buildInventoryPayload(this.options.client, this.options.cwd)
+        if (this.recoveryActive && this.retryPending) continue
         const sequence = this.reconnectInventorySequence
         this.enqueue(this.message("inventory", payload, sequence))
       } catch {

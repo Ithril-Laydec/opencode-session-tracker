@@ -328,6 +328,141 @@ describe("N6 — bounded publisher lifecycle", () => {
     })
   })
 
+  test("reconnects the same publisher after the daemon socket reappears", async () => {
+    const sent: any[] = []
+    const retryTimers: Array<{ callback: () => void; milliseconds: number }> = []
+    let intervalCallback: (() => void) | undefined
+    let daemonAvailable = true
+    const publisher = createSessionObservationPublisher({
+      client: {
+        session: {
+          list: async () => ({ data: [{ id: "ses-root" }] }),
+          status: async () => ({ data: { "ses-root": { type: "idle" } } }),
+          messages: async () => ({ data: [] }),
+        },
+        permission: { list: async () => ({ data: [] }) },
+        question: { list: async () => ({ data: [] }) },
+      },
+      sessionId: "ses-root",
+      cwd: "/project",
+      identity: {
+        opencode: { boot_id: "00000000-0000-4000-8000-000000000001", pid: 101, starttime_ticks: 11 },
+        kitty: null,
+      },
+      timer: {
+        setInterval: (callback: () => void) => {
+          intervalCallback = callback
+          return callback
+        },
+        clearInterval: () => {},
+        setTimeout: (callback: () => void, milliseconds: number) => {
+          retryTimers.push({ callback, milliseconds })
+          return callback
+        },
+        clearTimeout: () => {},
+      },
+      transport: {
+        send: async (line: string) => {
+          if (!daemonAvailable) throw new Error("daemon unavailable")
+          sent.push(JSON.parse(line))
+          return { ok: true }
+        },
+      },
+    })
+
+    publisher.start()
+    await publisher.flush()
+    daemonAvailable = false
+    intervalCallback!()
+    await publisher.flush()
+
+    expect(sent.map((message) => message.kind)).toEqual(["hello", "inventory"])
+    expect(retryTimers).toHaveLength(1)
+    expect(retryTimers[0]?.milliseconds).toBeGreaterThanOrEqual(1_000)
+
+    daemonAvailable = true
+    retryTimers.shift()!.callback()
+    await publisher.flush()
+
+    expect(sent.map((message) => message.kind)).toEqual([
+      "hello", "inventory", "hello", "inventory",
+    ])
+    expect(sent.filter((message) => message.kind === "hello")).toHaveLength(2)
+    expect(sent.filter((message) => message.kind === "inventory")).toHaveLength(2)
+    expect(publisher.stats().transportFailures).toBe(1)
+  })
+
+  test("keeps a reconnect hello ahead of an inventory already collecting during outage", async () => {
+    const sent: any[] = []
+    const retryTimers: Array<{ callback: () => void; milliseconds: number }> = []
+    let intervalCallback: (() => void) | undefined
+    let daemonAvailable = true
+    let inventoryBlocked = false
+    let releaseInventory!: () => void
+    const inventoryGate = new Promise<void>((resolve) => { releaseInventory = resolve })
+    const publisher = createSessionObservationPublisher({
+      client: {
+        session: {
+          list: async () => {
+            if (inventoryBlocked) await inventoryGate
+            return { data: [{ id: "ses-root" }] }
+          },
+          status: async () => ({ data: { "ses-root": { type: "idle" } } }),
+          messages: async () => ({ data: [] }),
+        },
+        permission: { list: async () => ({ data: [] }) },
+        question: { list: async () => ({ data: [] }) },
+      },
+      sessionId: "ses-root",
+      cwd: "/project",
+      identity: {
+        opencode: { boot_id: "00000000-0000-4000-8000-000000000001", pid: 101, starttime_ticks: 11 },
+        kitty: null,
+      },
+      timer: {
+        setInterval: (callback: () => void) => {
+          intervalCallback = callback
+          return callback
+        },
+        clearInterval: () => {},
+        setTimeout: (callback: () => void, milliseconds: number) => {
+          retryTimers.push({ callback, milliseconds })
+          return callback
+        },
+        clearTimeout: () => {},
+      },
+      transport: {
+        send: async (line: string) => {
+          if (!daemonAvailable) throw new Error("daemon unavailable")
+          sent.push(JSON.parse(line))
+          return { ok: true }
+        },
+      },
+    })
+
+    publisher.start()
+    await publisher.flush()
+    inventoryBlocked = true
+    daemonAvailable = false
+    intervalCallback!()
+    publisher.publishEvent({
+      type: "session.status",
+      properties: { sessionID: "ses-root", status: { type: "busy" } },
+    })
+    await Promise.resolve()
+    releaseInventory()
+    await publisher.flush()
+
+    daemonAvailable = true
+    retryTimers.shift()!.callback()
+    await publisher.flush()
+
+    expect(sent.map((message) => message.kind)).toEqual([
+      "hello", "inventory", "hello", "inventory",
+    ])
+    expect(publisher.stats().transportFailures).toBe(1)
+  })
+
   test("defers stale validation inventories without rehello spin and succeeds after liveness release", async () => {
     const sent: any[] = []
     const retryTimers: Array<{ callback: () => void; milliseconds: number }> = []
