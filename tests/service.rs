@@ -569,7 +569,7 @@ async fn managed_daemon_delivers_due_inventory_after_reconnect_without_stalling_
         publisher(
             PublisherKind::Event,
             4,
-            serde_json::json!({"name": "session.status", "session_id": "ses-root"}),
+            serde_json::json!({"name": "session.status", "session_id": "ses-root", "payload": {}}),
         ),
     )
     .await;
@@ -611,7 +611,7 @@ async fn managed_daemon_coalesces_a_due_inventory_request_until_the_actor_accept
         publisher(
             PublisherKind::Event,
             3,
-            serde_json::json!({"name": "session.status", "session_id": "ses-root"}),
+            serde_json::json!({"name": "session.status", "session_id": "ses-root", "payload": {}}),
         ),
     )
     .await;
@@ -641,7 +641,7 @@ async fn managed_daemon_coalesces_a_due_inventory_request_until_the_actor_accept
         publisher(
             PublisherKind::Event,
             5,
-            serde_json::json!({"name": "session.status", "session_id": "ses-root"}),
+            serde_json::json!({"name": "session.status", "session_id": "ses-root", "payload": {}}),
         ),
     )
     .await;

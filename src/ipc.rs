@@ -64,28 +64,9 @@ pub struct PublisherEnvelope {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct EventPayload {
-    pub name: EventName,
+    pub name: String,
     pub session_id: String,
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub enum EventName {
-    #[serde(rename = "session.status")]
-    SessionStatus,
-    #[serde(rename = "session.created")]
-    SessionCreated,
-    #[serde(rename = "session.updated")]
-    SessionUpdated,
-    #[serde(rename = "session.deleted")]
-    SessionDeleted,
-    #[serde(rename = "permission.asked")]
-    PermissionAsked,
-    #[serde(rename = "question.asked")]
-    QuestionAsked,
-    #[serde(rename = "question.v2.asked")]
-    QuestionV2Asked,
-    #[serde(rename = "message.updated")]
-    MessageUpdated,
+    pub payload: Value,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -157,9 +138,9 @@ impl PublisherEnvelope {
             PublisherKind::Event => serde_json::from_value::<EventPayload>(self.payload.clone())
                 .map_err(|_| ProtocolError::invalid("invalid event payload"))
                 .and_then(|event| {
-                    (!event.session_id.is_empty())
+                    (is_relevant_event_name(&event.name) && !event.session_id.is_empty())
                         .then_some(())
-                        .ok_or_else(|| ProtocolError::invalid("event session_id is required"))
+                        .ok_or_else(|| ProtocolError::invalid("invalid relevant event"))
                 }),
             PublisherKind::Inventory => {
                 serde_json::from_value::<InventoryPayload>(self.payload.clone())
@@ -178,6 +159,27 @@ impl PublisherEnvelope {
             }
         }
     }
+}
+
+fn is_relevant_event_name(name: &str) -> bool {
+    matches!(
+        name,
+        "session.created"
+            | "session.updated"
+            | "session.deleted"
+            | "session.status"
+            | "session.idle"
+            | "permission.asked"
+            | "permission.replied"
+            | "permission.v2.asked"
+            | "permission.v2.replied"
+            | "question.asked"
+            | "question.replied"
+            | "question.rejected"
+            | "question.v2.asked"
+            | "question.v2.replied"
+            | "question.v2.rejected"
+    )
 }
 
 #[derive(Deserialize)]

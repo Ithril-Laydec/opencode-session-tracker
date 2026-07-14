@@ -14,8 +14,8 @@ use std::{
 
 use session_reconciler::{
     ipc::{
-        is_recoverable_reply_error, Deadlines, IpcClient, IpcConfig, IpcServer, PublisherGate,
-        SocketConnector, SocketPath, MAX_LINE_BYTES,
+        is_recoverable_reply_error, Deadlines, EventPayload, IpcClient, IpcConfig, IpcServer,
+        PublisherGate, SocketConnector, SocketPath, MAX_LINE_BYTES,
     },
     rpc::ReplyEnvelope,
 };
@@ -24,6 +24,150 @@ static NEXT_TEMP_SOCKET: AtomicUsize = AtomicUsize::new(0);
 
 struct TempSocket {
     runtime_dir: PathBuf,
+}
+
+#[test]
+fn event_payload_shape_deserializes_raw_names_and_payload() {
+    for name in [
+        "session.created",
+        "session.updated",
+        "session.deleted",
+        "session.status",
+        "session.idle",
+        "permission.asked",
+        "permission.replied",
+        "permission.v2.asked",
+        "permission.v2.replied",
+        "question.asked",
+        "question.replied",
+        "question.rejected",
+        "question.v2.asked",
+        "question.v2.replied",
+        "question.v2.rejected",
+    ] {
+        let payload = serde_json::json!({
+            "name": name,
+            "session_id": "ses-raw",
+            "payload": {"requestID": "req-1", "answer": {"choice": "no"}},
+        });
+        let decoded: EventPayload = serde_json::from_value(payload).unwrap();
+        assert_eq!(decoded.name, name);
+        assert_eq!(decoded.payload["requestID"], "req-1");
+    }
+}
+
+fn event_payload(name: &str, sequence: u64) -> String {
+    format!(
+        r#"{{"name":"{name}","session_id":"ses-1","payload":{{"requestID":"req-{sequence}","nested":{{"answer":["no",1,true]}}}}}}"#
+    )
+}
+
+#[test]
+fn publisher_socket_validates_and_hands_off_all_relevant_events_with_raw_payload() {
+    let names = [
+        "session.created",
+        "session.updated",
+        "session.deleted",
+        "session.status",
+        "session.idle",
+        "permission.asked",
+        "permission.replied",
+        "permission.v2.asked",
+        "permission.v2.replied",
+        "question.asked",
+        "question.replied",
+        "question.rejected",
+        "question.v2.asked",
+        "question.v2.replied",
+        "question.v2.rejected",
+    ];
+    let temp_socket = TempSocket::new();
+    let config = IpcConfig::for_runtime(temp_socket.runtime_dir());
+    let socket_path = SocketPath::from_runtime(temp_socket.runtime_dir());
+    let count = names.len();
+    let server = IpcServer::bind(config).unwrap();
+    let server_thread = thread::spawn(move || {
+        let mut publishers = PublisherGate::default();
+        let mut accepted = Vec::new();
+        for _ in 0..=count {
+            server
+                .serve_publisher_with(&mut publishers, |message| {
+                    accepted.push(message.clone());
+                    ReplyEnvelope::accepted(message.request_id, serde_json::json!({}))
+                })
+                .unwrap();
+        }
+        accepted
+    });
+
+    assert!(transact(socket_path.as_path(), &hello(1)).ok);
+    for (sequence, name) in names.iter().enumerate() {
+        assert!(
+            transact(
+                socket_path.as_path(),
+                &publisher(
+                    "event",
+                    sequence as u64 + 2,
+                    &event_payload(name, sequence as u64)
+                )
+            )
+            .ok
+        );
+    }
+    let accepted = server_thread.join().unwrap();
+
+    assert_eq!(accepted.len(), names.len() + 1);
+    for (message, name) in accepted.iter().skip(1).zip(names) {
+        assert_eq!(message.payload["name"], name);
+        assert_eq!(
+            message.payload["payload"]["nested"]["answer"],
+            serde_json::json!(["no", 1, true])
+        );
+    }
+}
+
+fn assert_invalid_publisher(message: String, expected_message: &str) {
+    let temp_socket = TempSocket::new();
+    let config = IpcConfig::for_runtime(temp_socket.runtime_dir());
+    let socket_path = SocketPath::from_runtime(temp_socket.runtime_dir());
+    let server = IpcServer::bind(config).unwrap();
+    let server_thread = thread::spawn(move || {
+        let mut publishers = PublisherGate::default();
+        server.serve_publisher(&mut publishers).unwrap();
+        server.serve_publisher(&mut publishers).unwrap();
+    });
+    assert!(transact(socket_path.as_path(), &hello(1)).ok);
+    let rejected = transact(socket_path.as_path(), &message);
+    server_thread.join().unwrap();
+    assert!(!rejected.ok);
+    let error = rejected.error.unwrap();
+    assert_eq!(error.code, "INVALID_MESSAGE");
+    assert_eq!(error.message, expected_message);
+}
+
+#[test]
+fn publisher_socket_rejects_unknown_event_names_at_the_validation_boundary() {
+    assert_invalid_publisher(
+        publisher("event", 2, &event_payload("session.unknown", 1)),
+        "invalid relevant event",
+    );
+}
+
+#[test]
+fn publisher_socket_rejects_zero_sequence_at_the_validation_boundary() {
+    assert_invalid_publisher(
+        publisher("event", 0, &event_payload("session.status", 1)),
+        "publisher identity and session fields are required",
+    );
+}
+
+#[test]
+fn publisher_socket_rejects_malformed_process_identity_at_the_validation_boundary() {
+    assert_invalid_publisher(
+        publisher("event", 2, &event_payload("session.status", 1))
+            .replace("\"pid\":10", "\"pid\":0"),
+        "invalid process incarnation",
+    );
 }
 
 #[derive(Clone)]
@@ -236,7 +380,7 @@ fn publisher_socket_accepts_every_valid_publisher_dto() {
             &publisher(
                 "event",
                 3,
-                r#"{"name":"session.status","session_id":"ses-1"}"#,
+                r#"{"name":"session.status","session_id":"ses-1","payload":{}}"#,
             ),
         ),
         transact(
@@ -269,7 +413,7 @@ fn publisher_socket_rejects_an_event_older_than_an_accepted_inventory() {
         &publisher(
             "event",
             2,
-            r#"{"name":"session.status","session_id":"ses-1"}"#,
+            r#"{"name":"session.status","session_id":"ses-1","payload":{}}"#,
         ),
     );
     server_thread.join().unwrap();

@@ -1,5 +1,93 @@
 # Apply Progress: Rust Session Reconciler
 
+## E1 Gate Correction — Single Coverage Repair
+
+**Status:** Complete. The fresh gate failure was a test-evidence defect, not a
+production defect: the prior Rust test only deserialized `EventPayload` and did
+not reach `PublisherEnvelope::validate` or socket handoff. This one corrective
+pass adds deterministic boundary tests and makes no production-code change.
+
+### Corrected Boundary Evidence
+
+- Renamed the former shape-only test to
+  `event_payload_shape_deserializes_raw_names_and_payload`; it remains explicit
+  that it tests deserialization shape, not whitelist validation.
+- `publisher_socket_validates_and_hands_off_all_relevant_events_with_raw_payload`
+  sends a complete hello plus all 15 documented event envelopes through the
+  hermetic Unix server. The callback receives every accepted envelope, proving
+  the production `PublisherEnvelope::validate` whitelist and handoff path. It
+  asserts the nested raw JSON payload is unchanged.
+- `publisher_socket_rejects_unknown_event_names_at_the_validation_boundary`
+  proves `INVALID_MESSAGE` / `invalid relevant event`.
+- `publisher_socket_rejects_zero_sequence_at_the_validation_boundary` proves
+  `INVALID_MESSAGE` / `publisher identity and session fields are required`.
+- `publisher_socket_rejects_malformed_process_identity_at_the_validation_boundary`
+  proves `INVALID_MESSAGE` / `invalid process incarnation`.
+- Corrective tests initially passed against the existing implementation; no
+  production behavior change was demonstrated or made. The correction repairs
+  evidence only.
+
+### Corrective TDD Evidence
+
+| Task | Test File | RED | GREEN | Refactor |
+|---|---|---|---|---|
+| E1 gate correction | `tests/ipc.rs` | ✅ New boundary tests were written first; initial focused runs passed, confirming the defect was missing proof rather than behavior. | ✅ Four focused boundary tests passed, including 15 accepted names, unknown rejection, identity/sequence rejection, and raw socket handoff. | ✅ Renamed the shape-only test and formatted only the test file; no production code changed. |
+
+Focused commands: `cargo test --locked --test ipc publisher_socket_validates_and_hands_off_all_relevant_events_with_raw_payload`, `cargo test --locked --test ipc publisher_socket_rejects_unknown_event_names_at_the_validation_boundary`, `cargo test --locked --test ipc publisher_socket_rejects_zero_sequence_at_the_validation_boundary`, and `cargo test --locked --test ipc publisher_socket_rejects_malformed_process_identity_at_the_validation_boundary` — each passed 1/1.
+
+## E1: Event Envelope / Raw Event Contract
+
+**Status:** Complete. This bounded event-only work unit changes only the
+publisher/protocol boundary. It preserves the raw relevant OpenCode event name
+and `properties` payload, while retaining the documented publisher/process,
+session, profile, cwd, and monotonically increasing sequence envelope identity.
+Inventory collection, daemon reduction/store migration, consumer migration, C7,
+Cutover, and Rollback remain out of scope and unchecked.
+
+### Files
+
+| File | Action | Purpose |
+|---|---|---|
+| `publisher.ts` | Modified | Forward relevant session lifecycle/status/idle, permission legacy/v2, and question legacy/v2 events with raw properties; preserve sequence and identity envelope. |
+| `plugin.test.ts` | Modified | Behavioral publisher coverage for raw payload preservation and all E1 event names. |
+| `src/ipc.rs` | Modified | Accept the E1 event-name set without semantic enum coercion and retain raw JSON payload. |
+| `tests/ipc.rs`, `tests/service.rs` | Modified | Protocol fixtures and Rust boundary coverage for raw event payloads. |
+
+### TDD Cycle Evidence
+
+| Task | Test File | Layer | Safety Net | RED | GREEN | TRIANGULATE | REFACTOR |
+|---|---|---|---|---|---|---|---|
+| E1 | `plugin.test.ts` | Unit/integration (fake transport) | ✅ 16/16 focused plugin tests | ✅ `bun test plugin.test.ts -t 'forwards the raw relevant event type'` failed: event envelope was `{}` instead of raw name/payload. | ✅ Same command passed 1/1 after minimal publisher change. | ✅ Expanded first-event matrix covers all 15 lifecycle/status/idle, permission legacy/v2, and question legacy/v2 names; `bun test plugin.test.ts` passed 28/28. | ✅ Removed event-name rewriting for deprecated idle and kept payload extraction as a single boundary wrapper; full focused test stayed green. |
+| E1 | `tests/ipc.rs` | Integration (serde/protocol boundary) | ✅ 16/16 IPC tests | ✅ Initial E1 protocol test exposed the missing raw-name/payload DTO support. | ✅ Raw string names/payload support passed its focused test. | ✅ Corrective boundary evidence now proves all 15 names through validation/socket handoff plus rejection cases; final `cargo test --locked --test ipc` passed 21/21. | ✅ Shape-only test renamed; service fixtures updated only where the E1 payload field was required. |
+
+### Verification
+
+- RED commands/outcomes are recorded above; no production code was written before each RED test.
+- `bun test plugin.test.ts` — **28 passed**, 0 failed.
+- `cargo test --locked --test ipc` — **21 passed**, 0 failed.
+- `cargo test --locked --test service` — **19 passed**, 0 failed.
+- `bun test` — **165 passed**, 0 failed.
+- `bun run typecheck` — passed.
+- `cargo test --locked --no-fail-fast` — **all Rust tests passed** on the final rerun (0 failures, 0 doctests); the earlier two stale service-fixture failures were resolved by the E1 fixture update.
+- No live i3, Kitty, restore, daemon, OpenCode, systemd, installer, signal, or session command was run. No commit was created.
+
+### Remaining Units
+
+- [ ] E2 plugin simplification
+- [ ] E3 daemon reducer/store migration
+- [ ] E4 consumer/snapshot verification
+- [ ] E5 removal/migration
+- [ ] E6 hermetic tests
+- [ ] E7 live cutover
+- [ ] C7, Cutover, and Rollback remain unchecked.
+
+### Workload / Boundary
+
+- Mode: no-PR local work-unit; intentionally uncommitted for fresh parent review.
+- Current work unit: E1 — event envelope/spec changes.
+- Boundary: raw publisher/protocol event contract only; no E2+ behavior.
+- Changed-line actual: **328 additions / 37 deletions (365 total)** across implementation, tests, fixtures, tasks, and apply-progress; under the 400-line unit budget.
+
 ## Superseding Architecture Status — Event-Only Correction
 
 The implementation and test evidence below is preserved as historical fact. Its completed inventory-specific work (2-second publisher inventories, `InventoryDue` bridge, inventory-only semantic confirmation, five-second semantic degradation, message/cost SDK refresh, and complete-inventory replacement) is **obsolete and scheduled for removal**; it is not active architecture. The active replacement is raw-event transport only: the plugin forwards relevant original events after the first session-ID event binds its source, while the daemon reduces accepted events on arrival into materialized facts and atomically publishes snapshots. It performs no semantic inventory or SDK query. Liveness validation remains separate and cannot create semantic confirmation. C7/current live cutover is **not complete** and remains blocked by this event-only correction.

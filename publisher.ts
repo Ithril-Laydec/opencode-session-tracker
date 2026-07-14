@@ -188,17 +188,23 @@ const realTimer: PublisherTimer = {
   clearTimeout: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
 }
 
-function eventHint(event: any): { name: string; sessionId: string } | undefined {
+function eventHint(event: any): { name: string; sessionId: string; payload: unknown } | undefined {
   const eventNames: Record<string, string> = {
     "session.status": "session.status",
-    "session.idle": "session.status",
+    "session.idle": "session.idle",
     "session.created": "session.created",
     "session.updated": "session.updated",
     "session.deleted": "session.deleted",
     "permission.asked": "permission.asked",
+    "permission.replied": "permission.replied",
+    "permission.v2.asked": "permission.v2.asked",
+    "permission.v2.replied": "permission.v2.replied",
     "question.asked": "question.asked",
+    "question.replied": "question.replied",
+    "question.rejected": "question.rejected",
     "question.v2.asked": "question.v2.asked",
-    "message.updated": "message.updated",
+    "question.v2.replied": "question.v2.replied",
+    "question.v2.rejected": "question.v2.rejected",
   }
   const name = eventNames[event?.type]
   const sessionId = stringField(
@@ -206,7 +212,7 @@ function eventHint(event: any): { name: string; sessionId: string } | undefined 
       ?? event?.properties?.info?.sessionID
       ?? event?.properties?.info?.id,
   )
-  return name && sessionId ? { name, sessionId } : undefined
+  return name && sessionId ? { name, sessionId, payload: event?.properties ?? {} } : undefined
 }
 
 function encode(message: PublisherMessage): string | undefined {
@@ -293,7 +299,11 @@ export class SessionObservationPublisher {
     const hint = eventHint(event)
     if (!hint) return
     if (!this.hello) this.activate(hint.sessionId)
-    const message = this.message("event", { name: hint.name, session_id: hint.sessionId })
+    const message = this.message("event", {
+      name: hint.name,
+      session_id: hint.sessionId,
+      payload: hint.payload,
+    })
     if (this.initialInventoryPending || this.pendingValidation || this.retryPending) {
       if (this.heldEvents.length === this.queueCapacity) this.statsValue.dropped++
       else this.heldEvents.push(message)

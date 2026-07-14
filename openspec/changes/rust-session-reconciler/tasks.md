@@ -6,7 +6,7 @@ Completed N5/N6 inventory cadence, `InventoryDue`, confirmation/degradation, SDK
 
 | Order | Future reviewable work unit | Scope |
 |---|---|---|
-| E1 | Event envelope/spec changes | Raw event names/payload preservation and sequence contract. |
+| E1 [x] | Event envelope/spec changes | Raw event names/payload preservation and sequence contract. |
 | E2 | Plugin simplification | Remove inventory/query/resync/cost-refresh semantics; first-event binding only. |
 | E3 | Daemon reducer/store migration | Materialized event reducer, distinct request-ID sets, affected-root snapshot updates. |
 | E4 | Consumer/snapshot verification | One-second read-only Polybar; no poll-time reduction. |

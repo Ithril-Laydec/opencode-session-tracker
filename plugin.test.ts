@@ -619,9 +619,20 @@ describe("N6 — bounded publisher lifecycle", () => {
 
   for (const event of [
     { type: "session.created", properties: { sessionID: "ses-new" } },
+    { type: "session.updated", properties: { sessionID: "ses-new" } },
+    { type: "session.deleted", properties: { sessionID: "ses-new" } },
     { type: "session.status", properties: { sessionID: "ses-new", status: { type: "idle" } } },
+    { type: "session.idle", properties: { sessionID: "ses-new" } },
     { type: "permission.asked", properties: { sessionID: "ses-new" } },
+    { type: "permission.replied", properties: { sessionID: "ses-new" } },
+    { type: "permission.v2.asked", properties: { sessionID: "ses-new" } },
+    { type: "permission.v2.replied", properties: { sessionID: "ses-new" } },
     { type: "question.asked", properties: { sessionID: "ses-new" } },
+    { type: "question.replied", properties: { sessionID: "ses-new" } },
+    { type: "question.rejected", properties: { sessionID: "ses-new" } },
+    { type: "question.v2.asked", properties: { sessionID: "ses-new" } },
+    { type: "question.v2.replied", properties: { sessionID: "ses-new" } },
+    { type: "question.v2.rejected", properties: { sessionID: "ses-new" } },
   ]) {
     test(`binds a new session from its first ${event.type} event`, async () => {
       const sent: any[] = []
@@ -655,12 +666,48 @@ describe("N6 — bounded publisher lifecycle", () => {
 
       expect(sent.map((message) => message.kind)).toEqual(["hello", "inventory", "event"])
       expect(sent.map((message) => message.session_id)).toEqual(["ses-new", "ses-new", "ses-new"])
-      expect(sent[2].payload).toEqual({ name: event.type, session_id: "ses-new" })
+      expect(sent[2].payload).toEqual({
+        name: event.type,
+        session_id: "ses-new",
+        payload: event.properties,
+      })
     })
   }
 })
 
 describe("N6 — OpenCode hook boundary", () => {
+  test("forwards the raw relevant event type and properties in the event envelope", async () => {
+    const sent: any[] = []
+    const publisher = createSessionObservationPublisher({
+      client: {
+        session: { list: async () => ({ data: [] }), status: async () => ({ data: {} }), messages: async () => ({ data: [] }) },
+        permission: { list: async () => ({ data: [] }) },
+        question: { list: async () => ({ data: [] }) },
+      },
+      sessionId: "ses-raw",
+      cwd: "/project",
+      identity: {
+        opencode: { boot_id: "00000000-0000-4000-8000-000000000001", pid: 101, starttime_ticks: 11 },
+        kitty: null,
+      },
+      timer: { setInterval: () => undefined, clearInterval: () => {} },
+      transport: { send: async (line: string) => { sent.push(JSON.parse(line)); return { ok: true } } },
+    })
+
+    publisher.start()
+    publisher.publishEvent({
+      type: "question.v2.rejected",
+      properties: { sessionID: "ses-raw", requestID: "req-1", answer: { choice: "no" } },
+    })
+    await publisher.flush()
+
+    expect(sent.at(-1).payload).toEqual({
+      name: "question.v2.rejected",
+      session_id: "ses-raw",
+      payload: { sessionID: "ses-raw", requestID: "req-1", answer: { choice: "no" } },
+    })
+  })
+
   test("starts a publisher once and delegates event and disposal hooks without awaiting transport", async () => {
     const published: unknown[] = []
     let stopCalls = 0
