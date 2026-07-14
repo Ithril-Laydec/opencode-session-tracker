@@ -73,7 +73,7 @@ Cutover, and Rollback remain out of scope and unchecked.
 
 ### Remaining Units
 
-- [ ] E2 plugin simplification
+- [x] E2 plugin simplification
 - [ ] E3 daemon reducer/store migration
 - [ ] E4 consumer/snapshot verification
 - [ ] E5 removal/migration
@@ -84,9 +84,7 @@ Cutover, and Rollback remain out of scope and unchecked.
 ### Workload / Boundary
 
 - Mode: no-PR local work-unit; intentionally uncommitted for fresh parent review.
-- Current work unit: E1 — event envelope/spec changes.
-- Boundary: raw publisher/protocol event contract only; no E2+ behavior.
-- Changed-line actual: **328 additions / 37 deletions (365 total)** across implementation, tests, fixtures, tasks, and apply-progress; under the 400-line unit budget.
+- Current work unit: E2 correction approved by Engram #7105; RED transport tests exposed missing active contracts, GREEN active tests `bounds raw delivery while the daemon is unavailable or backpressured`, `reconnects with hello and resumes raw events without semantic resync`, and `sends one clean goodbye and ignores events after shutdown` pass; obsolete inventory suite deleted (588 test-line deletions), active `bun test` is 145/145 with no skips, typecheck passes, and only the narrow post-shutdown event guard was corrected in production. E3+ remain untouched; no commit yet.
 
 ## Superseding Architecture Status — Event-Only Correction
 

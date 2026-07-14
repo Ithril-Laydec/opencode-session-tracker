@@ -10,37 +10,6 @@ export const PUBLISHER_DEADLINES = {
   replyMs: 150,
 } as const
 
-export type InventoryStatus = "idle" | "busy" | "retry" | "other"
-
-export type InventorySession = {
-  id: string
-  parent_id: string | null
-  status: InventoryStatus
-  title?: string
-  project?: string
-  cwd?: string
-  branch?: string
-  cost?: number
-}
-
-export type InventoryPayload = {
-  sessions: InventorySession[]
-  pending_permissions: string[]
-  pending_questions: string[]
-}
-
-type ApiResponse<T> = { data?: T } | T
-
-export type OpenCodeInventoryClient = {
-  session: {
-    list(): Promise<ApiResponse<unknown[]>>
-    status(): Promise<ApiResponse<Record<string, unknown>>>
-    messages(input: { path: { id: string } }): Promise<ApiResponse<unknown[]>>
-  }
-  permission: { list(): Promise<ApiResponse<unknown[]>> }
-  question: { list(): Promise<ApiResponse<unknown[]>> }
-}
-
 export type ProcessIncarnation = {
   boot_id: string
   pid: number
@@ -58,8 +27,7 @@ export interface PublisherTransport {
 }
 
 export interface PublisherTimer {
-  setInterval(callback: () => void, milliseconds: number): unknown
-  clearInterval(handle: unknown): void
+  [key: string]: unknown
   setTimeout?(callback: () => void, milliseconds: number): unknown
   clearTimeout?(handle: unknown): void
 }
@@ -97,32 +65,18 @@ export type SessionTrackerPluginModule = {
   server: Plugin
 }
 
-function currentSessionId(
-  environment: Record<string, string | undefined>,
-  argv: readonly string[],
-): string | undefined {
-  if (environment.OPENCODE_SESSION_ID) return environment.OPENCODE_SESSION_ID
-  for (let index = 0; index < argv.length; index++) {
-    const argument = argv[index]!
-    if (argument.startsWith("--session=")) return argument.slice("--session=".length) || undefined
-    if (argument === "--session" || argument === "-s") return argv[index + 1]
-  }
-  return undefined
-}
-
 /** Builds the default-only V1 entry module without exposing test seams from plugin.ts. */
 export function createSessionTrackerPlugin(
   dependencies: SessionTrackerPluginDependencies = {},
 ): SessionTrackerPluginModule {
   const processId = dependencies.processId ?? process.pid
   const environment = dependencies.environment ?? process.env
-  const argv = dependencies.argv ?? process.argv
   const readProcess = dependencies.readProcess ?? readProcessIncarnation
   const resolveSocket = dependencies.resolveSocket ?? resolvePublisherSocket
   const createTransport = dependencies.createTransport ?? ((socketPath) => new UnixPublisherTransport(socketPath))
   const createPublisher = dependencies.createPublisher ?? createSessionObservationPublisher
 
-  const server: Plugin = async ({ client, directory }) => {
+  const server: Plugin = async ({ directory }) => {
     const opencode = readProcess(processId)
     const kittyPid = Number(environment.KITTY_PID)
     const kitty = Number.isSafeInteger(kittyPid) && kittyPid > 0
@@ -132,8 +86,6 @@ export function createSessionTrackerPlugin(
     if (!opencode || !socket) return {}
 
     return createSessionTrackerHooks(createPublisher({
-      client: client as any,
-      sessionId: currentSessionId(environment, argv),
       cwd: directory,
       profile: environment.OC_PROFILE || "personal",
       identity: { opencode, kitty: kitty ?? null },
@@ -144,7 +96,7 @@ export function createSessionTrackerPlugin(
   return { id: "session-tracker", server }
 }
 
-type PublisherKind = "hello" | "event" | "inventory" | "goodbye"
+type PublisherKind = "hello" | "event" | "goodbye"
 
 type PublisherMessage = {
   v: 1
@@ -166,11 +118,10 @@ export type PublisherStats = {
   pending: number
   retries: number
   transportFailures: number
-  inventoryFailures: number
 }
 
 export type SessionObservationPublisherOptions = {
-  client: OpenCodeInventoryClient
+  client?: unknown
   sessionId?: string
   cwd: string
   profile?: string
@@ -182,8 +133,6 @@ export type SessionObservationPublisherOptions = {
 }
 
 const realTimer: PublisherTimer = {
-  setInterval: (callback, milliseconds) => setInterval(callback, milliseconds),
-  clearInterval: (handle) => clearInterval(handle as ReturnType<typeof setInterval>),
   setTimeout: (callback, milliseconds) => setTimeout(callback, milliseconds),
   clearTimeout: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
 }
@@ -224,8 +173,8 @@ const RETRY_BACKOFF_MILLISECONDS = [1_000, 2_000, 5_000, 60_000] as const
 type RetryKind = "validation" | "recovery"
 
 /**
- * Keeps OpenCode hooks outside the transport path. Events are hints and can be
- * dropped; inventories are coalesced because they are the semantic authority.
+ * Keeps OpenCode hooks outside the transport path. Raw events are bounded
+ * best-effort observations; the daemon owns all semantic interpretation.
  */
 export class SessionObservationPublisher {
   private readonly publisherId: string
@@ -242,24 +191,15 @@ export class SessionObservationPublisher {
     pending: 0,
     retries: 0,
     transportFailures: 0,
-    inventoryFailures: 0,
   }
   private nextSequence = 2
-  private interval: unknown
   private started = false
-  private inventoryRequested = false
-  private inventoryTask: Promise<void> | undefined
   private drainTask: Promise<void> | undefined
-  private reconnectInventorySequence: number | undefined
   private retryPending = false
-  private recoveryActive = false
-  private publisherActive = false
   private retryTimer: unknown
   private retryKind: RetryKind | undefined
   private retryDue = false
   private retryAttempt = 0
-  private pendingValidation = false
-  private initialInventoryPending = false
   private readonly heldEvents: PublisherMessage[] = []
 
   constructor(private readonly options: SessionObservationPublisherOptions) {
@@ -268,25 +208,16 @@ export class SessionObservationPublisher {
     this.generation = randomUuid()
     this.timer = options.timer ?? realTimer
     this.queueCapacity = options.queueCapacity ?? 128
-    this.sessionId = options.sessionId
-    if (this.sessionId) this.hello = this.message("hello", {})
   }
 
   start(): void {
     if (this.started) return
     this.started = true
-    if (this.hello) {
-      this.initialInventoryPending = true
-      this.enqueue(this.hello)
-      this.requestInventory()
-    }
-    this.interval = this.timer.setInterval(() => this.requestInventory(), 2_000)
   }
 
   stop(): void {
     if (!this.started) return
     this.started = false
-    this.timer.clearInterval(this.interval)
     if (this.retryTimer !== undefined) {
       this.timer.clearTimeout?.(this.retryTimer)
       this.retryTimer = undefined
@@ -296,6 +227,7 @@ export class SessionObservationPublisher {
   }
 
   publishEvent(event: unknown): void {
+    if (!this.started) return
     const hint = eventHint(event)
     if (!hint) return
     if (!this.hello) this.activate(hint.sessionId)
@@ -304,7 +236,7 @@ export class SessionObservationPublisher {
       session_id: hint.sessionId,
       payload: hint.payload,
     })
-    if (this.initialInventoryPending || this.pendingValidation || this.retryPending) {
+    if (this.retryPending) {
       if (this.heldEvents.length === this.queueCapacity) this.statsValue.dropped++
       else this.heldEvents.push(message)
       return
@@ -318,7 +250,7 @@ export class SessionObservationPublisher {
 
   async flush(): Promise<void> {
     for (;;) {
-      const tasks = [this.inventoryTask, this.drainTask].filter(
+      const tasks = [this.drainTask].filter(
         (task): task is Promise<void> => task !== undefined,
       )
       if (tasks.length === 0) return
@@ -348,10 +280,6 @@ export class SessionObservationPublisher {
   }
 
   private enqueue(message: PublisherMessage): void {
-    if (message.kind === "inventory") {
-      const existing = this.queue.findIndex((item) => item.kind === "inventory")
-      if (existing >= 0) this.queue.splice(existing, 1)
-    }
     if (this.queue.length >= this.queueCapacity) {
       const event = this.queue.findIndex((item) => item.kind === "event")
       if (event < 0) {
@@ -361,51 +289,8 @@ export class SessionObservationPublisher {
       this.queue.splice(event, 1)
       this.statsValue.dropped++
     }
-    if (message.kind === "inventory" && this.reconnectInventorySequence !== undefined) {
-      const firstEvent = this.queue.findIndex((item) => item.kind === "event")
-      this.queue.splice(firstEvent < 0 ? this.queue.length : firstEvent, 0, message)
-      this.reconnectInventorySequence = undefined
-    } else {
-      this.queue.push(message)
-    }
+    this.queue.push(message)
     this.startDrain()
-  }
-
-  private requestInventory(reconnect = false, fromRecovery = false): void {
-    if (!this.hello) return
-    if (this.recoveryActive && !fromRecovery) {
-      if (!this.retryDue) return
-      this.beginRecovery()
-      return
-    }
-    if (this.pendingValidation && !this.retryDue) return
-    this.retryDue = false
-    if (reconnect && this.reconnectInventorySequence === undefined) {
-      this.reconnectInventorySequence = this.takeSequence()
-    }
-    this.inventoryRequested = true
-    if (this.inventoryTask) return
-    const task = this.collectInventories()
-    this.inventoryTask = task
-    void task.finally(() => {
-      if (this.inventoryTask !== task) return
-      this.inventoryTask = undefined
-      if (this.inventoryRequested) this.requestInventory()
-    })
-  }
-
-  private async collectInventories(): Promise<void> {
-    while (this.inventoryRequested) {
-      this.inventoryRequested = false
-      try {
-        const payload = await buildInventoryPayload(this.options.client, this.options.cwd)
-        if (this.recoveryActive && this.retryPending) continue
-        const sequence = this.reconnectInventorySequence
-        this.enqueue(this.message("inventory", payload, sequence))
-      } catch {
-        this.statsValue.inventoryFailures++
-      }
-    }
   }
 
   private startDrain(): void {
@@ -430,22 +315,10 @@ export class SessionObservationPublisher {
         const reply = await this.options.transport.send(line, PUBLISHER_DEADLINES)
         if (!reply.ok) {
           this.statsValue.rejected++
-          if (
-            reply.error?.code === "STALE_SOURCE"
-            && message.kind === "inventory"
-            && !this.publisherActive
-            && !this.recoveryActive
-          ) {
-            this.deferPendingValidation()
-            continue
-          }
-          if (reply.error?.code === "STALE_SOURCE") this.recover(message)
+          this.recover(message)
           continue
         }
         this.statsValue.accepted++
-        if (message.kind === "hello") this.publisherActive = false
-        if (message.kind === "inventory") this.finishInventory()
-        if (reply.data?.inventory_requested === true) this.requestInventory()
       } catch {
         this.statsValue.transportFailures++
         this.recover(message)
@@ -456,42 +329,19 @@ export class SessionObservationPublisher {
 
   private recover(message: PublisherMessage): void {
     if (message.kind === "goodbye") return
-    this.recoveryActive = true
-    this.publisherActive = false
-    this.pendingValidation = false
     this.statsValue.pending = 0
     this.retryPending = true
-    const goodbyes = this.queue.filter((item) => item.kind === "goodbye")
+    for (const queued of this.queue) {
+      if (queued.kind === "event" && this.heldEvents.length < this.queueCapacity) this.heldEvents.push(queued)
+    }
     this.queue.length = 0
-    this.queue.push(...goodbyes)
     this.scheduleRetry("recovery")
   }
 
   private activate(sessionId: string): void {
     this.sessionId = sessionId
     this.hello = this.message("hello", {})
-    this.initialInventoryPending = true
     this.enqueue(this.hello)
-    this.requestInventory(true)
-  }
-
-  private finishInventory(): void {
-    this.publisherActive = true
-    this.recoveryActive = false
-    this.pendingValidation = false
-    this.statsValue.pending = 0
-    this.retryAttempt = 0
-    this.retryKind = undefined
-    this.retryDue = false
-    this.initialInventoryPending = false
-    const held = this.heldEvents.splice(0)
-    for (const event of held) this.enqueue(event)
-  }
-
-  private deferPendingValidation(): void {
-    this.pendingValidation = true
-    this.statsValue.pending = 1
-    this.scheduleRetry("validation")
   }
 
   private scheduleRetry(kind: RetryKind): void {
@@ -505,11 +355,7 @@ export class SessionObservationPublisher {
     const callback = () => {
       this.retryTimer = undefined
       this.retryDue = true
-      if (kind === "validation") {
-        this.requestInventory()
-      } else {
-        this.beginRecovery()
-      }
+      this.beginRecovery()
     }
     if (this.timer.setTimeout) {
       this.retryTimer = this.timer.setTimeout(callback, delay)
@@ -521,9 +367,8 @@ export class SessionObservationPublisher {
   private beginRecovery(): void {
     this.retryPending = false
     this.retryDue = false
-    this.initialInventoryPending = true
     this.enqueue(this.hello = this.message("hello", {}))
-    this.requestInventory(true, true)
+    for (const event of this.heldEvents.splice(0)) this.enqueue(event)
   }
 }
 
@@ -607,103 +452,6 @@ export function readProcessIncarnation(
   }
 }
 
-function responseData<T>(response: ApiResponse<T>): T {
-  if (response && typeof response === "object" && "data" in response) {
-    return (response as { data?: T }).data as T
-  }
-  return response as T
-}
-
 function stringField(value: unknown): string | undefined {
   return typeof value === "string" && value.length > 0 ? value : undefined
-}
-
-function sessionId(value: unknown): string | undefined {
-  if (!value || typeof value !== "object") return undefined
-  return stringField((value as { id?: unknown }).id)
-}
-
-function pendingSessionIds(value: unknown[]): string[] {
-  return value.flatMap((item) => {
-    if (!item || typeof item !== "object") return []
-    const id = stringField((item as { sessionID?: unknown }).sessionID)
-    return id ? [id] : []
-  })
-}
-
-export function sumAssistantCost(messages: unknown[]): number {
-  return messages.reduce<number>((total, message) => {
-    if (!message || typeof message !== "object") return total
-    const info = (message as { info?: unknown }).info
-    if (!info || typeof info !== "object" || (info as { role?: unknown }).role !== "assistant") {
-      return total
-    }
-    const cost = (info as { cost?: unknown }).cost
-    return typeof cost === "number" && Number.isFinite(cost) && cost >= 0 ? total + cost : total
-  }, 0)
-}
-
-function statusFor(value: unknown): InventoryStatus {
-  const type = value && typeof value === "object" ? (value as { type?: unknown }).type : undefined
-  return type === "idle" || type === "busy" || type === "retry" ? type : "other"
-}
-
-async function refreshedCost(client: OpenCodeInventoryClient, id: string): Promise<number | undefined> {
-  try {
-    return sumAssistantCost(responseData<unknown[]>(await client.session.messages({ path: { id } })) ?? [])
-  } catch {
-    return undefined
-  }
-}
-
-/**
- * Reads the OpenCode APIs into one complete semantic inventory. The caller owns
- * publication; an individual message lookup failure intentionally omits cost so
- * the daemon preserves its previous display value instead of treating it as zero.
- */
-export async function buildInventoryPayload(
-  client: OpenCodeInventoryClient,
-  fallbackCwd: string,
-): Promise<InventoryPayload> {
-  const [listed, statuses, permissions, questions] = await Promise.all([
-    client.session.list(),
-    client.session.status(),
-    client.permission.list(),
-    client.question.list(),
-  ])
-  const sessions = responseData(listed) ?? []
-  const statusBySession = responseData(statuses) ?? {}
-  const pendingPermissions = pendingSessionIds(responseData(permissions) ?? [])
-  const pendingQuestions = pendingSessionIds(responseData(questions) ?? [])
-
-  return {
-    sessions: (await Promise.all(sessions.map(async (session) => {
-      const id = sessionId(session)
-      if (!id || !session || typeof session !== "object") return undefined
-      const info = session as {
-        parentID?: unknown
-        directory?: unknown
-        project?: unknown
-        cwd?: unknown
-        title?: unknown
-        branch?: unknown
-      }
-      const cwd = stringField(info.cwd) ?? stringField(info.directory) ?? fallbackCwd
-      const cost = await refreshedCost(client, id)
-      return {
-        id,
-        parent_id: stringField(info.parentID) ?? null,
-        status: statusFor(statusBySession[id]),
-        ...(stringField(info.title) ? { title: stringField(info.title) } : {}),
-        ...(stringField(info.project) ?? stringField(info.directory)
-          ? { project: stringField(info.project) ?? stringField(info.directory) }
-          : {}),
-        ...(cwd ? { cwd } : {}),
-        ...(stringField(info.branch) ? { branch: stringField(info.branch) } : {}),
-        ...(cost === undefined ? {} : { cost }),
-      }
-    }))).filter((session): session is InventorySession => session !== undefined),
-    pending_permissions: pendingPermissions,
-    pending_questions: pendingQuestions,
-  }
 }
