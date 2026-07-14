@@ -9,6 +9,21 @@ pub const DEFAULT_PAGE_LIMIT: u16 = 100;
 pub const MAX_PAGE_LIMIT: u16 = 250;
 pub const MAX_REPLY_BYTES: usize = 65_536;
 
+pub fn paging_v1_capabilities() -> PagingV1Capabilities {
+    PagingV1Capabilities {
+        operations: vec![
+            "list_page".into(),
+            "match_prefix_page".into(),
+            "list_priority_page".into(),
+            "restore_candidates_page".into(),
+            "active_kitty_targets_page".into(),
+        ],
+        default_limit: DEFAULT_PAGE_LIMIT,
+        max_limit: MAX_PAGE_LIMIT,
+        max_reply_bytes: MAX_REPLY_BYTES,
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProtocolError {
     pub code: &'static str,
@@ -199,22 +214,15 @@ impl RpcRequest {
             | RpcOperation::RestoreCandidates {}
             | RpcOperation::ActiveKittyTargets {}
             | RpcOperation::Status {} => true,
-            RpcOperation::ListPage { cursor, limit, .. }
-            | RpcOperation::ListPriorityPage { cursor, limit, .. }
-            | RpcOperation::RestoreCandidatesPage { cursor, limit }
-            | RpcOperation::ActiveKittyTargetsPage { cursor, limit } => {
-                cursor.as_deref().is_none_or(non_empty)
-                    && limit.is_none_or(|limit| (1..=MAX_PAGE_LIMIT).contains(&limit))
+            RpcOperation::ListPage { limit, .. }
+            | RpcOperation::ListPriorityPage { limit, .. }
+            | RpcOperation::RestoreCandidatesPage { limit, .. }
+            | RpcOperation::ActiveKittyTargetsPage { limit, .. } => {
+                limit.is_none_or(|limit| (1..=MAX_PAGE_LIMIT).contains(&limit))
             }
             RpcOperation::MatchPrefix { prefix } => non_empty(prefix),
-            RpcOperation::MatchPrefixPage {
-                prefix,
-                cursor,
-                limit,
-            } => {
-                non_empty(prefix)
-                    && cursor.as_deref().is_none_or(non_empty)
-                    && limit.is_none_or(|limit| (1..=MAX_PAGE_LIMIT).contains(&limit))
+            RpcOperation::MatchPrefixPage { prefix, limit, .. } => {
+                non_empty(prefix) && limit.is_none_or(|limit| (1..=MAX_PAGE_LIMIT).contains(&limit))
             }
             RpcOperation::SessionDetail { session_id }
             | RpcOperation::SetPriority { session_id, .. }
@@ -308,6 +316,20 @@ pub struct StatusData {
     pub ipc_reply_failures: u64,
     pub snapshot_failures: u64,
     pub snapshot_retry_pending: bool,
+    pub capabilities: StatusCapabilities,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct StatusCapabilities {
+    pub paging_v1: PagingV1Capabilities,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct PagingV1Capabilities {
+    pub operations: Vec<String>,
+    pub default_limit: u16,
+    pub max_limit: u16,
+    pub max_reply_bytes: usize,
 }
 
 fn is_uuid_v4(value: &str) -> bool {

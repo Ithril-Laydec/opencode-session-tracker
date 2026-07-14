@@ -207,6 +207,10 @@ impl PageRegistry {
         Ok(snapshot.clone())
     }
 
+    pub fn cursor_offset(&self, cursor: &str) -> Result<usize, PagingError> {
+        parse_cursor(cursor).map(|(_, _, offset)| offset)
+    }
+
     pub fn purge(&mut self, now: u64) {
         let expired = self
             .snapshots

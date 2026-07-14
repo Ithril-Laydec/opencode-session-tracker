@@ -506,7 +506,8 @@ impl ImportError {
                 StoreError::InvalidDisplayCost
                 | StoreError::SessionNotFound
                 | StoreError::PriorityConflict
-                | StoreError::InvalidArgument,
+                | StoreError::InvalidArgument
+                | StoreError::Paging(_),
             )
             | Self::InvalidStatus(_) => false,
         }

@@ -7,7 +7,7 @@ use std::{
     },
 };
 
-use serde_json::Value;
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::{
@@ -17,7 +17,11 @@ use crate::{
         ObservationResult, ProcessIdentity, PublisherSource, SemanticItem, SemanticStatus,
     },
     ipc::{GoodbyePayload, InventoryPayload, InventoryStatus, PublisherEnvelope, PublisherKind},
-    rpc::{ReplyEnvelope, RpcOperation, StatusData},
+    paging::{PageFilters, PageOperation, PageRegistry, PageRows, PagingError},
+    rpc::{
+        paging_v1_capabilities, ReplyEnvelope, RpcOperation, StatusCapabilities, StatusData,
+        DEFAULT_PAGE_LIMIT, MAX_PAGE_LIMIT, MAX_REPLY_BYTES,
+    },
     snapshot::{Slot, Snapshot},
     store::{DisplayMetadata, SemanticRecord, Store, StoreError},
 };
@@ -116,6 +120,7 @@ pub struct Actor {
     active_sources: Vec<InventoryRequest>,
     inventory_due: Vec<InventoryRequest>,
     metrics: RuntimeMetrics,
+    paging: PageRegistry,
 }
 
 #[derive(Clone)]
@@ -145,6 +150,7 @@ impl Actor {
             active_sources: Vec::new(),
             inventory_due: Vec::new(),
             metrics,
+            paging: PageRegistry::default(),
         }
     }
 
@@ -176,6 +182,7 @@ impl Actor {
             active_sources: Vec::new(),
             inventory_due: Vec::new(),
             metrics,
+            paging: PageRegistry::default(),
         })
     }
 
@@ -226,6 +233,7 @@ impl Actor {
                 Ok(())
             }
             Command::Tick => {
+                self.paging.purge(now.monotonic_seconds);
                 self.reducer.expire_liveness(now.monotonic_seconds);
                 for binding in &self.bindings {
                     if self.reducer.state(binding) == Some(BindingState::Dead) {
@@ -242,7 +250,7 @@ impl Actor {
                 operation,
                 reply,
             } => {
-                let envelope = match self.execute_rpc(operation, now) {
+                let envelope = match self.execute_rpc(&request_id, operation, now) {
                     Ok(data) => ReplyEnvelope::accepted(request_id, data),
                     Err(error) => rpc_error_reply(request_id, error),
                 };
@@ -306,17 +314,43 @@ impl Actor {
 
     fn execute_rpc(
         &mut self,
+        request_id: &str,
         operation: RpcOperation,
         now: Timestamp,
     ) -> Result<Value, StoreError> {
         match operation {
             RpcOperation::List { project } => to_json(self.store.list(project.as_deref())?),
-            RpcOperation::ListPage { .. }
-            | RpcOperation::MatchPrefixPage { .. }
-            | RpcOperation::ListPriorityPage { .. }
-            | RpcOperation::RestoreCandidatesPage { .. }
-            | RpcOperation::ActiveKittyTargetsPage { .. } => Err(StoreError::InvalidArgument),
+            RpcOperation::ListPage {
+                project,
+                cursor,
+                limit,
+            } => self.page(
+                request_id,
+                PageOperation::List,
+                PageFilters::List {
+                    project: project.clone(),
+                },
+                cursor,
+                limit,
+                now,
+                move |store| store.list(project.as_deref()).map(PageRows::SessionRows),
+            ),
             RpcOperation::MatchPrefix { prefix } => to_json(self.store.match_prefix(&prefix)?),
+            RpcOperation::MatchPrefixPage {
+                prefix,
+                cursor,
+                limit,
+            } => self.page(
+                request_id,
+                PageOperation::MatchPrefix,
+                PageFilters::MatchPrefix {
+                    prefix: prefix.clone(),
+                },
+                cursor,
+                limit,
+                now,
+                move |store| store.match_prefix(&prefix).map(PageRows::SessionRows),
+            ),
             RpcOperation::SessionDetail { session_id } => {
                 to_json(self.store.session_detail(&session_id)?)
             }
@@ -326,6 +360,27 @@ impl Actor {
             RpcOperation::ListPriority { project, cwd } => to_json(
                 self.store
                     .list_priority(project.as_deref(), cwd.as_deref())?,
+            ),
+            RpcOperation::ListPriorityPage {
+                project,
+                cwd,
+                cursor,
+                limit,
+            } => self.page(
+                request_id,
+                PageOperation::ListPriority,
+                PageFilters::ListPriority {
+                    project: project.clone(),
+                    cwd: cwd.clone(),
+                },
+                cursor,
+                limit,
+                now,
+                move |store| {
+                    store
+                        .list_priority(project.as_deref(), cwd.as_deref())
+                        .map(PageRows::SessionRows)
+                },
             ),
             RpcOperation::SetPriority {
                 session_id,
@@ -342,10 +397,32 @@ impl Actor {
             }
             RpcOperation::ContinueForCwd { cwd } => to_json(self.store.continue_for_cwd(&cwd)?),
             RpcOperation::RestoreCandidates {} => to_json(self.store.restore_candidates()?),
+            RpcOperation::RestoreCandidatesPage { cursor, limit } => self.page(
+                request_id,
+                PageOperation::RestoreCandidates,
+                PageFilters::RestoreCandidates,
+                cursor,
+                limit,
+                now,
+                |store| store.restore_candidates().map(PageRows::RestoreCandidates),
+            ),
             RpcOperation::JumpCandidate { focused_mark } => {
                 to_json(self.store.jump_candidate(focused_mark.as_deref())?)
             }
             RpcOperation::ActiveKittyTargets {} => to_json(self.store.active_kitty_targets()?),
+            RpcOperation::ActiveKittyTargetsPage { cursor, limit } => self.page(
+                request_id,
+                PageOperation::ActiveKittyTargets,
+                PageFilters::ActiveKittyTargets,
+                cursor,
+                limit,
+                now,
+                |store| {
+                    store
+                        .active_kitty_targets()
+                        .map(PageRows::ActiveKittyTargets)
+                },
+            ),
             RpcOperation::Status {} => to_json(StatusData {
                 generation: self.daemon_generation.clone(),
                 revision: self.store.projection_state()?.revision,
@@ -357,8 +434,93 @@ impl Actor {
                 ipc_reply_failures: self.metrics.ipc_reply_failures(),
                 snapshot_failures: self.metrics.snapshot_failures(),
                 snapshot_retry_pending: self.metrics.snapshot_retry_pending(),
+                capabilities: StatusCapabilities {
+                    paging_v1: paging_v1_capabilities(),
+                },
             }),
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn page<F>(
+        &mut self,
+        request_id: &str,
+        operation: PageOperation,
+        filters: PageFilters,
+        cursor: Option<String>,
+        limit: Option<u16>,
+        now: Timestamp,
+        rows: F,
+    ) -> Result<Value, StoreError>
+    where
+        F: FnOnce(&Store) -> Result<PageRows, StoreError>,
+    {
+        let limit = usize::from(limit.unwrap_or(DEFAULT_PAGE_LIMIT));
+        if !(1..=usize::from(MAX_PAGE_LIMIT)).contains(&limit) {
+            return Err(StoreError::InvalidArgument);
+        }
+        let (snapshot, offset) = match cursor {
+            Some(cursor) => {
+                let offset = self
+                    .paging
+                    .cursor_offset(&cursor)
+                    .map_err(StoreError::Paging)?;
+                let snapshot = self
+                    .paging
+                    .resolve(&cursor, operation, &filters, now.monotonic_seconds)
+                    .map_err(StoreError::Paging)?;
+                (snapshot, offset)
+            }
+            None => {
+                let cursor = self
+                    .paging
+                    .insert(
+                        operation,
+                        filters.clone(),
+                        rows(&self.store)?,
+                        now.monotonic_seconds,
+                    )
+                    .map_err(StoreError::Paging)?;
+                let snapshot = self
+                    .paging
+                    .resolve(&cursor, operation, &filters, now.monotonic_seconds)
+                    .map_err(StoreError::Paging)?;
+                (snapshot, 0)
+            }
+        };
+        let total = snapshot.total();
+        let mut items = Vec::new();
+        while items.len() < limit && offset + items.len() < total {
+            let candidate = snapshot
+                .row_value(offset + items.len())
+                .map_err(StoreError::Paging)?;
+            let next_offset = offset + items.len() + 1;
+            let mut candidate_items = items.clone();
+            candidate_items.push(candidate.clone());
+            let candidate_data = json!({
+                "items": candidate_items,
+                "next_cursor": (next_offset < total).then(|| snapshot.cursor(next_offset)),
+                "total": total,
+            });
+            if encoded_reply_len(request_id, &candidate_data)? > MAX_REPLY_BYTES {
+                return if items.is_empty() {
+                    Err(StoreError::Paging(PagingError::RowTooLarge))
+                } else {
+                    break;
+                };
+            }
+            items.push(candidate);
+        }
+        let next_offset = offset + items.len();
+        let data = json!({
+            "items": items,
+            "next_cursor": (next_offset < total).then(|| snapshot.cursor(next_offset)),
+            "total": total,
+        });
+        if encoded_reply_len(request_id, &data)? > MAX_REPLY_BYTES {
+            return Err(StoreError::Paging(PagingError::ResponseTooLarge));
+        }
+        Ok(data)
     }
 
     pub fn persisted_revision(&self) -> Result<u64, ActorError> {
@@ -587,6 +749,12 @@ fn to_json<T: serde::Serialize>(value: T) -> Result<Value, StoreError> {
     serde_json::to_value(value).map_err(|_| StoreError::InvalidArgument)
 }
 
+fn encoded_reply_len(request_id: &str, data: &Value) -> Result<usize, StoreError> {
+    serde_json::to_vec(&ReplyEnvelope::accepted(request_id, data.clone()))
+        .map(|encoded| encoded.len() + 1)
+        .map_err(|_| StoreError::InvalidArgument)
+}
+
 fn rpc_error_reply(request_id: String, error: StoreError) -> ReplyEnvelope {
     match error {
         StoreError::SessionNotFound => ReplyEnvelope::rejected(
@@ -602,12 +770,34 @@ fn rpc_error_reply(request_id: String, error: StoreError) -> ReplyEnvelope {
         StoreError::InvalidArgument | StoreError::InvalidDisplayCost => {
             ReplyEnvelope::rejected(request_id, "INVALID_ARGUMENT", "invalid request argument")
         }
+        StoreError::Paging(error) => paging_error_reply(request_id, error),
         StoreError::Sql(_) => ReplyEnvelope::rejected(
             request_id,
             "CONFLICT",
             "durable state could not complete the request",
         ),
     }
+}
+
+fn paging_error_reply(request_id: String, error: PagingError) -> ReplyEnvelope {
+    let (code, message) = match error {
+        PagingError::InvalidCursor => (
+            "invalid-cursor",
+            "cursor is malformed or does not match the request",
+        ),
+        PagingError::SnapshotExpired => {
+            ("snapshot-expired", "cursor snapshot is no longer available")
+        }
+        PagingError::ResourceExhausted => (
+            "RESOURCE_EXHAUSTED",
+            "paging snapshot capacity is exhausted",
+        ),
+        PagingError::RowTooLarge => ("row-too-large", "one row exceeds the reply limit"),
+        PagingError::ResponseTooLarge => {
+            ("response-too-large", "reply exceeds the configured limit")
+        }
+    };
+    ReplyEnvelope::rejected(request_id, code, message)
 }
 
 fn decode_payload<T: serde::de::DeserializeOwned>(

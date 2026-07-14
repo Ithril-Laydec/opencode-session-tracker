@@ -18,7 +18,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::rpc::{ProtocolError, ReplyEnvelope, RpcOperation, RpcRequest};
+use crate::rpc::{ProtocolError, ReplyEnvelope, RpcOperation, RpcRequest, MAX_REPLY_BYTES};
 
 pub const MAX_LINE_BYTES: usize = 65_536;
 pub const PROTOCOL_VERSION: u8 = 1;
@@ -553,6 +553,7 @@ impl IpcServer {
             ),
             Err(ReadLineError::Io(error)) => return Err(error),
         };
+        let reply = bounded_reply(reply);
         match write_reply(&mut stream, &reply) {
             Ok(()) => Ok(()),
             Err(error) if is_recoverable_reply_error(&error) => {
@@ -562,6 +563,21 @@ impl IpcServer {
             }
             Err(error) => Err(error),
         }
+    }
+}
+
+fn bounded_reply(reply: ReplyEnvelope) -> ReplyEnvelope {
+    let fits = serde_json::to_vec(&reply)
+        .map(|encoded| encoded.len() < MAX_REPLY_BYTES)
+        .unwrap_or(false);
+    if fits {
+        reply
+    } else {
+        ReplyEnvelope::rejected(
+            reply.request_id,
+            "response-too-large",
+            "reply exceeds the configured limit",
+        )
     }
 }
 

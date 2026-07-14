@@ -5,6 +5,7 @@ use rusqlite::{params, Connection, OptionalExtension, Row, TransactionBehavior};
 use crate::{
     domain::{BindingId, BindingState, Location, PublisherSource},
     migration::migrate,
+    paging::PagingError,
     rpc::{
         ActiveKittyTarget, EffectiveState, IntentStatus, JumpCandidate, PrepareLaunchData,
         PriorityExpectation, RestoreCandidate, SessionRow,
@@ -20,6 +21,7 @@ pub enum StoreError {
     SessionNotFound,
     PriorityConflict,
     InvalidArgument,
+    Paging(PagingError),
 }
 
 impl From<rusqlite::Error> for StoreError {

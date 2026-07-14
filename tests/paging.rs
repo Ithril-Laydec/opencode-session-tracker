@@ -1,7 +1,54 @@
-use session_reconciler::{
-    paging::{PageFilters, PageOperation, PageRegistry, PageRows, PagingError, MAX_SNAPSHOT_BYTES},
-    rpc::{IntentStatus, RpcOperation, RpcRequest, SessionRow, DEFAULT_PAGE_LIMIT, MAX_PAGE_LIMIT},
+use std::{
+    collections::BTreeSet,
+    fs,
+    io::{Read, Write},
+    net::Shutdown,
+    os::unix::net::UnixStream,
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+        Arc,
+    },
+    thread,
+    time::Duration,
 };
+
+use rusqlite::{params, Connection};
+use session_reconciler::{
+    actor::{Actor, Command, Timestamp},
+    ipc::{IpcConfig, IpcServer, PublisherGate},
+    migration::migrate,
+    paging::{PageFilters, PageOperation, PageRegistry, PageRows, PagingError, MAX_SNAPSHOT_BYTES},
+    rpc::{
+        IntentStatus, ReplyEnvelope, RpcOperation, RpcRequest, SessionRow, DEFAULT_PAGE_LIMIT,
+        MAX_PAGE_LIMIT, MAX_REPLY_BYTES,
+    },
+    store::Store,
+};
+
+static NEXT_TEMP_DIR: AtomicUsize = AtomicUsize::new(0);
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new() -> Self {
+        let sequence = NEXT_TEMP_DIR.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "session-reconciler-paging-{}-{sequence}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&path).unwrap();
+        Self { path }
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.path).unwrap();
+    }
+}
 
 fn row(id: &str, title: &str) -> SessionRow {
     SessionRow {
@@ -215,4 +262,346 @@ fn registry_enforces_absolute_lifetime_and_snapshot_memory_budget() {
             .unwrap_err(),
         PagingError::ResourceExhausted
     );
+}
+
+fn seed_paging_database(path: &Path) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut database = Connection::open(path).unwrap();
+    migrate(&mut database, 0).unwrap();
+    let transaction = database.transaction().unwrap();
+    for index in 0..8_612 {
+        let session_id = format!("ses-{index:04}");
+        transaction
+            .execute(
+                "INSERT INTO intent_session(
+                    session_id, status, profile, cwd, title, project, created_unix_ms, updated_unix_ms
+                 ) VALUES (?1, 'open', 'personal', '/bulk', ?1, '/bulk', 1, 1)",
+                [&session_id],
+            )
+            .unwrap();
+    }
+    for index in 0..250 {
+        let session_id = format!("wide-{index:04}");
+        transaction
+            .execute(
+                "INSERT INTO intent_session(
+                    session_id, status, profile, cwd, title, project, created_unix_ms, updated_unix_ms
+                 ) VALUES (?1, 'open', 'personal', '/wide', ?2, '/wide', 2, 2)",
+                params![session_id, "w".repeat(400)],
+            )
+            .unwrap();
+    }
+    transaction
+        .execute(
+            "INSERT INTO intent_session(
+                session_id, status, profile, cwd, title, project, created_unix_ms, updated_unix_ms
+             ) VALUES ('ses-long', 'open', 'personal', '/long', ?1, '/long', 0, 0)",
+            [&"x".repeat(MAX_REPLY_BYTES)],
+        )
+        .unwrap();
+    transaction
+        .execute_batch(
+            "INSERT INTO intent_session(
+                session_id, parent_session_id, status, profile, cwd, title, project,
+                restore_eligible, created_unix_ms, updated_unix_ms
+             ) VALUES ('ses-restore', 'ses-0000', 'open', 'personal', '/restore', 'Restore',
+                '/restore', 1, 0, 0);
+             INSERT INTO publisher_source VALUES ('publisher', 'generation', 1);
+             INSERT INTO opencode_incarnation VALUES ('boot', 10, 100, 'opencode');
+             INSERT INTO kitty_incarnation VALUES ('boot', 20, 200, 'kitty');
+             INSERT INTO binding(
+                session_id, op_boot_id, op_pid, op_starttime_ticks,
+                kitty_boot_id, kitty_pid, kitty_starttime_ticks,
+                publisher_id, publisher_generation, association_generation,
+                state, restore_eligible, inventory_seq, workspace
+             ) VALUES (
+                'ses-0000', 'boot', 10, 100, 'boot', 20, 200,
+                'publisher', 'generation', 1, 'active', 1, 1, 13
+             );
+             INSERT INTO semantic_item(
+                publisher_id, publisher_generation, session_id, parent_session_id, status,
+                pending_permission, pending_question, inventory_seq
+             ) VALUES ('publisher', 'generation', 'ses-0000', NULL, 'idle', 0, 0, 1);
+             INSERT INTO opencode_incarnation VALUES ('restore-boot', 30, 300, 'opencode');
+             INSERT INTO kitty_incarnation VALUES ('restore-boot', 40, 400, 'kitty');
+             INSERT INTO publisher_source VALUES ('restore-publisher', 'restore-generation', 1);
+             INSERT INTO binding(
+                session_id, op_boot_id, op_pid, op_starttime_ticks,
+                kitty_boot_id, kitty_pid, kitty_starttime_ticks,
+                publisher_id, publisher_generation, association_generation,
+                state, restore_eligible, inventory_seq
+             ) VALUES (
+                'ses-restore', 'restore-boot', 30, 300, 'restore-boot', 40, 400,
+                'restore-publisher', 'restore-generation', 2, 'dead', 1, 0
+             );",
+        )
+        .unwrap();
+    transaction.commit().unwrap();
+}
+
+fn request(socket: &Path, operation: &str, args: serde_json::Value) -> (ReplyEnvelope, Vec<u8>) {
+    let mut stream = UnixStream::connect(socket).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let mut encoded = serde_json::to_vec(&serde_json::json!({
+        "v": 1,
+        "kind": "request",
+        "request_id": "550e8400-e29b-41d4-a716-446655440000",
+        "op": operation,
+        "args": args,
+    }))
+    .unwrap();
+    encoded.push(b'\n');
+    stream.write_all(&encoded).unwrap();
+    stream.shutdown(Shutdown::Write).unwrap();
+    let mut reply = Vec::new();
+    stream.read_to_end(&mut reply).unwrap();
+    let decoded = serde_json::from_slice(&reply).unwrap();
+    (decoded, reply)
+}
+
+#[test]
+fn unix_socket_pages_all_collections_with_stable_rows_and_bounded_replies() {
+    let temporary = TempDir::new();
+    let database_path = temporary.path.join("data/reconciler.db");
+    seed_paging_database(&database_path);
+    let runtime_dir = temporary.path.join("runtime");
+    let socket = runtime_dir.join("reconciler.sock");
+    let server = IpcServer::bind(IpcConfig::for_runtime(&runtime_dir)).unwrap();
+    let now = Arc::new(AtomicU64::new(0));
+    let server_now = Arc::clone(&now);
+    let server = thread::spawn(move || {
+        let mut actor = Actor::new(Store::open(database_path, 0).unwrap(), "paging-generation");
+        let mut publishers = PublisherGate::default();
+        for _ in 0..109 {
+            server
+                .serve_message_with_requests(
+                    &mut publishers,
+                    |message| ReplyEnvelope::accepted(message.request_id, serde_json::json!({})),
+                    |request| {
+                        let (sender, receiver) = std::sync::mpsc::channel();
+                        let value = server_now.load(Ordering::Relaxed);
+                        actor
+                            .handle(
+                                Command::Rpc {
+                                    request_id: request.request_id,
+                                    operation: request.operation,
+                                    reply: sender,
+                                },
+                                Timestamp {
+                                    monotonic_seconds: value,
+                                    unix_ms: value as i64 * 1_000,
+                                },
+                            )
+                            .unwrap();
+                        receiver.recv().unwrap()
+                    },
+                )
+                .unwrap();
+        }
+    });
+
+    let (status, _) = request(&socket, "status", serde_json::json!({}));
+    assert_eq!(
+        status.data["capabilities"]["paging_v1"],
+        serde_json::json!({
+            "operations": [
+                "list_page",
+                "match_prefix_page",
+                "list_priority_page",
+                "restore_candidates_page",
+                "active_kitty_targets_page"
+            ],
+            "default_limit": 100,
+            "max_limit": 250,
+            "max_reply_bytes": 65_536
+        })
+    );
+
+    let (first, first_bytes) = request(
+        &socket,
+        "list_page",
+        serde_json::json!({"project": "/bulk", "cursor": null}),
+    );
+    assert!(first.ok, "{first:?}");
+    assert!(first_bytes.len() <= MAX_REPLY_BYTES);
+    assert_eq!(first.data["total"], 8_612);
+    assert_eq!(
+        first.data["items"].as_array().unwrap().len(),
+        DEFAULT_PAGE_LIMIT as usize
+    );
+    let first_cursor = first.data["next_cursor"].as_str().unwrap().to_string();
+    let (mutated, _) = request(
+        &socket,
+        "set_status",
+        serde_json::json!({"session_id": "ses-0400", "status": "stash"}),
+    );
+    assert!(mutated.ok);
+
+    let mut mutated_status = first.data["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["session_id"] == "ses-0400")
+        .and_then(|row| row["status"].as_str().map(str::to_string));
+    let mut ids = first.data["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["session_id"].as_str().unwrap().to_string())
+        .collect::<Vec<_>>();
+    let mut next = Some(first_cursor.clone());
+    while let Some(cursor) = next {
+        let (page, bytes) = request(
+            &socket,
+            "list_page",
+            serde_json::json!({"project": "/bulk", "cursor": cursor, "limit": 100}),
+        );
+        assert!(page.ok, "{page:?}");
+        assert!(bytes.len() <= MAX_REPLY_BYTES);
+        if mutated_status.is_none() {
+            mutated_status = page.data["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["session_id"] == "ses-0400")
+                .and_then(|row| row["status"].as_str().map(str::to_string));
+        }
+        ids.extend(
+            page.data["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|row| row["session_id"].as_str().unwrap().to_string()),
+        );
+        next = page.data["next_cursor"].as_str().map(str::to_string);
+    }
+    assert_eq!(ids.len(), 8_612);
+    assert_eq!(ids.iter().collect::<BTreeSet<_>>().len(), 8_612);
+    assert!(ids.iter().any(|id| id == "ses-0400"));
+    assert_eq!(mutated_status.as_deref(), Some("open"));
+
+    let (malformed, _) = request(
+        &socket,
+        "list_page",
+        serde_json::json!({"project": "/bulk", "cursor": "not-a-cursor", "limit": 100}),
+    );
+    assert_eq!(malformed.error.unwrap().code, "invalid-cursor");
+    let (empty_cursor, _) = request(
+        &socket,
+        "list_page",
+        serde_json::json!({"project": "/bulk", "cursor": "", "limit": 100}),
+    );
+    assert_eq!(empty_cursor.error.unwrap().code, "invalid-cursor");
+    let (wrong_operation, _) = request(
+        &socket,
+        "match_prefix_page",
+        serde_json::json!({"prefix": "ses", "cursor": first_cursor, "limit": 100}),
+    );
+    assert_eq!(wrong_operation.error.unwrap().code, "invalid-cursor");
+    let (wrong_filter, _) = request(
+        &socket,
+        "list_page",
+        serde_json::json!({"project": "/other", "cursor": first_cursor, "limit": 100}),
+    );
+    assert_eq!(wrong_filter.error.unwrap().code, "invalid-cursor");
+
+    let (legacy_fit, _) = request(
+        &socket,
+        "match_prefix",
+        serde_json::json!({"prefix": "ses-0000"}),
+    );
+    assert!(legacy_fit.ok);
+    let (legacy_large, legacy_bytes) =
+        request(&socket, "list", serde_json::json!({"project": "/bulk"}));
+    assert_eq!(legacy_large.error.unwrap().code, "response-too-large");
+    assert!(legacy_bytes.len() <= MAX_REPLY_BYTES);
+
+    let (shrunk, shrunk_bytes) = request(
+        &socket,
+        "match_prefix_page",
+        serde_json::json!({"prefix": "wide-", "cursor": null, "limit": 250}),
+    );
+    assert!(shrunk.ok, "{shrunk:?}");
+    assert!(shrunk_bytes.len() <= MAX_REPLY_BYTES);
+    assert!(shrunk.data["items"].as_array().unwrap().len() < 250);
+    assert!(shrunk.data["next_cursor"].is_string());
+
+    now.store(1, Ordering::Relaxed);
+    let (matching, _) = request(
+        &socket,
+        "match_prefix_page",
+        serde_json::json!({"prefix": "ses-0000", "cursor": null, "limit": 250}),
+    );
+    assert_eq!(matching.data["items"][0]["session_id"], "ses-0000");
+    now.store(2, Ordering::Relaxed);
+    let (priority, _) = request(
+        &socket,
+        "list_priority_page",
+        serde_json::json!({"project": null, "cwd": null, "cursor": null, "limit": 250}),
+    );
+    assert_eq!(priority.data["items"][0]["session_id"], "ses-0000");
+    now.store(3, Ordering::Relaxed);
+    let (restore, _) = request(
+        &socket,
+        "restore_candidates_page",
+        serde_json::json!({"cursor": null, "limit": 250}),
+    );
+    assert_eq!(restore.data["items"][0]["session_id"], "ses-restore");
+    now.store(4, Ordering::Relaxed);
+    let (targets, _) = request(
+        &socket,
+        "active_kitty_targets_page",
+        serde_json::json!({"cursor": null, "limit": 250}),
+    );
+    assert_eq!(targets.data["items"][0]["pid"], 20);
+
+    let (long_row, _) = request(
+        &socket,
+        "match_prefix_page",
+        serde_json::json!({"prefix": "ses-long", "cursor": null, "limit": 1}),
+    );
+    assert_eq!(long_row.error.unwrap().code, "row-too-large");
+
+    now.store(20, Ordering::Relaxed);
+    let (expiring, _) = request(
+        &socket,
+        "list_page",
+        serde_json::json!({"project": "/bulk", "cursor": null, "limit": 1}),
+    );
+    let expiring_cursor = expiring.data["next_cursor"].as_str().unwrap().to_string();
+    now.store(80, Ordering::Relaxed);
+    let (expired, _) = request(
+        &socket,
+        "list_page",
+        serde_json::json!({"project": "/bulk", "cursor": expiring_cursor, "limit": 1}),
+    );
+    assert_eq!(expired.error.unwrap().code, "snapshot-expired");
+
+    now.store(100, Ordering::Relaxed);
+    let (evicted, _) = request(
+        &socket,
+        "match_prefix_page",
+        serde_json::json!({"prefix": "ses", "cursor": null, "limit": 1}),
+    );
+    let evicted_cursor = evicted.data["next_cursor"].as_str().unwrap().to_string();
+    for value in 101..=104 {
+        now.store(value, Ordering::Relaxed);
+        let (page, _) = request(
+            &socket,
+            "match_prefix_page",
+            serde_json::json!({"prefix": "ses", "cursor": null, "limit": 1}),
+        );
+        assert!(page.ok);
+    }
+    now.store(105, Ordering::Relaxed);
+    let (eviction, _) = request(
+        &socket,
+        "match_prefix_page",
+        serde_json::json!({"prefix": "ses", "cursor": evicted_cursor, "limit": 1}),
+    );
+    assert_eq!(eviction.error.unwrap().code, "snapshot-expired");
+
+    server.join().unwrap();
 }
