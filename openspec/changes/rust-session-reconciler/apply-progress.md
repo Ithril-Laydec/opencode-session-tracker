@@ -2019,3 +2019,50 @@ verification.
   OpenCode restart/reload, then verify publisher recovery and parent UI. No
   parent gitlink update or manual Cutover/Rollback is authorized by this
   corrective batch.
+
+## C7 Pre-Restart Safe Preparation
+
+**Status:** Safe pre-C7 preparation is complete. **C7 remains unchecked:** no
+restart approval was given or used, and no OpenCode/daemon restart, signal,
+environment import, or live desktop action was performed.
+
+### Safe Verification
+
+- Nested HEAD before this evidence commit: `24b5bcd9eedb9907409dd758a77a6d9e39cb5ed1`.
+- Nested Rust checks passed: locked metadata, check, full `cargo test
+  --locked --no-fail-fast` (**126 passed**), `cargo fmt --check`, and locked
+  Clippy with warnings denied.
+- Nested Bun/package checks passed: `bun test` (**151 passed**), typecheck,
+  contract tests (**6 passed**), npm package check, and Bun dry-run package
+  (**17 files**).
+- Parent mocked installer suite passed: `bats --jobs $(nproc)
+  system/session-reconciler/tests/install.bats` (**14 passed**).
+
+### Prepare-Only Receipt
+
+- The authorized command was exactly
+  `system/session-reconciler/scripts/install.sh --prepare-only`.
+- Release build and atomic publication completed with
+  `artifact_sha256=7e10998712e80180fd9577f7c52534fa81c537a5e689f2e380f9c63b7c8411c0`.
+- The installer xtrace contained exactly one service-manager action:
+  `systemctl --user daemon-reload`. It contained no `import`, `enable`, or
+  `start` action; the read-only `systemctl show` probes below did not mutate
+  service state.
+- Installed and release-source SHA-256 values were identical. Installed
+  `artifact-info` reported the exact daemon/import/help/artifact-info CLI and
+  `paging_v1` five-operation, `100`/`250`/`65536` contract.
+- Installed unit files matched their source SHA-256 values exactly.
+
+### Exact Live-Unchanged Evidence
+
+| Capture | PID | `/proc` start ticks | `/proc/<pid>/exe` | Running executable inode | Installed inode | Installed SHA-256 |
+|---|---:|---:|---|---|---|---|
+| Before prepare-only | `1857679` | `7935215` | `/home/ithril/.local/bin/session-reconciler` | `66306:23335122` | `66306:23335122` | `1b12a40fd7bb95ac904188919400672882cdc16cb7a070382fd988af3e2330e7` |
+| After prepare-only | `1857679` | `7935215` | `/home/ithril/.local/bin/session-reconciler (deleted)` | `66306:23335122` | `66306:23335140` | `7e10998712e80180fd9577f7c52534fa81c537a5e689f2e380f9c63b7c8411c0` |
+
+- The daemon stayed `active/running`, `ExecMainStatus=0`, `NRestarts=0`, with
+  the same PID and start ticks. The old executable inode is now the expected
+  deleted mapping, distinct from the newly installed inode; this proves the
+  running daemon was not restarted.
+- Gentle parent autodiscovery remains outside this nested change and C7 remains
+  pending its separately approved OpenCode/publisher/UI stage.
