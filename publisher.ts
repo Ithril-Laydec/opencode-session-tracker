@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs"
 import { createConnection } from "node:net"
 import { join } from "node:path"
+import type { Plugin } from "@opencode-ai/plugin"
 
 export const MAX_PUBLISHER_MESSAGE_BYTES = 65_536
 export const PUBLISHER_DEADLINES = {
@@ -77,6 +78,68 @@ export function createSessionTrackerHooks(publisher: PublisherController) {
       publisher.stop()
     },
   }
+}
+
+export type SessionTrackerPluginDependencies = {
+  processId?: number
+  environment?: Record<string, string | undefined>
+  argv?: readonly string[]
+  readProcess?: (pid: number) => ProcessIncarnation | undefined
+  resolveSocket?: (environment: Record<string, string | undefined>) => string | undefined
+  createTransport?: (socketPath: string) => PublisherTransport
+  createPublisher?: (options: SessionObservationPublisherOptions) => PublisherController
+}
+
+export type SessionTrackerPluginModule = {
+  id: "session-tracker"
+  server: Plugin
+}
+
+function currentSessionId(
+  environment: Record<string, string | undefined>,
+  argv: readonly string[],
+): string | undefined {
+  if (environment.OPENCODE_SESSION_ID) return environment.OPENCODE_SESSION_ID
+  for (let index = 0; index < argv.length; index++) {
+    const argument = argv[index]!
+    if (argument.startsWith("--session=")) return argument.slice("--session=".length) || undefined
+    if (argument === "--session" || argument === "-s") return argv[index + 1]
+  }
+  return undefined
+}
+
+/** Builds the default-only V1 entry module without exposing test seams from plugin.ts. */
+export function createSessionTrackerPlugin(
+  dependencies: SessionTrackerPluginDependencies = {},
+): SessionTrackerPluginModule {
+  const processId = dependencies.processId ?? process.pid
+  const environment = dependencies.environment ?? process.env
+  const argv = dependencies.argv ?? process.argv
+  const readProcess = dependencies.readProcess ?? readProcessIncarnation
+  const resolveSocket = dependencies.resolveSocket ?? resolvePublisherSocket
+  const createTransport = dependencies.createTransport ?? ((socketPath) => new UnixPublisherTransport(socketPath))
+  const createPublisher = dependencies.createPublisher ?? createSessionObservationPublisher
+
+  const server: Plugin = async ({ client, directory }) => {
+    const opencode = readProcess(processId)
+    const kittyPid = Number(environment.KITTY_PID)
+    const kitty = Number.isSafeInteger(kittyPid) && kittyPid > 0
+      ? readProcess(kittyPid)
+      : undefined
+    const socket = resolveSocket(environment)
+    if (!opencode || !socket) return {}
+
+    return createSessionTrackerHooks(createPublisher({
+      client: client as any,
+      sessionId: currentSessionId(environment, argv),
+      cwd: directory,
+      profile: environment.OC_PROFILE || "personal",
+      identity: { opencode, kitty: kitty ?? null },
+      transport: createTransport(socket),
+    }))
+  }
+
+  return { id: "session-tracker", server }
 }
 
 type PublisherKind = "hello" | "event" | "inventory" | "goodbye"

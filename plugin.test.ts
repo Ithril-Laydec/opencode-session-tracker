@@ -1,9 +1,53 @@
 import { describe, expect, test } from "bun:test"
 import {
   buildInventoryPayload,
+  createSessionTrackerPlugin,
   createSessionObservationPublisher,
   createSessionTrackerHooks,
 } from "./publisher"
+
+type PluginFactory = (input: unknown, options?: unknown) => unknown | Promise<unknown>
+
+class PluginDiscoveryError extends Error {
+  constructor(
+    readonly stage: "load" | "factory",
+    readonly exportName: string | undefined,
+    readonly cause: unknown,
+  ) {
+    super(`plugin ${stage} failed${exportName ? ` for export ${exportName}` : ""}`)
+  }
+}
+
+function factoryFromExport(value: unknown): PluginFactory {
+  if (typeof value === "function") return value as PluginFactory
+  if (value && typeof value === "object" && typeof (value as { server?: unknown }).server === "function") {
+    return (value as { server: PluginFactory }).server
+  }
+  throw new TypeError("Plugin export is not a function")
+}
+
+async function discoverAndInvokePluginEntry(
+  load: () => Promise<Record<string, unknown>>,
+  input: unknown,
+): Promise<{ exportNames: string[]; hooks: unknown[] }> {
+  let entry: Record<string, unknown>
+  try {
+    entry = await load()
+  } catch (error) {
+    throw new PluginDiscoveryError("load", undefined, error)
+  }
+
+  const entries = Object.entries(entry)
+  const hooks: unknown[] = []
+  for (const [exportName, exported] of entries) {
+    try {
+      hooks.push(await factoryFromExport(exported)(input))
+    } catch (error) {
+      throw new PluginDiscoveryError("factory", exportName, error)
+    }
+  }
+  return { exportNames: entries.map(([name]) => name), hooks }
+}
 
 describe("C1 — auto-discovered plugin entry", () => {
   test("exports only the default V1 factory module while keeping the hook helper testable elsewhere", async () => {
@@ -14,6 +58,78 @@ describe("C1 — auto-discovered plugin entry", () => {
     expect(entry.default.id).toBe("session-tracker")
     expect(typeof entry.default.server).toBe("function")
     expect(typeof createSessionTrackerHooks).toBe("function")
+  })
+
+  test("enumerates the sole entry export and invokes its factory with an injected fake publisher", async () => {
+    const realEntry = await import("./plugin")
+    const published: unknown[] = []
+    let created: unknown
+    const entry = createSessionTrackerPlugin({
+      processId: 101,
+      environment: { OC_PROFILE: "test" },
+      argv: ["bun", "plugin.ts", "--session=ses-injected"],
+      readProcess: (pid) => ({
+        boot_id: "00000000-0000-4000-8000-000000000001",
+        pid,
+        starttime_ticks: pid * 10,
+      }),
+      resolveSocket: () => "/tmp/reconciler.sock",
+      createTransport: () => ({ send: async () => ({ ok: true }) }),
+      createPublisher: (options) => {
+        created = options
+        return {
+          start: () => published.push("started"),
+          publishEvent: (event) => published.push(event),
+          stop: () => published.push("stopped"),
+        }
+      },
+    })
+
+    const discovered = await discoverAndInvokePluginEntry(
+      async () => ({ default: entry }),
+      { client: { fake: true }, directory: "/workspace" },
+    )
+
+    expect(Object.keys(realEntry).sort()).toEqual(["default"])
+    expect(discovered.exportNames).toEqual(["default"])
+    expect(discovered.hooks).toHaveLength(1)
+    expect(created).toMatchObject({
+      sessionId: "ses-injected",
+      cwd: "/workspace",
+      profile: "test",
+      identity: {
+        opencode: { pid: 101, starttime_ticks: 1_010 },
+        kitty: null,
+      },
+    })
+    expect(published).toEqual(["started"])
+  })
+
+  test("surfaces entry-load and factory rejections instead of swallowing them", async () => {
+    const loadFailure = new Error("entry did not load")
+    const factoryFailure = new Error("factory rejected")
+
+    try {
+      await discoverAndInvokePluginEntry(async () => { throw loadFailure }, {})
+      throw new Error("expected entry-load rejection")
+    } catch (error) {
+      expect(error).toBeInstanceOf(PluginDiscoveryError)
+      expect((error as PluginDiscoveryError).stage).toBe("load")
+      expect((error as PluginDiscoveryError).cause).toBe(loadFailure)
+    }
+
+    try {
+      await discoverAndInvokePluginEntry(
+        async () => ({ default: { id: "rejecting", server: async () => { throw factoryFailure } } }),
+        {},
+      )
+      throw new Error("expected factory rejection")
+    } catch (error) {
+      expect(error).toBeInstanceOf(PluginDiscoveryError)
+      expect((error as PluginDiscoveryError).stage).toBe("factory")
+      expect((error as PluginDiscoveryError).exportName).toBe("default")
+      expect((error as PluginDiscoveryError).cause).toBe(factoryFailure)
+    }
   })
 })
 

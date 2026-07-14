@@ -62,7 +62,8 @@ describe("N8e legacy ownership removal", () => {
     expect(runtimeSources).not.toContain("polybar-session.trigger")
     expect(runtimeSources).not.toContain("wait_state")
     expect(runtimeSources).not.toContain("terminal_open")
-    expect(readProjectFile("plugin.ts")).toContain("createSessionObservationPublisher")
+    expect(readProjectFile("plugin.ts")).toContain("createSessionTrackerPlugin")
+    expect(readProjectFile("publisher.ts")).toContain("createSessionObservationPublisher")
     expect(readProjectFile("bin/sessions-track")).toContain("UnixReconcilerRpcClient")
 
     const readOnlyDetails = readProjectFile("bin/lib/details.ts")

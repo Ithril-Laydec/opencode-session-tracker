@@ -1423,3 +1423,37 @@ manual cutover or rollback checkbox was changed.
 ### Remaining Next Unit
 
 - [ ] **C3:** Paginated RPC core/server work only. C4–C7, Manual Cutover, and Rollback remain untouched.
+
+## C1 Gate Correction: Observable Discovery Harness
+
+**Status:** C1 remains complete with its missing failed-load evidence corrected. No C2 or C3+ behavior changed.
+
+### Scope Delivered
+
+- Kept `plugin.ts` as a default-only V1 entry and moved its construction into the
+  packaged `publisher.ts` factory, so a fake publisher can be injected without
+  exporting a test seam from the auto-discovered module.
+- Added a minimal test-local discovery harness that enumerates entry exports,
+  resolves V1 `{ server }` values or legacy callable values, invokes every
+  resolved factory, and wraps load/factory failures in an observable typed error
+  rather than swallowing them.
+- Regression coverage verifies the real entry has only `default`, the injected
+  V1 factory starts the fake publisher with the expected publisher options, and
+  both rejected entry loading and rejected factory execution surface their stage,
+  export name, and original cause.
+
+### TDD Cycle Evidence
+
+| Task | Test File | Layer | Safety Net | RED | GREEN | TRIANGULATE | REFACTOR |
+|---|---|---|---|---|---|---|---|
+| C1 gate correction | `plugin.test.ts`, `bin/lib/legacy-removal.test.ts` | Bun module/discovery/package integration | ✅ `plugin.test.ts`: 9/9; contract: 6/6 | ✅ New regression first failed because `publisher.ts` did not export `createSessionTrackerPlugin`. | ✅ Focused suite: 11/11; contract: 6/6; typecheck passes. | ✅ Real entry export enumeration, injected fake publisher factory, rejected module load, and rejected factory invocation cover independent paths. | ✅ Kept the auto-discovered entry at one default export; extracted only construction/dependency injection into packaged `publisher.ts`. |
+
+### Verification
+
+- `bun test` — **138 passed**, 0 failed.
+- `bun run typecheck`, `bun run test:contract`, `bun run pack:check`, and `bun pm pack --dry-run --ignore-scripts` — passed; package remains **17 files**.
+- No OpenCode code was modified or loaded, and no live process, socket, or daemon was started.
+
+### Commit Boundary
+
+1. This C1 gate-correction implementation and evidence are a separate local commit below the 800-line limit; its final hash is reported in the apply result.
