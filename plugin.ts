@@ -1,28 +1,11 @@
 import type { Plugin } from "@opencode-ai/plugin"
 import {
+  createSessionTrackerHooks,
   createSessionObservationPublisher,
   readProcessIncarnation,
   resolvePublisherSocket,
   UnixPublisherTransport,
 } from "./publisher"
-
-type PublisherController = {
-  start(): void
-  publishEvent(event: unknown): void
-  stop(): void
-}
-
-export function createSessionTrackerHooks(publisher: PublisherController) {
-  publisher.start()
-  return {
-    event: async ({ event }: { event: unknown }) => {
-      publisher.publishEvent(event)
-    },
-    dispose: async () => {
-      publisher.stop()
-    },
-  }
-}
 
 function currentSessionId(): string | undefined {
   const environment = process.env.OPENCODE_SESSION_ID
@@ -35,7 +18,7 @@ function currentSessionId(): string | undefined {
   return undefined
 }
 
-export const SessionTracker: Plugin = async ({ client, directory }) => {
+const server: Plugin = async ({ client, directory }) => {
   const opencode = readProcessIncarnation(process.pid)
   const kittyPid = Number(process.env.KITTY_PID)
   const kitty = Number.isSafeInteger(kittyPid) && kittyPid > 0
@@ -53,4 +36,9 @@ export const SessionTracker: Plugin = async ({ client, directory }) => {
     identity: { opencode, kitty: kitty ?? null },
     transport: new UnixPublisherTransport(socket),
   }))
+}
+
+export default {
+  id: "session-tracker",
+  server,
 }

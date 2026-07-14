@@ -1,6 +1,21 @@
 import { describe, expect, test } from "bun:test"
-import { buildInventoryPayload, createSessionObservationPublisher } from "./publisher"
-import { createSessionTrackerHooks } from "./plugin"
+import {
+  buildInventoryPayload,
+  createSessionObservationPublisher,
+  createSessionTrackerHooks,
+} from "./publisher"
+
+describe("C1 — auto-discovered plugin entry", () => {
+  test("exports only the default V1 factory module while keeping the hook helper testable elsewhere", async () => {
+    const entry = await import("./plugin")
+
+    expect(Object.keys(entry).sort()).toEqual(["default"])
+    expect(Object.keys(entry.default).sort()).toEqual(["id", "server"])
+    expect(entry.default.id).toBe("session-tracker")
+    expect(typeof entry.default.server).toBe("function")
+    expect(typeof createSessionTrackerHooks).toBe("function")
+  })
+})
 
 describe("N6 — complete semantic inventory", () => {
   test("publishes session graph, semantic status, pending prompts, and assistant-only cost", async () => {

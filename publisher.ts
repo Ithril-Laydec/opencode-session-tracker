@@ -61,6 +61,24 @@ export interface PublisherTimer {
   clearInterval(handle: unknown): void
 }
 
+export type PublisherController = {
+  start(): void
+  publishEvent(event: unknown): void
+  stop(): void
+}
+
+export function createSessionTrackerHooks(publisher: PublisherController) {
+  publisher.start()
+  return {
+    event: async ({ event }: { event: unknown }) => {
+      publisher.publishEvent(event)
+    },
+    dispose: async () => {
+      publisher.stop()
+    },
+  }
+}
+
 type PublisherKind = "hello" | "event" | "inventory" | "goodbye"
 
 type PublisherMessage = {
