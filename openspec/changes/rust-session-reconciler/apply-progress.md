@@ -1,5 +1,13 @@
 # Apply Progress: Rust Session Reconciler
 
+## Superseding Architecture Status — Event-Only Correction
+
+The implementation and test evidence below is preserved as historical fact. Its completed inventory-specific work (2-second publisher inventories, `InventoryDue` bridge, inventory-only semantic confirmation, five-second semantic degradation, message/cost SDK refresh, and complete-inventory replacement) is **obsolete and scheduled for removal**; it is not active architecture. The active replacement is raw-event transport only: the plugin forwards relevant original events after the first session-ID event binds its source, while the daemon reduces accepted events on arrival into materialized facts and atomically publishes snapshots. It performs no semantic inventory or SDK query. Liveness validation remains separate and cannot create semantic confirmation. C7/current live cutover is **not complete** and remains blocked by this event-only correction.
+
+Historical backfill evidence remains valid only for durable historical intent/metadata; it does not establish live bindings or semantic state.
+
+## Superseded Historical Record — Non-Normative (All Remaining Sections)
+
 ## N1–N3: Foundation, Store, and Collectors
 
 **Status:** N1–N4 are complete. Corrective N4 slices close the strict RPC, validated-live-root priority, and runtime IPC boundary findings from the failed gate.

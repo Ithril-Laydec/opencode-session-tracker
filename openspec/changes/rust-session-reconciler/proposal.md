@@ -6,9 +6,9 @@ Replace shared state with Rust ownership for reliable live status, location, and
 
 ## User-Visible Behavior
 
-- Polybar polls a snapshot each second; validated live roots only.
-- Events are low latency; reconciliation repairs late, duplicate, reordered, or missing observations.
-- Without coherent semantic confirmation, a live session keeps its color with `•` until liveness fails.
+- Polybar polls the already-materialized daemon snapshot once per second.
+- Raw events are the sole semantic input; duplicates and stale local deliveries are rejected by publisher sequence.
+- No event creates no newly live semantic state; missed or reordered OpenCode events are accepted limitations.
 - Track workspace/monitor movement; latest real location is preferred for restoration.
 - `st` and `sessions-track` preserve current behavior.
 
@@ -16,10 +16,10 @@ Replace shared state with Rust ownership for reliable live status, location, and
 
 ### In Scope
 - A Tokio systemd-user reconciler as sole SQLite/semantic owner; plugins are observers.
-- Daemon IPC, atomic snapshots, liveness reconciliation, and consumer cutover.
+- Daemon IPC, event-arrival reduction, atomic snapshots, liveness validation, and consumer cutover.
 - **Terminal replacement:** live identity MUST include OpenCode `(boot_id, pid, proc_starttime)`, Kitty `(boot_id, kitty_pid, proc_starttime)`, and session ID; Kitty PID alone is never identity. Dead X immediately leaves Polybar but stays historical; `goodbye` disables X restoration, while unclean loss may retain it. Validated Y in the same Kitty supersedes X: X cannot restore over Y, delayed X cannot alter Y, and Y appears only after binding validation.
 - Import only durable old-DB intent: priority, archive/stash/reopen state, profile, cwd, and restore preferences.
-- At cutover, backfill persisted OpenCode conversations absent from the legacy import: use the earliest legacy-row `created_at` as the deterministic cutoff and include sessions created at or after it. When the legacy DB has no rows or cutoff, historical backfill creates no rows and does not use live-publisher inventories as a cutover source. After normal startup, independently validated live-publisher inventories may register currently observed sessions through normal operation, not historical import. Preserve historical/display metadata (ID, title, project/directory/cwd, parent, created/updated times, and cost when available) with safe default intent; backfilled sessions are not live, semantically confirmed, restore-eligible, or Polybar-visible until independently validated. The legacy DB remains untouched and repeated migration is idempotent.
+- At cutover, backfill persisted OpenCode conversations absent from the legacy import: use the earliest legacy-row `created_at` as the deterministic cutoff and include sessions created at or after it. When the legacy DB has no rows or cutoff, historical backfill creates no rows and does not use live-publisher inventories as a cutover source. During normal operation, accepted raw `session.created` and `session.updated` events may materialize available session metadata; they are not historical import authority. Preserve historical/display metadata (ID, title, project/directory/cwd, parent, created/updated times, and cost when available) with safe default intent; backfilled sessions remain inert and are never live, semantically confirmed, restore-eligible, or Polybar-visible merely because they were imported. The legacy DB remains untouched and repeated migration is idempotent.
 
 ### Out of Scope
 - Legacy semantic timestamps, `terminal_open`, derived state, and other live observations.
@@ -39,7 +39,7 @@ None; `openspec/specs/` has no existing capability specs.
 
 ## Approach
 
-One Tokio reducer receives bounded NDJSON, serializes SQLite, reconciles `/proc`/Kitty/i3 identity, and atomically writes an XDG-runtime snapshot. During cutover, merge legacy durable intent with persisted OpenCode conversations using the legacy minimum `created_at` cutoff and unique session IDs; mark backfilled-only rows historical and ineligible until normal validation. Use `session-reconciler.db`; retain the old DB for rollback/debugging.
+One Tokio reducer receives bounded NDJSON raw events, serializes materialized SQLite facts, recomputes only affected roots and descendants on event arrival, and atomically writes an XDG-runtime snapshot. The plugin never inventories or queries OpenCode SDK state. `/proc`/Kitty/i3 validation remains liveness-only and never confirms semantics. Historical backfill remains non-live. Use `session-reconciler.db`; retain the old DB for rollback/debugging.
 
 ## Affected Areas
 

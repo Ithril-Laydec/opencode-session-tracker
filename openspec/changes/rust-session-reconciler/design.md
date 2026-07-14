@@ -9,6 +9,22 @@ snapshot. The Bun plugin becomes a lossy observation publisher. `st`,
 snapshot; they never open either tracker database. This deliberately replaces,
 rather than evolves, the mixed legacy ownership model.
 
+> **Active superseding decision — event-only semantics:** Inventory, `InventoryDue`, daemon-to-plugin semantic requests, semantic confirmation/degradation timers, and plugin SDK session/status/messages/permission/question/cost reads in the historical design below are obsolete and scheduled for removal. The plugin starts semantic transport only when a relevant raw event supplies a session ID; it forwards that event unchanged (apart from envelope identity/sequence), then retains only bounded transport/retry and clean goodbye mechanics. The daemon serially reduces each accepted event on arrival, persists materialized metadata/parent/status/pending permission IDs/pending question IDs/source sequence/binding data, recomputes only affected roots and descendants, then atomically updates the snapshot. It never appends an event log. `/proc`/Kitty/i3 validation is liveness-only. On restart, persisted semantics are durable but not newly live until a new event activates a source; clean goodbye deactivates immediately. Polybar remains a one-second, read-only snapshot renderer.
+
+### Event-only semantic contract
+
+| Input | Reducer effect |
+|---|---|
+| `session.created` / `session.updated` | Upsert available metadata and `parentID`; retain semantic facts. |
+| `session.deleted` | Remove/tombstone the node and known descendants; recompute its root. |
+| `session.status` (`busy`/`retry`, `idle`) or deprecated `session.idle` | Set Busy or Idle. |
+| Legacy/v2 permission or question asked | Add its request ID to that distinct pending set. |
+| Legacy/v2 permission/question replied or question rejected | Remove only the matching request ID. |
+
+Waiting (either pending set) > Busy > Idle > Unknown per node and across each known root/descendant graph. `message.updated` is not semantic; metadata/cost may be used only when already present in a forwarded event. The daemon accepts only newer local publisher sequence numbers; its arrival order is authoritative. No periodic repair, timeout/reconfirmation, or inventory replacement compensates for missed events.
+
+## Superseded Historical Record — Non-Normative (All Remaining Sections)
+
 ```text
 plugin publishers -- publisher NDJSON --> IPC tasks --\
 CLI/restore/jump -- request NDJSON --> IPC tasks ----> reducer actor --> SQLite

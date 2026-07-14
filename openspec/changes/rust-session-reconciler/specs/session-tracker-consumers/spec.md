@@ -41,7 +41,7 @@ Restore consumers MUST use reconciler intent and the latest validated restore wo
 
 ### Requirement: Strict Snapshot Reader Contract
 
-Polybar MUST poll `$XDG_RUNTIME_DIR/opencode-session-reconciler/polybar-snapshot.json` every second, using its local wall clock. It MUST accept only a complete, parseable schema-v1 snapshot whose `generated_at_unix_ms` is no more than 3 seconds old and no more than 1 second in the future. Missing, unreadable, invalid, stale, or future-dated snapshots MUST be rendered empty. A changed `daemon_generation` MUST replace all previously rendered state. Polybar MUST render only snapshot slots, render `unknown` neutrally, add `•` when `degraded` is true, and MUST NOT query SQLite, wait for triggers, reconcile sessions, or fold deltas.
+Polybar MUST poll `$XDG_RUNTIME_DIR/opencode-session-reconciler/polybar-snapshot.json` every second, using its local wall clock. It MUST accept only a complete, parseable schema-v1 snapshot whose `generated_at_unix_ms` is no more than 3 seconds old and no more than 1 second in the future. Missing, unreadable, invalid, stale, or future-dated snapshots MUST be rendered empty. A changed `daemon_generation` MUST replace all previously rendered state. Polybar MUST render only materialized snapshot slots, render `unknown` neutrally, add `•` when `degraded` is true, and MUST NOT query SQLite, wait for triggers, request reconciliation, fold events, or mutate state. Reduction occurs only at daemon event arrival, never during polling.
 
 #### Scenario: Render a degraded live slot
 - GIVEN a fresh complete snapshot has an idle slot with `degraded: true`

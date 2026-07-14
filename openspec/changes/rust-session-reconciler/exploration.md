@@ -4,6 +4,10 @@
 
 Replace the current shared, multi-writer SQLite tracker with a systemd-supervised Rust reconciler. The TypeScript OpenCode plugin becomes a best-effort observation publisher; the daemon owns persistence, liveness validation, derived state, and the complete Polybar snapshot.
 
+> **Superseding architecture correction (event-only):** The inventory/reconciliation proposal below is historical exploration, not an active contract. The plugin forwards original relevant events only and performs no periodic/session/message/permission/question/cost SDK query, confirmation, or daemon-requested semantic resync. The daemon reduces accepted events on arrival into materialized facts; liveness checks remain separate and cannot establish semantics. Child-first, missed, and causally reordered events may remain incomplete by design.
+
+## Superseded Historical Record — Non-Normative (All Remaining Sections)
+
 ## Current State
 
 The current implementation is a Bun plugin and CLI sharing `~/.local/share/opencode/session-tracker.db`. `plugin.ts` both receives OpenCode events and writes durable lifecycle intent, semantic timestamps, kitty/i3 liveness, workspace placement, and Polybar invalidation into `session_status`. A SQL view derives `wait_state`; the CLI and dotfiles scripts still write or consume the same database directly.

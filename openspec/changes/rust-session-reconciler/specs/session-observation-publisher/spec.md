@@ -8,11 +8,11 @@ Define best-effort, incarnation-safe OpenCode observations without publisher sta
 
 ### Requirement: Versioned Publisher Identity and Association
 
-Each publisher MUST send schema version, random publisher-process ID, monotonically increasing sequence, and OpenCode and available Kitty `(boot_id, pid, proc_starttime)` incarnations. The protocol MUST support `hello`, event, complete semantic inventory, and `goodbye`; a restart MUST use a new publisher ID. The reconciler MUST accept an association only after `hello`, a validated OpenCode incarnation, session ID, and validated Kitty incarnation. `/proc` discovery alone MUST NOT guess a session; unknown or discovered processes MUST remain hidden until this binding exists.
+Each publisher MUST send schema version, random publisher-process ID, monotonically increasing arrival sequence, and OpenCode and available Kitty `(boot_id, pid, proc_starttime)` identities. The protocol supports raw event envelopes and `goodbye`; a restart uses a new publisher ID. The first relevant event containing a session ID establishes the source/binding and is forwarded. Without such an event, the plugin MUST create no newly live semantic state. `/proc` discovery alone MUST NOT guess a session.
 
 #### Scenario: Bind an identified publisher
-- GIVEN `hello` names valid OpenCode and Kitty incarnations and a session ID
-- WHEN the reconciler validates both incarnations
+- GIVEN the first relevant raw event names valid OpenCode and Kitty incarnations and a session ID
+- WHEN the reconciler accepts that event and validates liveness
 - THEN it may create the binding and accept that publisher's observations
 
 #### Scenario: Discover an unbound process
@@ -20,33 +20,33 @@ Each publisher MUST send schema version, random publisher-process ID, monotonica
 - WHEN reconciliation runs
 - THEN the process remains hidden and is not assigned a guessed session
 
-### Requirement: Bounded, Idempotent Publication
+### Requirement: Bounded Raw-Event Publication
 
-The publisher MUST use a bounded best-effort channel and MUST NOT block OpenCode on connection, timeout, rejection, or daemon absence. It MUST bound message size and MAY discard queued work. Publishers MUST NOT write reconciler storage, derive state, or perform i3, Kitty, restore, or Polybar actions. A complete inventory MUST be idempotent and supersede older observations from its publisher.
+The publisher MUST use a bounded best-effort channel and MUST NOT block OpenCode on connection, timeout, rejection, or daemon absence. It MAY retain only transport identity, process/Kitty/profile/cwd identity, a local sequence, bounded retry/queue, and clean dispose/goodbye. It MUST forward relevant original payloads unchanged where possible and MUST NOT derive state, write storage, perform desktop actions, periodically inventory, call `session.list/status/get/messages`, query permission/question APIs, refresh cost, run a timeout/reconfirmation protocol, or honor daemon-requested semantic resync.
 
 #### Scenario: Daemon is unavailable
 - GIVEN the reconciler socket cannot be reached
 - WHEN an OpenCode event occurs
 - THEN handling completes without waiting or making a durable or desktop-side change
 
-#### Scenario: Inventory follows an old event
-- GIVEN an inventory was accepted for a publisher sequence
-- WHEN an older event arrives afterward
-- THEN the event MUST NOT replace the inventory-confirmed semantics
+#### Scenario: Stale transport delivery
+- GIVEN the daemon accepted publisher sequence N
+- WHEN the publisher later delivers sequence N or less
+- THEN the daemon rejects it without changing materialized facts
 
-### Requirement: Semantic Inventory Cadence and Goodbye
+### Requirement: Required Raw Events and Goodbye
 
-Each live publisher MUST send a complete semantic inventory at startup, on reconnect, and every 2 seconds while alive. The inventory MUST include session metadata, parent relationships, status, pending permissions, and pending questions; it MAY refresh non-semantic `title` and `project`. `goodbye` MUST identify its publisher incarnation and request disabled restore eligibility, but MUST NOT claim death or remove a liveness-valid binding. A delayed `goodbye` from a superseded publisher MUST NOT affect its replacement.
+The publisher MUST forward `session.created`, `session.updated`, `session.deleted`, `session.status`, deprecated `session.idle`, legacy/v2 permission asked/replied, and legacy/v2 question asked/replied/rejected events. `message.updated` is not required for semantic status. Metadata/cost MAY travel only in an already-forwarded session/message event and MUST NOT trigger a fetch or block status. `goodbye` deactivates its source cleanly; a delayed superseded goodbye MUST NOT affect its replacement.
 
-#### Scenario: Reconnect inventory
+#### Scenario: Reconnect without semantic resync
 - GIVEN a live publisher reconnects after transport failure
-- WHEN the connection is restored
-- THEN it sends a complete inventory before relying on later events
+- WHEN no new relevant event occurs
+- THEN it does not query OpenCode or manufacture semantic state
 
-#### Scenario: Clean termination remains live
-- GIVEN a bound publisher sends `goodbye` and its process/window still validate
-- WHEN the reconciler projects the binding
-- THEN it remains displayed while becoming ineligible for automatic restore
+#### Scenario: Clean termination deactivates
+- GIVEN a bound publisher sends `goodbye`
+- WHEN the reconciler accepts it
+- THEN it immediately deactivates that source and does not retain newly live semantics
 
 ### Requirement: Auto-Discovered Plugin Entrypoint
 

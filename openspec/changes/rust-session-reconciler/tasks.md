@@ -1,5 +1,33 @@
 # Tasks: Rust Session Reconciler
 
+## Superseding Event-Only Correction — Next Session
+
+Completed N5/N6 inventory cadence, `InventoryDue`, confirmation/degradation, SDK inventory/cost refresh, and their tests remain factual historical evidence below, but are **superseded and scheduled for removal**. C7/live cutover is not complete and MUST remain unchecked: it is blocked by this correction.
+
+| Order | Future reviewable work unit | Scope |
+|---|---|---|
+| E1 | Event envelope/spec changes | Raw event names/payload preservation and sequence contract. |
+| E2 | Plugin simplification | Remove inventory/query/resync/cost-refresh semantics; first-event binding only. |
+| E3 | Daemon reducer/store migration | Materialized event reducer, distinct request-ID sets, affected-root snapshot updates. |
+| E4 | Consumer/snapshot verification | One-second read-only Polybar; no poll-time reduction. |
+| E5 | Removal/migration | Remove inventory bridge/timers and migrate durable materialized state. |
+| E6 | Hermetic tests | Event ordering, request resolution, restart/liveness separation, snapshot atomicity. |
+| E7 | Live cutover | User-approved only, after E1–E6; C7 remains unchecked until then. |
+
+### Review Workload Forecast — Event-Only Implementation
+
+| Field | Value |
+|---|---|
+| Estimated changed lines | 1,200–1,800 across E1–E7; 150–350 per local commit |
+| 400-line budget risk | Low per unit; High if combined |
+| Chained PRs recommended | No — PRs are excluded; use local reviewable commits |
+
+Decision needed before apply: No
+Chained PRs recommended: No
+400-line budget risk: Low
+
+## Superseded Historical Record — Non-Normative (All Remaining Sections)
+
 ## Review Workload Forecast
 
 | Field | Value |

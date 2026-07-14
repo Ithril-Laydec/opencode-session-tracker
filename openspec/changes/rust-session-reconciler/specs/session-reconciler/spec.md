@@ -8,7 +8,7 @@ Define sole ownership of durable intent, validated bindings, reconciliation, and
 
 ### Requirement: Durable Intent and Historical Metadata
 
-The reconciler MUST solely write its database and projection, separate durable intent from observations, and retain intent after liveness loss. Import MUST preserve exact durable fields: priority, archive/stash/reopen state, profile, cwd, and restore workspace/monitor preferences. It MAY also import historical `title` and `project` solely for CLI listing/filtering; inventories MAY refresh them. `title` and `project` MUST NOT establish liveness, semantics, or restore eligibility. It MUST NOT import legacy tracker `terminal_open`, timestamps, semantic state, live facts, or window/PID data.
+The reconciler MUST solely write its database and projection, separate durable intent from observations, and retain intent after liveness loss. Import MUST preserve exact durable fields: priority, archive/stash/reopen state, profile, cwd, and restore workspace/monitor preferences. It MAY also import historical `title` and `project` solely for CLI listing/filtering; accepted raw `session.created` or `session.updated` metadata MAY refresh them. `title` and `project` MUST NOT establish liveness, semantics, or restore eligibility. It MUST NOT import legacy tracker `terminal_open`, timestamps, semantic state, live facts, or window/PID data.
 
 #### Scenario: Import a legacy record
 - GIVEN a legacy record includes intent, title/project, and live observations
@@ -16,13 +16,13 @@ The reconciler MUST solely write its database and projection, separate durable i
 - THEN it retains only allowed intent and listing metadata and creates no live, semantic, or restore-eligible binding
 
 #### Scenario: Refresh listing metadata
-- GIVEN a validated publisher inventory reports a new title and project
-- WHEN the inventory is accepted
+- GIVEN an accepted raw session-created or session-updated event reports a new title and project
+- WHEN the daemon reduces that event
 - THEN listing/filtering metadata updates without changing liveness, semantics, or restore eligibility
 
 ### Requirement: Atomic Unique Live Bindings
 
-The reconciler MUST validate OpenCode and Kitty using `(boot_id, pid, proc_starttime)`; PID alone MUST NOT establish liveness. It MUST allow at most one active binding per Kitty incarnation and per OpenCode incarnation. When validated Y replaces X in the same Kitty, one transaction MUST record X non-live before Y becomes projectable, and MUST reject every subsequent X publisher generation or sequence from all state, including location and restore preference. A clean `goodbye` for its active binding MUST disable restore eligibility but MUST NOT remove a liveness-valid display; a delayed or superseded `goodbye` MUST NOT affect the replacement. A definitive process death or window absence MAY remove a binding immediately.
+The reconciler MUST validate OpenCode and Kitty using `(boot_id, pid, proc_starttime)`; PID alone MUST NOT establish liveness. It MUST allow at most one active binding per Kitty incarnation and per OpenCode incarnation. When validated Y replaces X in the same Kitty, one transaction MUST record X non-live before Y becomes projectable, and MUST reject every subsequent X publisher generation or sequence from all state, including location and restore preference. A clean `goodbye` for its active binding MUST deactivate that source immediately; a delayed or superseded `goodbye` MUST NOT affect the replacement. A definitive process death or window absence MAY remove a binding immediately.
 
 #### Scenario: Replace a Kitty binding
 - GIVEN X is active in a Kitty and Y validates for that Kitty
@@ -34,28 +34,28 @@ The reconciler MUST validate OpenCode and Kitty using `(boot_id, pid, proc_start
 - WHEN an X message with any later generation or sequence arrives
 - THEN it changes neither semantic state, location, nor restore preference
 
-#### Scenario: Goodbye does not prove death
-- GIVEN an active binding sends clean `goodbye` while its process and window validate
-- WHEN the reconciler projects it
-- THEN it stays displayed but is not eligible for automatic restore
+#### Scenario: Goodbye deactivates a source
+- GIVEN an active binding sends clean `goodbye`
+- WHEN the reconciler accepts it
+- THEN it deactivates the source without treating liveness as semantic confirmation
 
-### Requirement: Semantic and Liveness Reconciliation
+### Requirement: Event-Arrival Semantic Reduction and Separate Liveness
 
-Liveness collectors MUST reconcile every second and MUST remove a binding after 30 seconds without successful process-and-window liveness revalidation. Observations are hints; confirmed inventory beats older events, descendants aggregate to roots, and precedence is `permission/question > idle > busy`. Semantic confirmation MUST become degraded 5 seconds after the last successful inventory from its owning live publisher. Degradation MUST retain the last confirmed color, or `unknown` when none, and MUST NOT remove a liveness-valid binding. Failed liveness MUST prevent semantic resurrection.
+The daemon MUST be the sole semantic authority and MUST reduce each accepted raw event on arrival, persist materialized session metadata, parent edge, last status, distinct pending permission-ID and question-ID sets, source high-water sequence, and binding/liveness facts, then atomically update the snapshot. It MUST NOT persist an append-only event log, request or accept complete semantic inventories, use `InventoryDue`, or degrade/reconfirm semantic state by timeout. `session.created`/`updated` upsert metadata and parent without clearing facts; deletion removes/tombstones the node and known descendants. `busy`/`retry` are Busy; `idle` and deprecated `session.idle` are Idle. Legacy and v2 permission/question asks add their IDs; replies/rejections remove only their matching IDs. Waiting (either set) > Busy > Idle > Unknown, including across known descendants of a root. The daemon MUST reject duplicate/stale local publisher sequences; its arrival order is authoritative. Child-first, missed, and causally reordered events may remain incomplete. Physical process/window validation remains a separate liveness concern and MUST NOT confirm semantics or request inventory. After restart, persisted facts MUST NOT appear newly live until a new event/source activation; clean goodbye deactivates immediately.
 
-#### Scenario: Semantic confirmation expires
-- GIVEN a liveness-valid binding's owning live publisher has no successful inventory for 5 seconds
-- WHEN projection runs
-- THEN its last color, or degraded `unknown`, remains displayed with `degraded: true`
+#### Scenario: Resolve one pending request
+- GIVEN a root has two pending permission IDs and one pending question ID
+- WHEN a reply resolves one permission ID
+- THEN the other permission and the question remain Waiting
 
-#### Scenario: Liveness revalidation expires
-- GIVEN a binding has no successful process-and-window revalidation for 30 seconds
-- WHEN the next collector tick runs
-- THEN the reconciler removes the binding regardless of its semantic state
+#### Scenario: Restart without a new event
+- GIVEN durable semantic facts survive a daemon restart
+- WHEN no new source event has activated the binding
+- THEN those facts do not become newly live or Polybar-visible
 
 #### Scenario: Surface descendant permission
 - GIVEN a live descendant has a pending permission or question
-- WHEN its root is projected from confirmed inventory
+- WHEN its root is projected from materialized events
 - THEN the root color is `permission`
 
 ### Requirement: Complete Atomic Snapshot
@@ -74,7 +74,7 @@ The reconciler MUST atomically publish `$XDG_RUNTIME_DIR/opencode-session-reconc
 
 ### Requirement: Persisted OpenCode Historical Backfill
 
-At cutover, the reconciler MUST read the persisted OpenCode SQLite session store and use the earliest legacy `created_at` as an inclusive cutoff. It MUST backfill only persisted sessions absent from legacy whose `created_at` is at or after that cutoff, and MUST ignore older sessions. With no legacy rows, it MUST NOT bulk-import persisted history; accepted live publisher inventories MAY add currently observed sessions only during normal operation and MUST NOT serve as the historical backfill source. Backfilled rows MUST retain only ID, title, project/directory/cwd, parent relationship, authoritative persisted OpenCode `created_at`/`updated_at` as display/history metadata only, available cost metadata, and safe default intent. Those timestamps MUST NOT establish semantic freshness, liveness, semantic confirmation, restore eligibility, or Polybar visibility. If the persisted OpenCode SQLite source is unavailable or unreadable, cutover MUST fail closed atomically, leaving old and new state unchanged and writing no completion marker; a later explicit full retry MUST rerun the whole import. Repeated migration MUST be idempotent, and a legacy row MUST win when both sources have the same ID.
+At cutover, the reconciler MUST read the persisted OpenCode SQLite session store and use the earliest legacy `created_at` as an inclusive cutoff. It MUST backfill only persisted sessions absent from legacy whose `created_at` is at or after that cutoff, and MUST ignore older sessions. With no legacy rows, it MUST NOT bulk-import persisted history; accepted raw `session.created` or `session.updated` events MAY materialize currently observed metadata during normal operation and MUST NOT serve as the historical backfill source. Backfilled rows MUST retain only ID, title, project/directory/cwd, parent relationship, authoritative persisted OpenCode `created_at`/`updated_at` as display/history metadata only, available cost metadata, and safe default intent. Those timestamps MUST NOT establish semantic freshness, liveness, semantic confirmation, restore eligibility, or Polybar visibility. If the persisted OpenCode SQLite source is unavailable or unreadable, cutover MUST fail closed atomically, leaving old and new state unchanged and writing no completion marker; a later explicit full retry MUST rerun the whole import. Repeated migration MUST be idempotent, and a legacy row MUST win when both sources have the same ID.
 
 #### Scenario: Backfill at the inclusive cutoff
 - GIVEN the earliest legacy `created_at` is C and persisted session S is absent from legacy with `created_at` C
@@ -92,9 +92,9 @@ At cutover, the reconciler MUST read the persisted OpenCode SQLite session store
 - THEN S is ignored
 
 #### Scenario: Do not bulk backfill empty legacy
-- GIVEN legacy has no rows, persisted history exists, and accepted live inventory observes S
-- WHEN normal operation processes that inventory
-- THEN persisted history is not bulk-imported and S MAY be added only as currently observed
+- GIVEN legacy has no rows, persisted history exists, and an accepted raw session-created or session-updated event observes S
+- WHEN normal operation reduces that event
+- THEN persisted history is not bulk-imported and only event-provided metadata for S MAY be materialized
 
 #### Scenario: Keep backfill non-live
 - GIVEN S was backfilled without independent validation
