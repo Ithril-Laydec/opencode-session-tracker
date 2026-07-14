@@ -236,20 +236,26 @@ async fn managed_daemon_dispatches_every_rpc_dto_through_the_actor_and_socket() 
             .error
             .as_ref()
             .map(|error| error.code.as_str()),
-        Some("STALE_SOURCE")
+        Some("INVALID_MESSAGE")
     );
     let status_after_stale = rpc(&socket, "status", serde_json::json!({})).await;
     let detail_after_validation = wait_for_session_detail(&socket).await;
-    let inventory = transact(
+    let event_created = transact(
         &socket,
         serde_json::to_value(publisher(
-            PublisherKind::Inventory,
+            PublisherKind::Event,
             3,
-            serde_json::json!({
-                "sessions": [{"id": "ses-root", "parent_id": null, "status": "idle", "title": "Root", "project": "/project", "cwd": "/project"}],
-                "pending_permissions": [],
-                "pending_questions": [],
-            }),
+            serde_json::json!({"name":"session.created","session_id":"ses-root","payload":{"parentID":null,"title":"Root","project":"/project","cwd":"/project"}}),
+        ))
+        .unwrap(),
+    )
+    .await;
+    let event_status = transact(
+        &socket,
+        serde_json::to_value(publisher(
+            PublisherKind::Event,
+            4,
+            serde_json::json!({"name":"session.status","session_id":"ses-root","payload":{"status":"idle"}}),
         ))
         .unwrap(),
     )
@@ -361,11 +367,12 @@ async fn managed_daemon_dispatches_every_rpc_dto_through_the_actor_and_socket() 
     assert!(hello.ok);
     assert!(status_after_stale.ok);
     assert_eq!(status_after_stale.data["accepted_messages"], 1);
-    assert_eq!(status_after_stale.data["rejected_messages"], 1);
+    assert_eq!(status_after_stale.data["rejected_messages"], 0);
     assert_eq!(status_after_stale.data["pending_publishers"], 1);
     assert_eq!(status_after_stale.data["publisher_retries"], 0);
     assert_eq!(detail_after_validation.data["session_id"], "ses-root");
-    assert!(inventory.ok);
+    assert!(event_created.ok);
+    assert!(event_status.ok);
     for (operation, reply) in &replies {
         assert!(reply.ok, "{operation}: {reply:?}");
     }

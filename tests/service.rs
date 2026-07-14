@@ -4,26 +4,22 @@ use std::{
     net::Shutdown,
     os::unix::net::UnixStream,
     path::{Path, PathBuf},
-    sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc, Mutex,
-    },
+    sync::atomic::{AtomicUsize, Ordering},
     time::Duration,
 };
 
 use session_reconciler::{
-    actor::{Actor, ActorError, Command, InventoryRequest, RuntimeMetrics, Timestamp},
+    actor::{Actor, ActorError, Command, RuntimeMetrics, Timestamp},
     collectors::CollectorOutcome,
     config::{Config, Schedule},
     domain::{BindingId, Location, ProcessIdentity},
     ipc::{ProcessDto, PublisherEnvelope, PublisherIdentity, PublisherKind},
     rpc::{ReplyEnvelope, RpcOperation},
     service::{
-        command_channel, reconcile_due, reconcile_liveness, run_daemon_until_shutdown,
-        run_daemon_until_shutdown_with_liveness, run_until_shutdown, Clock, InventoryRequester,
-        LivenessSource, QueueResult, ReconciliationRequest, ReconciliationSchedule, ServiceError,
-        SnapshotPublishOutcome, SnapshotPublisher, SnapshotRetryState, SnapshotWriter,
-        ACTOR_QUEUE_CAPACITY,
+        command_channel, reconcile_liveness, run_daemon_until_shutdown,
+        run_daemon_until_shutdown_with_liveness, run_until_shutdown, Clock, LivenessSource,
+        QueueResult, ReconciliationSchedule, ServiceError, SnapshotPublishOutcome,
+        SnapshotPublisher, SnapshotRetryState, SnapshotWriter, ACTOR_QUEUE_CAPACITY,
     },
     snapshot::{write_atomic, Snapshot},
     store::Store,
@@ -80,15 +76,6 @@ struct LiveLiveness;
 impl LivenessSource for LiveLiveness {
     fn collect(&self, _binding: &BindingId) -> CollectorOutcome<Location> {
         CollectorOutcome::Live(Location::new(13, "DP-1"))
-    }
-}
-
-#[derive(Clone, Default)]
-struct RecordingInventoryRequester(Arc<Mutex<Vec<InventoryRequest>>>);
-
-impl InventoryRequester for RecordingInventoryRequester {
-    fn request(&self, requests: &[InventoryRequest]) {
-        self.0.lock().unwrap().extend_from_slice(requests);
     }
 }
 
@@ -237,7 +224,7 @@ fn reconciliation_schedule_runs_full_on_start_and_after_an_overdue_resume() {
     assert_eq!(at_one.inventory, false);
     assert_eq!(at_one.liveness, true);
     let at_two = schedule.due(2);
-    assert_eq!(at_two.inventory, true);
+    assert_eq!(at_two.inventory, false);
     assert_eq!(at_two.liveness, true);
     assert_eq!(schedule.due(5).full, true);
 
@@ -246,7 +233,7 @@ fn reconciliation_schedule_runs_full_on_start_and_after_an_overdue_resume() {
         uninterrupted.due(0),
         session_reconciler::service::ReconciliationRequest {
             full: true,
-            inventory: true,
+            inventory: false,
             liveness: true,
         }
     );
@@ -262,7 +249,7 @@ fn reconciliation_schedule_runs_full_on_start_and_after_an_overdue_resume() {
         uninterrupted.due(2),
         session_reconciler::service::ReconciliationRequest {
             full: false,
-            inventory: true,
+            inventory: false,
             liveness: true,
         }
     );
@@ -278,7 +265,7 @@ fn reconciliation_schedule_runs_full_on_start_and_after_an_overdue_resume() {
         uninterrupted.due(4),
         session_reconciler::service::ReconciliationRequest {
             full: false,
-            inventory: true,
+            inventory: false,
             liveness: true,
         }
     );
@@ -345,13 +332,9 @@ async fn service_ignores_a_stale_publisher_observation_without_stopping() {
     let (sender, receiver) = command_channel();
     assert_eq!(
         sender.submit_publisher(Command::Publisher(publisher(
-            PublisherKind::Inventory,
-            1,
-            serde_json::json!({
-                "sessions": [{"id": "ses-root", "parent_id": null, "status": "idle"}],
-                "pending_permissions": [],
-                "pending_questions": [],
-            }),
+                PublisherKind::Event,
+                1,
+                serde_json::json!({"name":"session.status","session_id":"ses-root","payload":{"status":"idle"}}),
         ))),
         QueueResult::Accepted
     );
@@ -392,11 +375,7 @@ fn actor_status_reports_publisher_outcomes_pending_validation_and_retries() {
             Command::Publisher(publisher(
                 PublisherKind::Inventory,
                 2,
-                serde_json::json!({
-                    "sessions": [{"id": "ses-root", "parent_id": null, "status": "idle"}],
-                    "pending_permissions": [],
-                    "pending_questions": [],
-                }),
+                serde_json::json!({}),
             )),
             initial,
         ),
@@ -454,8 +433,8 @@ fn actor_status_reports_publisher_outcomes_pending_validation_and_retries() {
         },
     );
     assert_eq!(retry["pending_publishers"], 0);
-    assert_eq!(retry["pending_inventory_requests"], 1);
-    assert_eq!(retry["publisher_retries"], 1);
+    assert_eq!(retry["pending_inventory_requests"], 0);
+    assert_eq!(retry["publisher_retries"], 0);
 }
 
 #[tokio::test]
@@ -546,7 +525,7 @@ async fn managed_daemon_delivers_due_inventory_after_reconnect_without_stalling_
     )
     .await;
     assert!(request.ok);
-    assert!(inventory_requested(&request));
+    assert!(!inventory_requested(&request));
 
     let inventory = transact_publisher(
         &socket_path,
@@ -561,7 +540,7 @@ async fn managed_daemon_delivers_due_inventory_after_reconnect_without_stalling_
         ),
     )
     .await;
-    assert!(inventory.ok);
+    assert!(!inventory.ok);
     tokio::time::sleep(Duration::from_millis(50)).await;
 
     let after_inventory = transact_publisher(
@@ -569,7 +548,7 @@ async fn managed_daemon_delivers_due_inventory_after_reconnect_without_stalling_
         publisher(
             PublisherKind::Event,
             4,
-            serde_json::json!({"name": "session.status", "session_id": "ses-root", "payload": {}}),
+            serde_json::json!({"name": "session.status", "session_id": "ses-root", "payload": {"status":"idle"}}),
         ),
     )
     .await;
@@ -605,21 +584,21 @@ async fn managed_daemon_coalesces_a_due_inventory_request_until_the_actor_accept
     )
     .await;
     assert!(reconnect.ok);
-    assert!(inventory_requested(&reconnect));
+    assert!(!inventory_requested(&reconnect));
     let repeated_delivery = transact_publisher(
         &socket_path,
         publisher(
             PublisherKind::Event,
             3,
-            serde_json::json!({"name": "session.status", "session_id": "ses-root", "payload": {}}),
+            serde_json::json!({"name": "session.status", "session_id": "ses-root", "payload": {"status":"idle"}}),
         ),
     )
     .await;
     assert!(repeated_delivery.ok);
-    assert!(inventory_requested(&repeated_delivery));
+    assert!(!inventory_requested(&repeated_delivery));
 
     assert!(
-        transact_publisher(
+        !transact_publisher(
             &socket_path,
             publisher(
                 PublisherKind::Inventory,
@@ -641,7 +620,7 @@ async fn managed_daemon_coalesces_a_due_inventory_request_until_the_actor_accept
         publisher(
             PublisherKind::Event,
             5,
-            serde_json::json!({"name": "session.status", "session_id": "ses-root", "payload": {}}),
+            serde_json::json!({"name": "session.status", "session_id": "ses-root", "payload": {"status":"idle"}}),
         ),
     )
     .await;
@@ -715,13 +694,9 @@ async fn scheduled_liveness_reconciliation_removes_a_definitively_missing_bindin
     actor
         .handle(
             Command::Publisher(publisher(
-                PublisherKind::Inventory,
+                PublisherKind::Event,
                 2,
-                serde_json::json!({
-                    "sessions": [{"id": "ses-root", "parent_id": null, "status": "idle"}],
-                    "pending_permissions": [],
-                    "pending_questions": [],
-                }),
+                serde_json::json!({"name":"session.status","session_id":"ses-root","payload":{"status":"idle"}}),
             )),
             Timestamp {
                 monotonic_seconds: 1,
@@ -773,13 +748,9 @@ async fn scheduled_liveness_promotes_a_pending_hello_only_after_a_live_collector
     actor
         .handle(
             Command::Publisher(publisher(
-                PublisherKind::Inventory,
+                PublisherKind::Event,
                 2,
-                serde_json::json!({
-                    "sessions": [{"id": "ses-root", "parent_id": null, "status": "idle"}],
-                    "pending_permissions": [],
-                    "pending_questions": [],
-                }),
+                serde_json::json!({"name":"session.status","session_id":"ses-root","payload":{"status":"idle"}}),
             )),
             Timestamp {
                 monotonic_seconds: 1,
@@ -798,91 +769,6 @@ async fn scheduled_liveness_promotes_a_pending_hello_only_after_a_live_collector
             .len(),
         1
     );
-}
-
-#[tokio::test]
-async fn inventory_due_is_dispatched_as_a_complete_inventory_request_for_each_active_publisher() {
-    let mut actor = Actor::new(Store::in_memory(0).unwrap(), "generation-a");
-    actor
-        .handle(
-            Command::Publisher(publisher(PublisherKind::Hello, 1, serde_json::json!({}))),
-            Timestamp {
-                monotonic_seconds: 0,
-                unix_ms: 0,
-            },
-        )
-        .unwrap();
-    actor
-        .handle(
-            Command::Liveness {
-                binding: binding(),
-                outcome: CollectorOutcome::Live(Location::new(3, "DP-1")),
-            },
-            Timestamp {
-                monotonic_seconds: 1,
-                unix_ms: 1_000,
-            },
-        )
-        .unwrap();
-    let requests = RecordingInventoryRequester::default();
-
-    reconcile_due(
-        &mut actor,
-        LiveLiveness,
-        &requests,
-        ReconciliationRequest {
-            full: false,
-            inventory: true,
-            liveness: false,
-        },
-        Timestamp {
-            monotonic_seconds: 2,
-            unix_ms: 2_000,
-        },
-    )
-    .await
-    .unwrap();
-
-    assert_eq!(actor.inventory_requests().len(), 1);
-    let dispatched = requests.0.lock().unwrap();
-    assert_eq!(dispatched.len(), 1);
-    assert_eq!(dispatched[0].binding, binding());
-}
-
-#[tokio::test]
-async fn overdue_full_reconciliation_validates_pending_associations_and_requests_inventory() {
-    let mut actor = Actor::new(Store::in_memory(0).unwrap(), "generation-a");
-    actor
-        .handle(
-            Command::Publisher(publisher(PublisherKind::Hello, 1, serde_json::json!({}))),
-            Timestamp {
-                monotonic_seconds: 0,
-                unix_ms: 0,
-            },
-        )
-        .unwrap();
-    let requests = RecordingInventoryRequester::default();
-
-    reconcile_due(
-        &mut actor,
-        LiveLiveness,
-        &requests,
-        ReconciliationRequest {
-            full: true,
-            inventory: true,
-            liveness: true,
-        },
-        Timestamp {
-            monotonic_seconds: 5,
-            unix_ms: 5_000,
-        },
-    )
-    .await
-    .unwrap();
-
-    assert_eq!(actor.active_bindings(), vec![binding()]);
-    assert_eq!(requests.0.lock().unwrap().len(), 1);
-    assert_eq!(actor.inventory_requests().len(), 1);
 }
 
 struct FailThenWrite {

@@ -64,14 +64,11 @@ fn persist_active_binding(path: &PathBuf) {
         .unwrap();
     actor
         .handle(
-            Command::Publisher(publisher(
-                PublisherKind::Inventory,
+            Command::Publisher(event(
                 2,
-                json!({
-                    "sessions": [{"id": "ses-root", "parent_id": null, "status": "idle"}],
-                    "pending_permissions": [],
-                    "pending_questions": [],
-                }),
+                "session.status",
+                "ses-root",
+                json!({"status": "idle"}),
             )),
             time(1),
         )
@@ -105,10 +102,21 @@ fn publisher(kind: PublisherKind, sequence: u64, payload: serde_json::Value) -> 
     }
 }
 
-#[test]
-fn reducer_projects_a_validated_inventory_at_its_live_logical_slot() {
-    let mut actor = Actor::new(Store::in_memory(0).unwrap(), "generation-a");
+fn event(
+    sequence: u64,
+    name: &str,
+    session_id: &str,
+    payload: serde_json::Value,
+) -> PublisherEnvelope {
+    publisher(
+        PublisherKind::Event,
+        sequence,
+        json!({"name": name, "session_id": session_id, "payload": payload}),
+    )
+}
 
+fn activate_actor() -> Actor {
+    let mut actor = Actor::new(Store::in_memory(0).unwrap(), "generation-a");
     actor
         .handle(
             Command::Publisher(publisher(PublisherKind::Hello, 1, json!({}))),
@@ -119,36 +127,843 @@ fn reducer_projects_a_validated_inventory_at_its_live_logical_slot() {
         .handle(
             Command::Liveness {
                 binding: binding(),
-                outcome: CollectorOutcome::Live(Location::new(13, "DP-1")),
+                outcome: CollectorOutcome::Live(Location::new(3, "DP-1")),
+            },
+            time(1),
+        )
+        .unwrap();
+    actor
+}
+
+#[test]
+fn event_reducer_keeps_distinct_pending_request_ids_until_each_is_resolved() {
+    let mut actor = activate_actor();
+    actor
+        .handle(
+            Command::Publisher(event(
+                2,
+                "session.created",
+                "ses-root",
+                json!({"title": "Root", "project": "/project", "parentID": null}),
+            )),
+            time(2),
+        )
+        .unwrap();
+    actor
+        .handle(
+            Command::Publisher(event(
+                3,
+                "permission.asked",
+                "ses-root",
+                json!({"requestID": "permission-a"}),
+            )),
+            time(3),
+        )
+        .unwrap();
+    actor
+        .handle(
+            Command::Publisher(event(
+                4,
+                "permission.v2.asked",
+                "ses-root",
+                json!({"requestID": "permission-b"}),
+            )),
+            time(4),
+        )
+        .unwrap();
+    actor
+        .handle(
+            Command::Publisher(event(
+                5,
+                "question.asked",
+                "ses-root",
+                json!({"requestID": "question-a"}),
+            )),
+            time(5),
+        )
+        .unwrap();
+
+    assert_eq!(
+        actor.projection(time(5)).unwrap().slots["3"].color,
+        Color::Permission
+    );
+
+    actor
+        .handle(
+            Command::Publisher(event(
+                6,
+                "permission.replied",
+                "ses-root",
+                json!({"requestID": "permission-a"}),
+            )),
+            time(6),
+        )
+        .unwrap();
+    assert_eq!(
+        actor.projection(time(6)).unwrap().slots["3"].color,
+        Color::Permission
+    );
+    actor
+        .handle(
+            Command::Publisher(event(
+                7,
+                "permission.v2.replied",
+                "ses-root",
+                json!({"requestID": "permission-b"}),
+            )),
+            time(7),
+        )
+        .unwrap();
+    assert_eq!(
+        actor.projection(time(7)).unwrap().slots["3"].color,
+        Color::Permission
+    );
+    actor
+        .handle(
+            Command::Publisher(event(
+                8,
+                "question.replied",
+                "ses-root",
+                json!({"requestID": "question-a"}),
+            )),
+            time(8),
+        )
+        .unwrap();
+    assert_eq!(
+        actor.projection(time(8)).unwrap().slots["3"].color,
+        Color::Unknown
+    );
+    actor
+        .handle(
+            Command::Publisher(event(
+                9,
+                "question.rejected",
+                "ses-root",
+                json!({"requestID": "question-b"}),
+            )),
+            time(9),
+        )
+        .unwrap();
+    actor
+        .handle(
+            Command::Publisher(event(
+                10,
+                "question.v2.asked",
+                "ses-root",
+                json!({"requestID": "question-c"}),
+            )),
+            time(10),
+        )
+        .unwrap();
+    actor
+        .handle(
+            Command::Publisher(event(
+                11,
+                "question.v2.replied",
+                "ses-root",
+                json!({"requestID": "question-c"}),
+            )),
+            time(11),
+        )
+        .unwrap();
+}
+
+#[test]
+fn request_event_matrix_uses_each_legacy_v2_name_and_request_id_alias() {
+    let mut actor = activate_actor();
+    actor
+        .handle(
+            Command::Publisher(event(
+                2,
+                "session.status",
+                "ses-root",
+                json!({"status":"busy"}),
+            )),
+            time(2),
+        )
+        .unwrap();
+    let matrix = [
+        (
+            "permission.asked",
+            "permission.replied",
+            "requestID",
+            "permission-legacy",
+        ),
+        (
+            "permission.v2.asked",
+            "permission.v2.replied",
+            "requestId",
+            "permission-v2",
+        ),
+        (
+            "question.asked",
+            "question.replied",
+            "request_id",
+            "question-legacy",
+        ),
+        (
+            "question.v2.asked",
+            "question.v2.replied",
+            "id",
+            "question-v2",
+        ),
+    ];
+    let mut sequence = 3;
+    for (ask, _reply, alias, request_id) in matrix {
+        let mut properties = serde_json::Map::new();
+        properties.insert(alias.into(), json!(request_id));
+        actor
+            .handle(
+                Command::Publisher(event(sequence, ask, "ses-root", properties.into())),
+                time(sequence),
+            )
+            .unwrap();
+        sequence += 1;
+    }
+    assert_eq!(
+        actor.projection(time(sequence)).unwrap().slots["3"].color,
+        Color::Permission
+    );
+
+    actor
+        .handle(
+            Command::Publisher(event(
+                sequence,
+                "permission.replied",
+                "ses-root",
+                json!({"requestID":"permission-legacy"}),
+            )),
+            time(sequence),
+        )
+        .unwrap();
+    sequence += 1;
+    assert_eq!(
+        actor.projection(time(sequence)).unwrap().slots["3"].color,
+        Color::Permission
+    );
+    actor
+        .handle(
+            Command::Publisher(event(
+                sequence,
+                "permission.v2.replied",
+                "ses-root",
+                json!({"requestId":"permission-v2"}),
+            )),
+            time(sequence),
+        )
+        .unwrap();
+    sequence += 1;
+    actor
+        .handle(
+            Command::Publisher(event(
+                sequence,
+                "question.replied",
+                "ses-root",
+                json!({"request_id":"question-legacy"}),
+            )),
+            time(sequence),
+        )
+        .unwrap();
+    sequence += 1;
+    actor
+        .handle(
+            Command::Publisher(event(
+                sequence,
+                "question.v2.replied",
+                "ses-root",
+                json!({"id":"question-v2"}),
+            )),
+            time(sequence),
+        )
+        .unwrap();
+    sequence += 1;
+    actor
+        .handle(
+            Command::Publisher(event(
+                sequence,
+                "question.rejected",
+                "ses-root",
+                json!({"requestID":"never-pending"}),
+            )),
+            time(sequence),
+        )
+        .unwrap();
+    sequence += 1;
+    actor
+        .handle(
+            Command::Publisher(event(
+                sequence,
+                "question.v2.rejected",
+                "ses-root",
+                json!({"id":"never-pending-v2"}),
+            )),
+            time(sequence),
+        )
+        .unwrap();
+    assert_eq!(
+        actor.projection(time(sequence)).unwrap().slots["3"].color,
+        Color::Busy
+    );
+}
+
+#[test]
+fn event_reducer_projects_pending_descendants_and_status_changes_for_the_root() {
+    let mut actor = activate_actor();
+    for (sequence, name, session_id, payload) in [
+        (2, "session.created", "ses-root", json!({"parentID": null})),
+        (
+            3,
+            "session.created",
+            "ses-child",
+            json!({"parentID": "ses-root"}),
+        ),
+        (4, "session.status", "ses-root", json!({"status": "busy"})),
+        (
+            5,
+            "question.v2.asked",
+            "ses-child",
+            json!({"requestId": "question-child"}),
+        ),
+    ] {
+        actor
+            .handle(
+                Command::Publisher(event(sequence, name, session_id, payload)),
+                time(sequence),
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        actor.projection(time(5)).unwrap().slots["3"].color,
+        Color::Permission
+    );
+
+    actor
+        .handle(
+            Command::Publisher(event(
+                6,
+                "question.v2.rejected",
+                "ses-child",
+                json!({"requestId": "question-child"}),
+            )),
+            time(6),
+        )
+        .unwrap();
+    assert_eq!(
+        actor.projection(time(6)).unwrap().slots["3"].color,
+        Color::Busy
+    );
+}
+
+#[test]
+fn event_reducer_rejects_duplicate_and_stale_sequences_without_mutating_materialized_state() {
+    let mut actor = activate_actor();
+    let first = event(2, "session.status", "ses-root", json!({"status": "busy"}));
+    actor
+        .handle(Command::Publisher(first.clone()), time(2))
+        .unwrap();
+    assert!(matches!(
+        actor.handle(Command::Publisher(first), time(3)),
+        Err(session_reconciler::actor::ActorError::StaleSource)
+    ));
+    assert_eq!(
+        actor.projection(time(3)).unwrap().slots["3"].color,
+        Color::Busy
+    );
+}
+
+#[test]
+fn event_reducer_accepts_child_first_and_later_reconnects_it_to_a_root() {
+    let mut actor = activate_actor();
+    actor
+        .handle(
+            Command::Publisher(event(
+                2,
+                "question.asked",
+                "ses-child",
+                json!({"requestID": "child-question"}),
+            )),
+            time(2),
+        )
+        .unwrap();
+    assert_eq!(
+        actor.projection(time(2)).unwrap().slots["3"].color,
+        Color::Unknown
+    );
+    actor
+        .handle(
+            Command::Publisher(event(
+                3,
+                "session.created",
+                "ses-child",
+                json!({"parentID": "ses-root"}),
+            )),
+            time(3),
+        )
+        .unwrap();
+    actor
+        .handle(
+            Command::Publisher(event(
+                4,
+                "session.created",
+                "ses-root",
+                json!({"parentID": null}),
+            )),
+            time(4),
+        )
+        .unwrap();
+    assert_eq!(
+        actor.projection(time(4)).unwrap().slots["3"].color,
+        Color::Permission
+    );
+    actor
+        .handle(
+            Command::Publisher(event(5, "session.deleted", "ses-root", json!({}))),
+            time(5),
+        )
+        .unwrap();
+    assert!(actor.projection(time(5)).unwrap().slots.is_empty());
+}
+
+#[test]
+fn deleting_a_cyclic_subtree_terminates_and_preserves_unrelated_descendants() {
+    let mut actor = activate_actor();
+    for (sequence, session_id, payload) in [(2, "ses-root", json!({"status": "busy"}))] {
+        actor
+            .handle(
+                Command::Publisher(event(sequence, "session.status", session_id, payload)),
+                time(sequence),
+            )
+            .unwrap();
+    }
+    actor
+        .handle(
+            Command::Publisher(event(
+                3,
+                "session.created",
+                "ses-a",
+                json!({"parentID":"ses-b"}),
+            )),
+            time(3),
+        )
+        .unwrap();
+    actor
+        .handle(
+            Command::Publisher(event(
+                4,
+                "session.created",
+                "ses-b",
+                json!({"parentID":"ses-a"}),
+            )),
+            time(4),
+        )
+        .unwrap();
+    actor
+        .handle(
+            Command::Publisher(event(
+                5,
+                "session.created",
+                "ses-c",
+                json!({"parentID":"ses-root"}),
+            )),
+            time(5),
+        )
+        .unwrap();
+    actor
+        .handle(
+            Command::Publisher(event(
+                6,
+                "question.asked",
+                "ses-c",
+                json!({"requestID":"c-question"}),
+            )),
+            time(6),
+        )
+        .unwrap();
+    actor
+        .handle(
+            Command::Publisher(event(7, "session.deleted", "ses-a", json!({}))),
+            time(7),
+        )
+        .unwrap();
+
+    assert_eq!(
+        actor.projection(time(7)).unwrap().slots["3"].color,
+        Color::Permission
+    );
+}
+
+#[test]
+fn event_projection_reloads_only_the_affected_root_and_keeps_unrelated_slots() {
+    let mut actor = activate_actor();
+    let mut other_hello = publisher(PublisherKind::Hello, 10, json!({}));
+    other_hello.session_id = "ses-other".into();
+    other_hello.opencode.pid = 11;
+    other_hello.opencode.starttime_ticks = 101;
+    other_hello.kitty.as_mut().unwrap().pid = 21;
+    other_hello.kitty.as_mut().unwrap().starttime_ticks = 201;
+    actor
+        .handle(Command::Publisher(other_hello), time(1))
+        .unwrap();
+    actor
+        .handle(
+            Command::Liveness {
+                binding: BindingId::new(
+                    "ses-other",
+                    ProcessIdentity::new(BOOT_ID, 11, 101),
+                    ProcessIdentity::new(BOOT_ID, 21, 201),
+                ),
+                outcome: CollectorOutcome::Live(Location::new(4, "DP-1")),
             },
             time(1),
         )
         .unwrap();
     actor
         .handle(
-            Command::Publisher(publisher(
-                PublisherKind::Inventory,
+            Command::Publisher(event(
                 2,
-                json!({
-                    "sessions": [{"id":"ses-root","parent_id":null,"status":"idle"}],
-                    "pending_permissions": [],
-                    "pending_questions": [],
-                }),
+                "session.status",
+                "ses-root",
+                json!({"status":"busy"}),
             )),
+            time(2),
+        )
+        .unwrap();
+    let mut other_event = publisher(
+        PublisherKind::Event,
+        3,
+        json!({"name":"session.status","session_id":"ses-other","payload":{"status":"idle"}}),
+    );
+    other_event.session_id = "ses-other".into();
+    other_event.opencode.pid = 11;
+    other_event.opencode.starttime_ticks = 101;
+    other_event.kitty.as_mut().unwrap().pid = 21;
+    other_event.kitty.as_mut().unwrap().starttime_ticks = 201;
+    actor
+        .handle(Command::Publisher(other_event), time(3))
+        .unwrap();
+    assert_eq!(actor.projection(time(3)).unwrap().slots.len(), 2);
+    actor.take_projection_trace();
+
+    actor
+        .handle(
+            Command::Publisher(event(
+                4,
+                "session.status",
+                "ses-root",
+                json!({"status":"idle"}),
+            )),
+            time(4),
+        )
+        .unwrap();
+    let snapshot = actor.projection(time(4)).unwrap();
+    assert_eq!(snapshot.slots["3"].color, Color::Idle);
+    assert_eq!(snapshot.slots["4"].color, Color::Idle);
+    assert_eq!(actor.take_projection_trace(), vec!["ses-root".to_owned()]);
+}
+
+#[test]
+fn parent_movement_recomputes_both_old_and_new_roots() {
+    let mut actor = activate_actor();
+    let mut other_hello = publisher(PublisherKind::Hello, 10, json!({}));
+    other_hello.session_id = "ses-other".into();
+    other_hello.opencode.pid = 11;
+    other_hello.opencode.starttime_ticks = 101;
+    other_hello.kitty.as_mut().unwrap().pid = 21;
+    other_hello.kitty.as_mut().unwrap().starttime_ticks = 201;
+    actor
+        .handle(Command::Publisher(other_hello), time(1))
+        .unwrap();
+    actor
+        .handle(
+            Command::Liveness {
+                binding: BindingId::new(
+                    "ses-other",
+                    ProcessIdentity::new(BOOT_ID, 11, 101),
+                    ProcessIdentity::new(BOOT_ID, 21, 201),
+                ),
+                outcome: CollectorOutcome::Live(Location::new(4, "DP-1")),
+            },
             time(1),
         )
         .unwrap();
-
-    assert_eq!(
-        actor.projection(time(1)).unwrap().slots,
-        std::collections::BTreeMap::from([(
-            "3".into(),
-            Slot {
-                color: Color::Idle,
-                degraded: false,
-            },
-        )])
+    actor
+        .handle(
+            Command::Publisher(event(
+                2,
+                "session.status",
+                "ses-root",
+                json!({"status":"idle"}),
+            )),
+            time(2),
+        )
+        .unwrap();
+    let mut other_status = publisher(
+        PublisherKind::Event,
+        3,
+        json!({"name":"session.status","session_id":"ses-other","payload":{"status":"idle"}}),
     );
+    other_status.session_id = "ses-other".into();
+    other_status.opencode.pid = 11;
+    other_status.opencode.starttime_ticks = 101;
+    other_status.kitty.as_mut().unwrap().pid = 21;
+    other_status.kitty.as_mut().unwrap().starttime_ticks = 201;
+    actor
+        .handle(Command::Publisher(other_status), time(3))
+        .unwrap();
+    actor
+        .handle(
+            Command::Publisher(event(
+                4,
+                "session.created",
+                "ses-child",
+                json!({"parentID":"ses-root"}),
+            )),
+            time(4),
+        )
+        .unwrap();
+    actor
+        .handle(
+            Command::Publisher(event(
+                5,
+                "question.asked",
+                "ses-child",
+                json!({"requestID":"move-question"}),
+            )),
+            time(5),
+        )
+        .unwrap();
+    actor.projection(time(5)).unwrap();
+    actor.take_projection_trace();
+    actor
+        .handle(
+            Command::Publisher(event(
+                6,
+                "session.updated",
+                "ses-child",
+                json!({"parentID":"ses-other"}),
+            )),
+            time(6),
+        )
+        .unwrap();
+    let snapshot = actor.projection(time(6)).unwrap();
+    assert_eq!(snapshot.slots["3"].color, Color::Idle);
+    assert_eq!(snapshot.slots["4"].color, Color::Permission);
+    assert_eq!(
+        actor.take_projection_trace(),
+        vec!["ses-root".to_owned(), "ses-other".to_owned()]
+    );
+}
+
+#[test]
+fn malformed_event_does_not_advance_sequence_or_partially_mutate_state() {
+    let mut actor = activate_actor();
+    actor
+        .handle(
+            Command::Publisher(event(
+                2,
+                "session.status",
+                "ses-root",
+                json!({"status": "busy"}),
+            )),
+            time(2),
+        )
+        .unwrap();
+    let before = actor.projection(time(2)).unwrap();
+    for payload in [
+        json!({}),
+        json!({"status": null}),
+        json!({"status": 42}),
+        json!({"status": "unknown"}),
+        json!({"status": []}),
+        json!({"status": {}}),
+        json!([]),
+    ] {
+        assert!(matches!(
+            actor.handle(
+                Command::Publisher(event(3, "session.status", "ses-root", payload)),
+                time(3),
+            ),
+            Err(session_reconciler::actor::ActorError::InvalidMessage(_))
+        ));
+        assert_eq!(actor.projection(time(3)).unwrap().slots, before.slots);
+        assert_eq!(actor.persisted_revision().unwrap(), before.revision);
+    }
+    actor
+        .handle(
+            Command::Publisher(event(
+                3,
+                "session.status",
+                "ses-root",
+                json!({"status": "idle"}),
+            )),
+            time(4),
+        )
+        .unwrap();
+    assert_eq!(
+        actor.projection(time(4)).unwrap().slots["3"].color,
+        Color::Idle
+    );
+}
+
+#[test]
+fn failed_event_commit_leaves_sequence_and_projection_retryable() {
+    let mut actor = activate_actor();
+    actor.fail_next_event_reduction();
+    assert!(matches!(
+        actor.handle(
+            Command::Publisher(event(
+                2,
+                "session.status",
+                "ses-root",
+                json!({"status":"busy"})
+            )),
+            time(2),
+        ),
+        Err(session_reconciler::actor::ActorError::Store(_))
+    ));
+    assert!(actor.projection(time(2)).unwrap().slots.is_empty());
+    actor
+        .handle(
+            Command::Publisher(event(
+                2,
+                "session.status",
+                "ses-root",
+                json!({"status":"busy"}),
+            )),
+            time(3),
+        )
+        .unwrap();
+    assert_eq!(
+        actor.projection(time(3)).unwrap().slots["3"].color,
+        Color::Busy
+    );
+}
+
+#[test]
+fn event_source_rejects_old_inventory_without_replacing_event_semantics() {
+    let mut actor = activate_actor();
+    actor
+        .handle(
+            Command::Publisher(event(
+                2,
+                "session.status",
+                "ses-root",
+                json!({"status": "busy"}),
+            )),
+            time(2),
+        )
+        .unwrap();
+    assert!(matches!(
+        actor.handle(
+            Command::Publisher(publisher(
+                PublisherKind::Inventory,
+                3,
+                json!({"sessions": [{"id": "ses-root", "parent_id": null, "status": "idle"}], "pending_permissions": [], "pending_questions": []}),
+            )),
+            time(3),
+        ),
+        Err(session_reconciler::actor::ActorError::StaleSource)
+    ));
+    assert_eq!(
+        actor.projection(time(3)).unwrap().slots["3"].color,
+        Color::Busy
+    );
+}
+
+#[test]
+fn clean_goodbye_deactivates_event_source_immediately() {
+    let mut actor = activate_actor();
+    actor
+        .handle(
+            Command::Publisher(event(
+                2,
+                "session.status",
+                "ses-root",
+                json!({"status": "busy"}),
+            )),
+            time(2),
+        )
+        .unwrap();
+    actor
+        .handle(
+            Command::Publisher(publisher(
+                PublisherKind::Goodbye,
+                3,
+                json!({"disable_restore": true}),
+            )),
+            time(3),
+        )
+        .unwrap();
+    assert!(actor.active_bindings().is_empty());
+    assert!(actor.projection(time(3)).unwrap().slots.is_empty());
+}
+
+#[test]
+fn restart_keeps_persisted_event_facts_hidden_until_a_new_event_arrives() {
+    let path = database_path("event-restart");
+    {
+        let mut actor = Actor::new(Store::open(&path, 0).unwrap(), "generation-a");
+        actor
+            .handle(
+                Command::Publisher(publisher(PublisherKind::Hello, 1, json!({}))),
+                time(0),
+            )
+            .unwrap();
+        actor
+            .handle(
+                Command::Liveness {
+                    binding: binding(),
+                    outcome: CollectorOutcome::Live(Location::new(3, "DP-1")),
+                },
+                time(1),
+            )
+            .unwrap();
+        actor
+            .handle(
+                Command::Publisher(event(
+                    2,
+                    "session.status",
+                    "ses-root",
+                    json!({"status": "busy"}),
+                )),
+                time(2),
+            )
+            .unwrap();
+    }
+    let mut actor = Actor::restore(Store::open(&path, 3_000).unwrap(), "generation-b").unwrap();
+    assert!(actor.projection(time(3)).unwrap().slots.is_empty());
+    actor
+        .handle(
+            Command::Publisher(publisher(PublisherKind::Hello, 3, json!({}))),
+            time(4),
+        )
+        .unwrap();
+    actor
+        .handle(
+            Command::Liveness {
+                binding: binding(),
+                outcome: CollectorOutcome::Live(Location::new(3, "DP-1")),
+            },
+            time(5),
+        )
+        .unwrap();
+    assert!(actor.projection(time(5)).unwrap().slots.is_empty());
+    actor
+        .handle(
+            Command::Publisher(event(
+                4,
+                "session.status",
+                "ses-root",
+                json!({"status": "busy"}),
+            )),
+            time(6),
+        )
+        .unwrap();
+    assert_eq!(
+        actor.projection(time(6)).unwrap().slots["3"].color,
+        Color::Busy
+    );
+    fs::remove_file(path).unwrap();
 }
 
 #[test]
@@ -187,14 +1002,11 @@ fn absent_or_transient_association_validation_keeps_publisher_semantics_hidden()
             .unwrap();
 
         let result = actor.handle(
-            Command::Publisher(publisher(
-                PublisherKind::Inventory,
+            Command::Publisher(event(
                 2,
-                json!({
-                    "sessions": [{"id": "ses-root", "parent_id": null, "status": "idle"}],
-                    "pending_permissions": [],
-                    "pending_questions": [],
-                }),
+                "session.status",
+                "ses-root",
+                json!({"status": "idle"}),
             )),
             time(1),
         );
@@ -206,67 +1018,6 @@ fn absent_or_transient_association_validation_keeps_publisher_semantics_hidden()
         assert!(actor.active_bindings().is_empty());
         assert!(actor.projection(time(1)).unwrap().slots.is_empty());
     }
-}
-
-#[test]
-fn inventory_due_tracks_a_pending_complete_inventory_without_fabricating_semantics() {
-    let mut actor = Actor::new(Store::in_memory(0).unwrap(), "generation-a");
-    actor
-        .handle(
-            Command::Publisher(publisher(PublisherKind::Hello, 1, json!({}))),
-            time(0),
-        )
-        .unwrap();
-    actor
-        .handle(
-            Command::Liveness {
-                binding: binding(),
-                outcome: CollectorOutcome::Live(Location::new(3, "DP-1")),
-            },
-            time(1),
-        )
-        .unwrap();
-
-    actor.handle(Command::InventoryDue, time(2)).unwrap();
-
-    assert_eq!(actor.inventory_requests().len(), 1);
-    assert_eq!(
-        actor.projection(time(6)).unwrap().slots,
-        std::collections::BTreeMap::from([(
-            "3".into(),
-            Slot {
-                color: Color::Unknown,
-                degraded: true,
-            },
-        )])
-    );
-
-    actor
-        .handle(
-            Command::Publisher(publisher(
-                PublisherKind::Inventory,
-                2,
-                json!({
-                    "sessions": [{"id": "ses-root", "parent_id": null, "status": "idle"}],
-                    "pending_permissions": [],
-                    "pending_questions": [],
-                }),
-            )),
-            time(7),
-        )
-        .unwrap();
-
-    assert!(actor.inventory_requests().is_empty());
-    assert_eq!(
-        actor.projection(time(7)).unwrap().slots,
-        std::collections::BTreeMap::from([(
-            "3".into(),
-            Slot {
-                color: Color::Idle,
-                degraded: false,
-            },
-        )])
-    );
 }
 
 #[test]
@@ -289,14 +1040,11 @@ fn restart_revalidates_the_durable_association_before_rebuilding_its_projection(
         .unwrap();
     restarted
         .handle(
-            Command::Publisher(publisher(
-                PublisherKind::Inventory,
+            Command::Publisher(event(
                 3,
-                json!({
-                    "sessions": [{"id": "ses-root", "parent_id": null, "status": "idle"}],
-                    "pending_permissions": [],
-                    "pending_questions": [],
-                }),
+                "session.status",
+                "ses-root",
+                json!({"status": "idle"}),
             )),
             time(2),
         )
@@ -344,53 +1092,7 @@ fn restart_marks_a_definitively_missing_durable_association_dead_without_project
 }
 
 #[test]
-fn reducer_keeps_a_live_slot_but_marks_it_degraded_after_five_seconds() {
-    let mut actor = Actor::new(Store::in_memory(0).unwrap(), "generation-a");
-
-    actor
-        .handle(
-            Command::Publisher(publisher(PublisherKind::Hello, 1, json!({}))),
-            time(0),
-        )
-        .unwrap();
-    actor
-        .handle(
-            Command::Liveness {
-                binding: binding(),
-                outcome: CollectorOutcome::Live(Location::new(3, "DP-1")),
-            },
-            time(1),
-        )
-        .unwrap();
-    actor
-        .handle(
-            Command::Publisher(publisher(
-                PublisherKind::Inventory,
-                2,
-                json!({
-                    "sessions": [{"id":"ses-root","parent_id":null,"status":"idle"}],
-                    "pending_permissions": [],
-                    "pending_questions": [],
-                }),
-            )),
-            time(1),
-        )
-        .unwrap();
-
-    assert_eq!(
-        actor.projection(time(6)).unwrap().slots,
-        std::collections::BTreeMap::from([(
-            "3".into(),
-            Slot {
-                color: Color::Idle,
-                degraded: true,
-            },
-        )])
-    );
-}
-
-#[test]
-fn accepted_inventory_and_validated_location_are_durable_for_daemon_queries() {
+fn accepted_event_metadata_and_validated_location_are_durable_for_daemon_queries() {
     let mut actor = Actor::new(Store::in_memory(0).unwrap(), "generation-a");
     actor
         .handle(
@@ -409,23 +1111,25 @@ fn accepted_inventory_and_validated_location_are_durable_for_daemon_queries() {
         .unwrap();
     actor
         .handle(
-            Command::Publisher(publisher(
-                PublisherKind::Inventory,
+            Command::Publisher(event(
                 2,
+                "session.created",
+                "ses-root",
                 json!({
-                    "sessions": [{
-                        "id": "ses-root",
-                        "parent_id": null,
-                        "status": "idle",
-                        "title": "Root title",
-                        "project": "/project",
-                        "cwd": "/project",
-                        "branch": "main",
-                        "cost": 1.25,
-                    }],
-                    "pending_permissions": [],
-                    "pending_questions": [],
+                    "parentID": null, "title": "Root title", "project": "/project",
+                    "cwd": "/project", "branch": "main"
                 }),
+            )),
+            time(1),
+        )
+        .unwrap();
+    actor
+        .handle(
+            Command::Publisher(event(
+                3,
+                "session.status",
+                "ses-root",
+                json!({"status": "idle"}),
             )),
             time(1),
         )
@@ -460,14 +1164,11 @@ fn definitive_liveness_loss_removes_the_durable_live_query_row_and_projection() 
         .unwrap();
     actor
         .handle(
-            Command::Publisher(publisher(
-                PublisherKind::Inventory,
+            Command::Publisher(event(
                 2,
-                json!({
-                    "sessions": [{"id": "ses-root", "parent_id": null, "status": "busy"}],
-                    "pending_permissions": [],
-                    "pending_questions": [],
-                }),
+                "session.status",
+                "ses-root",
+                json!({"status": "busy"}),
             )),
             time(1),
         )
@@ -506,14 +1207,11 @@ fn projection_revision_changes_only_for_material_slots_and_survives_timestamp_on
         .unwrap();
     actor
         .handle(
-            Command::Publisher(publisher(
-                PublisherKind::Inventory,
+            Command::Publisher(event(
                 2,
-                json!({
-                    "sessions": [{"id": "ses-root", "parent_id": null, "status": "busy"}],
-                    "pending_permissions": [],
-                    "pending_questions": [],
-                }),
+                "session.status",
+                "ses-root",
+                json!({"status": "busy"}),
             )),
             time(1),
         )

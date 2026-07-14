@@ -69,41 +69,6 @@ pub struct EventPayload {
     pub payload: Value,
 }
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct InventoryPayload {
-    pub sessions: Vec<InventorySession>,
-    pub pending_permissions: Vec<String>,
-    pub pending_questions: Vec<String>,
-}
-
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct InventorySession {
-    pub id: String,
-    pub parent_id: Option<String>,
-    pub status: InventoryStatus,
-    #[serde(default)]
-    pub title: Option<String>,
-    #[serde(default)]
-    pub project: Option<String>,
-    #[serde(default)]
-    pub cwd: Option<String>,
-    #[serde(default)]
-    pub branch: Option<String>,
-    #[serde(default)]
-    pub cost: Option<f64>,
-}
-
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum InventoryStatus {
-    Idle,
-    Busy,
-    Retry,
-    Other,
-}
-
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct GoodbyePayload {
@@ -142,11 +107,9 @@ impl PublisherEnvelope {
                         .then_some(())
                         .ok_or_else(|| ProtocolError::invalid("invalid relevant event"))
                 }),
-            PublisherKind::Inventory => {
-                serde_json::from_value::<InventoryPayload>(self.payload.clone())
-                    .map_err(|_| ProtocolError::invalid("invalid inventory payload"))
-                    .and_then(validate_inventory)
-            }
+            PublisherKind::Inventory => Err(ProtocolError::invalid(
+                "inventory messages are unsupported; send raw events",
+            )),
             PublisherKind::Goodbye => {
                 serde_json::from_value::<GoodbyePayload>(self.payload.clone())
                     .map_err(|_| ProtocolError::invalid("goodbye must disable restore"))
@@ -190,27 +153,6 @@ fn validate_process(process: &ProcessDto) -> Result<(), ProtocolError> {
     (is_uuid_v4(&process.boot_id) && process.pid > 0 && process.starttime_ticks > 0)
         .then_some(())
         .ok_or_else(|| ProtocolError::invalid("invalid process incarnation"))
-}
-
-fn validate_inventory(inventory: InventoryPayload) -> Result<(), ProtocolError> {
-    let valid_session = |session: &InventorySession| {
-        !session.id.is_empty()
-            && session
-                .parent_id
-                .as_deref()
-                .is_none_or(|parent| !parent.is_empty())
-            && session
-                .cost
-                .is_none_or(|cost| cost.is_finite() && cost >= 0.0)
-    };
-    (inventory.sessions.iter().all(valid_session)
-        && inventory
-            .pending_permissions
-            .iter()
-            .all(|id| !id.is_empty())
-        && inventory.pending_questions.iter().all(|id| !id.is_empty()))
-    .then_some(())
-    .ok_or_else(|| ProtocolError::invalid("invalid inventory session metadata"))
 }
 
 fn is_uuid_v4(value: &str) -> bool {

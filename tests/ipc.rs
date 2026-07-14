@@ -354,7 +354,7 @@ fn publisher_socket_uses_configured_deadlines_permissions_and_line_limit() {
 }
 
 #[test]
-fn publisher_socket_accepts_every_valid_publisher_dto() {
+fn publisher_socket_rejects_inventory_and_accepts_only_raw_event_publishers() {
     let temp_socket = TempSocket::new();
     let config = IpcConfig::for_runtime(temp_socket.runtime_dir());
     let socket_path = SocketPath::from_runtime(temp_socket.runtime_dir());
@@ -380,7 +380,7 @@ fn publisher_socket_accepts_every_valid_publisher_dto() {
             &publisher(
                 "event",
                 3,
-                r#"{"name":"session.status","session_id":"ses-1","payload":{}}"#,
+                r#"{"name":"session.status","session_id":"ses-1","payload":{"status":"idle"}}"#,
             ),
         ),
         transact(
@@ -390,11 +390,14 @@ fn publisher_socket_accepts_every_valid_publisher_dto() {
     ];
     server_thread.join().unwrap();
 
-    assert!(replies.iter().all(|reply| reply.ok));
+    assert!(replies[0].ok);
+    assert!(!replies[1].ok);
+    assert!(replies[2].ok);
+    assert!(replies[3].ok);
 }
 
 #[test]
-fn publisher_socket_rejects_an_event_older_than_an_accepted_inventory() {
+fn publisher_socket_accepts_an_event_after_an_inventory_rejection() {
     let temp_socket = TempSocket::new();
     let config = IpcConfig::for_runtime(temp_socket.runtime_dir());
     let socket_path = SocketPath::from_runtime(temp_socket.runtime_dir());
@@ -407,19 +410,18 @@ fn publisher_socket_rejects_an_event_older_than_an_accepted_inventory() {
     });
 
     assert!(transact(socket_path.as_path(), &hello(1)).ok);
-    assert!(transact(socket_path.as_path(), &inventory(3, r#"{"sessions":[{"id":"ses-1","parent_id":null,"status":"idle"}],"pending_permissions":[],"pending_questions":[]}"#)).ok);
+    assert!(!transact(socket_path.as_path(), &inventory(3, r#"{"sessions":[{"id":"ses-1","parent_id":null,"status":"idle"}],"pending_permissions":[],"pending_questions":[]}"#)).ok);
     let stale = transact(
         socket_path.as_path(),
         &publisher(
             "event",
             2,
-            r#"{"name":"session.status","session_id":"ses-1","payload":{}}"#,
+            r#"{"name":"session.status","session_id":"ses-1","payload":{"status":"idle"}}"#,
         ),
     );
     server_thread.join().unwrap();
 
-    assert!(!stale.ok);
-    assert_eq!(stale.error.unwrap().code, "STALE_SOURCE");
+    assert!(stale.ok);
 }
 
 #[test]

@@ -13,17 +13,17 @@ use sha2::{Digest, Sha256};
 use crate::{
     collectors::{apply_liveness, CollectorOutcome},
     domain::{
-        root_color, ActivationResult, BindingId, BindingState, Color, DomainReducer, Location,
-        ObservationResult, ProcessIdentity, PublisherSource, SemanticItem, SemanticStatus,
+        ActivationResult, BindingId, BindingState, Color, DomainReducer, Location,
+        ObservationResult, ProcessIdentity, PublisherSource,
     },
-    ipc::{GoodbyePayload, InventoryPayload, InventoryStatus, PublisherEnvelope, PublisherKind},
+    ipc::{GoodbyePayload, PublisherEnvelope, PublisherKind},
     paging::{PageFilters, PageOperation, PageRegistry, PageRows, PagingError},
     rpc::{
         paging_v1_capabilities, ReplyEnvelope, RpcOperation, StatusCapabilities, StatusData,
         DEFAULT_PAGE_LIMIT, MAX_PAGE_LIMIT, MAX_REPLY_BYTES,
     },
     snapshot::{Slot, Snapshot},
-    store::{DisplayMetadata, SemanticRecord, Store, StoreError},
+    store::{Store, StoreError},
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -159,7 +159,10 @@ pub struct Actor {
     bindings: Vec<BindingId>,
     pending: Vec<PendingAssociation>,
     active_sources: Vec<InventoryRequest>,
-    inventory_due: Vec<InventoryRequest>,
+    event_sources: Vec<PublisherSource>,
+    dirty_roots: Vec<String>,
+    root_slots: BTreeMap<String, (String, Slot)>,
+    projection_initialized: bool,
     metrics: RuntimeMetrics,
     paging: PageRegistry,
 }
@@ -189,7 +192,10 @@ impl Actor {
             bindings: Vec::new(),
             pending: Vec::new(),
             active_sources: Vec::new(),
-            inventory_due: Vec::new(),
+            event_sources: Vec::new(),
+            dirty_roots: Vec::new(),
+            root_slots: BTreeMap::new(),
+            projection_initialized: false,
             metrics,
             paging: PageRegistry::default(),
         }
@@ -221,7 +227,10 @@ impl Actor {
             bindings: Vec::new(),
             pending,
             active_sources: Vec::new(),
-            inventory_due: Vec::new(),
+            event_sources: Vec::new(),
+            dirty_roots: Vec::new(),
+            root_slots: BTreeMap::new(),
+            projection_initialized: false,
             metrics,
             paging: PageRegistry::default(),
         })
@@ -266,17 +275,12 @@ impl Actor {
                     | CollectorOutcome::Absent
                     | CollectorOutcome::TransientError => {}
                 }
+                self.dirty_roots.push(binding.session_id.clone());
                 Ok(())
             }
             Command::InventoryDue => {
-                for association in &self.active_sources {
-                    if self.reducer.state(&association.binding) == Some(BindingState::Active)
-                        && !self.inventory_due.contains(association)
-                    {
-                        self.inventory_due.push(association.clone());
-                        self.metrics.record_publisher_retry();
-                    }
-                }
+                // Kept as a source-compatible command until the mechanical
+                // E5 removal. Event-only production never dispatches it.
                 Ok(())
             }
             Command::Tick => {
@@ -285,11 +289,9 @@ impl Actor {
                 for binding in &self.bindings {
                     if self.reducer.state(binding) == Some(BindingState::Dead) {
                         self.store.set_binding_state(binding, BindingState::Dead)?;
+                        self.dirty_roots.push(binding.session_id.clone());
                     }
                 }
-                self.inventory_due.retain(|association| {
-                    self.reducer.state(&association.binding) == Some(BindingState::Active)
-                });
                 Ok(())
             }
             Command::Rpc {
@@ -308,27 +310,59 @@ impl Actor {
     }
 
     pub fn projection(&mut self, now: Timestamp) -> Result<Snapshot, ActorError> {
-        let mut slots = BTreeMap::new();
-        for binding in &self.bindings {
-            let (Some(location), Some(projection)) = (
-                self.reducer.location(binding),
-                self.reducer.projection(binding, now.monotonic_seconds),
-            ) else {
+        if !self.projection_initialized {
+            self.root_slots.clear();
+            self.dirty_roots = self
+                .active_sources
+                .iter()
+                .map(|source| source.binding.session_id.clone())
+                .collect();
+            self.projection_initialized = true;
+        }
+        let dirty = std::mem::take(&mut self.dirty_roots);
+        for root in dirty {
+            self.root_slots.remove(&root);
+            let Some(active_source) = self
+                .active_sources
+                .iter()
+                .find(|source| source.binding.session_id == root)
+            else {
                 continue;
             };
-            let slot = ((location.workspace - 1) % 10 + 1).to_string();
+            if self.reducer.state(&active_source.binding) != Some(BindingState::Active) {
+                continue;
+            }
+            if !self.event_sources.contains(&active_source.source) {
+                continue;
+            }
+            let Some(location) = self.reducer.location(&active_source.binding) else {
+                continue;
+            };
+            let Some(color) = self.store.event_color(&active_source.source, &root)? else {
+                continue;
+            };
+            self.root_slots.insert(
+                root,
+                (
+                    ((location.workspace - 1) % 10 + 1).to_string(),
+                    Slot {
+                        color,
+                        degraded: false,
+                    },
+                ),
+            );
+        }
+        let mut slots = BTreeMap::new();
+        for (slot, value) in self.root_slots.values() {
             slots
-                .entry(slot)
+                .entry(slot.clone())
                 .and_modify(|existing: &mut Slot| {
-                    if color_rank(projection.color) > color_rank(existing.color) {
-                        existing.color = projection.color;
+                    if color_rank(value.color) > color_rank(existing.color) {
+                        existing.color = value.color;
                     }
-                    existing.degraded |= projection.degraded;
+                    existing.degraded |= value.degraded;
                 })
-                .or_insert(Slot {
-                    color: projection.color,
-                    degraded: projection.degraded,
-                });
+                .or_insert(value.clone());
         }
         let material_hash = canonical_slot_hash(&slots);
         let state = self.store.projection_state()?;
@@ -477,7 +511,7 @@ impl Actor {
                 dropped_messages: 0,
                 rejected_messages: self.metrics.publisher_rejected(),
                 pending_publishers: self.pending.len() as u64,
-                pending_inventory_requests: self.inventory_due.len() as u64,
+                pending_inventory_requests: 0,
                 publisher_retries: self.metrics.publisher_retries(),
                 inventory_failures: 0,
                 collector_failures: 0,
@@ -584,6 +618,14 @@ impl Actor {
         self.metrics.clone()
     }
 
+    pub fn take_projection_trace(&mut self) -> Vec<String> {
+        self.store.take_projection_trace()
+    }
+
+    pub fn fail_next_event_reduction(&mut self) {
+        self.store.fail_next_event_reduction();
+    }
+
     pub fn active_bindings(&self) -> Vec<BindingId> {
         self.bindings
             .iter()
@@ -603,7 +645,7 @@ impl Actor {
     }
 
     pub fn inventory_requests(&self) -> &[InventoryRequest] {
-        &self.inventory_due
+        &[]
     }
 
     pub fn handle_publisher_for_response(
@@ -637,6 +679,9 @@ impl Actor {
         message: PublisherEnvelope,
         now: Timestamp,
     ) -> Result<(), ActorError> {
+        if message.kind == PublisherKind::Inventory {
+            return Err(ActorError::StaleSource);
+        }
         message
             .validate()
             .map_err(|error| ActorError::InvalidMessage(error.message))?;
@@ -652,82 +697,61 @@ impl Actor {
                 });
             }
             PublisherKind::Event => {
-                if self
+                let event: crate::ipc::EventPayload =
+                    decode_payload(&message.payload, "invalid event payload")?;
+                validate_event(&event)?;
+                if !self
                     .reducer
-                    .accept_event(&binding, source, message.publisher.seq)
-                    == ObservationResult::StaleSource
+                    .can_accept_event(&binding, &source, message.publisher.seq)
                 {
                     return Err(ActorError::StaleSource);
                 }
-            }
-            PublisherKind::Inventory => {
-                let inventory: InventoryPayload =
-                    decode_payload(&message.payload, "invalid inventory payload")?;
-                let items = inventory
-                    .sessions
-                    .iter()
-                    .map(|session| {
-                        SemanticItem::new(
-                            &session.id,
-                            session.parent_id.as_deref(),
-                            semantic_status(&session.status),
-                            inventory.pending_permissions.contains(&session.id),
-                            inventory.pending_questions.contains(&session.id),
-                        )
-                    })
-                    .collect::<Vec<_>>();
-                let records = inventory
-                    .sessions
-                    .iter()
-                    .map(|session| SemanticRecord {
-                        session_id: &session.id,
-                        parent_session_id: session.parent_id.as_deref(),
-                        status: inventory_status_name(&session.status),
-                        pending_permission: inventory.pending_permissions.contains(&session.id),
-                        pending_question: inventory.pending_questions.contains(&session.id),
-                        profile: &message.profile,
-                        cwd: session.cwd.as_deref().unwrap_or(&message.cwd),
-                        display: DisplayMetadata {
-                            title: session.title.as_deref(),
-                            project: session.project.as_deref(),
-                            branch: session.branch.as_deref(),
-                            cost: session.cost,
-                        },
-                    })
-                    .collect::<Vec<_>>();
-                let result = self.reducer.accept_inventory(
-                    &binding,
-                    source.clone(),
-                    message.publisher.seq,
-                    root_color(&items, &binding.session_id),
-                    now.monotonic_seconds,
-                );
-                if result == ObservationResult::StaleSource {
+                let reduction =
+                    self.store
+                        .reduce_event(&source, &event, message.publisher.seq, now.unix_ms)?;
+                if !reduction.accepted {
                     return Err(ActorError::StaleSource);
                 }
-                if result == ObservationResult::Accepted {
-                    self.store.replace_inventory(
-                        &binding,
-                        &source,
-                        message.publisher.seq,
-                        &records,
-                        now.unix_ms,
-                    )?;
-                    self.inventory_due
-                        .retain(|request| request.binding != binding || request.source != source);
+                debug_assert_eq!(
+                    self.reducer
+                        .accept_event(&binding, source.clone(), message.publisher.seq),
+                    ObservationResult::Accepted
+                );
+                self.dirty_roots.extend(reduction.affected_roots);
+                if !self.event_sources.contains(&source) {
+                    self.event_sources.push(source);
                 }
+            }
+            PublisherKind::Inventory => {
+                let _ = (binding, source, now);
+                return Err(ActorError::StaleSource);
             }
             PublisherKind::Goodbye => {
                 let _: GoodbyePayload =
                     decode_payload(&message.payload, "invalid goodbye payload")?;
-                if self
-                    .reducer
-                    .goodbye(&binding, source, message.publisher.seq)
-                    == ObservationResult::StaleSource
+                if !self.store.is_event_source(&source)?
+                    || !self
+                        .reducer
+                        .can_accept_goodbye(&binding, &source, message.publisher.seq)
                 {
                     return Err(ActorError::StaleSource);
                 }
-                self.store.set_restore_eligible(&binding, false)?;
+                if !self
+                    .store
+                    .deactivate_event_binding(&binding, &source, message.publisher.seq)?
+                {
+                    return Err(ActorError::StaleSource);
+                }
+                debug_assert_eq!(
+                    self.reducer
+                        .goodbye(&binding, source.clone(), message.publisher.seq),
+                    ObservationResult::Accepted
+                );
+                self.reducer
+                    .report_liveness(&binding, now.monotonic_seconds, false);
+                self.event_sources.retain(|active| active != &source);
+                self.root_slots.remove(&binding.session_id);
+                self.dirty_roots.push(binding.session_id);
             }
         }
         Ok(())
@@ -883,6 +907,77 @@ fn decode_payload<T: serde::de::DeserializeOwned>(
     serde_json::from_value(payload.clone()).map_err(|_| ActorError::InvalidMessage(message.into()))
 }
 
+fn validate_event(event: &crate::ipc::EventPayload) -> Result<(), ActorError> {
+    let object = event
+        .payload
+        .as_object()
+        .ok_or_else(|| ActorError::InvalidMessage("event properties must be an object".into()))?;
+    let string_if_present = |name: &str| {
+        object
+            .get(name)
+            .map(|value| value.as_str().filter(|value| !value.is_empty()).is_some())
+            .unwrap_or(true)
+    };
+    if matches!(event.name.as_str(), "session.created" | "session.updated")
+        && ["title", "project", "directory", "cwd", "branch"]
+            .iter()
+            .any(|name| !string_if_present(name))
+    {
+        return Err(ActorError::InvalidMessage(
+            "invalid session metadata in event".into(),
+        ));
+    }
+    if matches!(event.name.as_str(), "session.created" | "session.updated")
+        && ["parentID", "parentId", "parent_id"].iter().any(|name| {
+            object
+                .get(*name)
+                .is_some_and(|value| !value.is_null() && value.as_str().is_none())
+        })
+    {
+        return Err(ActorError::InvalidMessage(
+            "invalid parent ID in event".into(),
+        ));
+    }
+    if event.name == "session.status"
+        && !matches!(
+            object.get("status").and_then(|value| value.as_str()),
+            Some("busy" | "retry" | "idle")
+        )
+    {
+        return Err(ActorError::InvalidMessage(
+            "invalid session status in event".into(),
+        ));
+    }
+    let request_event = matches!(
+        event.name.as_str(),
+        "permission.asked"
+            | "permission.replied"
+            | "permission.v2.asked"
+            | "permission.v2.replied"
+            | "question.asked"
+            | "question.replied"
+            | "question.rejected"
+            | "question.v2.asked"
+            | "question.v2.replied"
+            | "question.v2.rejected"
+    );
+    if request_event
+        && !["requestID", "requestId", "request_id", "id"]
+            .iter()
+            .any(|name| {
+                object
+                    .get(*name)
+                    .and_then(|value| value.as_str())
+                    .is_some_and(|value| !value.is_empty())
+            })
+    {
+        return Err(ActorError::InvalidMessage(
+            "request event is missing request ID".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn binding_from(message: &PublisherEnvelope) -> Result<BindingId, ActorError> {
     let kitty = message
         .kitty
@@ -901,23 +996,6 @@ fn binding_from(message: &PublisherEnvelope) -> Result<BindingId, ActorError> {
 
 fn source_from(message: &PublisherEnvelope) -> PublisherSource {
     PublisherSource::new(&message.publisher.id, &message.publisher.generation)
-}
-
-fn semantic_status(status: &InventoryStatus) -> SemanticStatus {
-    match status {
-        InventoryStatus::Idle => SemanticStatus::Idle,
-        InventoryStatus::Busy | InventoryStatus::Retry => SemanticStatus::Busy,
-        InventoryStatus::Other => SemanticStatus::Other,
-    }
-}
-
-fn inventory_status_name(status: &InventoryStatus) -> &'static str {
-    match status {
-        InventoryStatus::Idle => "idle",
-        InventoryStatus::Busy => "busy",
-        InventoryStatus::Retry => "retry",
-        InventoryStatus::Other => "other",
-    }
 }
 
 fn color_rank(color: Color) -> u8 {
@@ -1198,19 +1276,31 @@ mod tests {
         actor
             .handle(
                 Command::Publisher(publisher(
-                    PublisherKind::Inventory,
+                    PublisherKind::Event,
                     2,
                     json!({
-                        "sessions": [{
-                            "id": HISTORY_PARENT,
-                            "parent_id": null,
-                            "status": "idle",
+                        "name": "session.created",
+                        "session_id": HISTORY_PARENT,
+                        "payload": {
+                            "parentID": null,
                             "title": "Validated live parent",
                             "project": "/live/project",
-                            "cwd": "/live/project",
-                        }],
-                        "pending_permissions": [],
-                        "pending_questions": [],
+                            "cwd": "/live/project"
+                        }
+                    }),
+                )),
+                time(10_000_001),
+            )
+            .unwrap();
+        actor
+            .handle(
+                Command::Publisher(publisher(
+                    PublisherKind::Event,
+                    3,
+                    json!({
+                        "name": "session.status",
+                        "session_id": HISTORY_PARENT,
+                        "payload": {"status": "idle"}
                     }),
                 )),
                 time(10_000_001),

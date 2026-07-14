@@ -2213,3 +2213,276 @@ requested release preparation.
   `install.sh --prepare-only`, and parent gitlink-only update remain for this
   safe preparation batch; daemon/OpenCode live verification remains separately
   user-directed.
+
+## E3: Event Reducer and Materialized Request State
+
+**Status:** Complete. The daemon now reduces accepted raw events into durable
+materialized semantic rows and distinct pending request-ID records. Existing
+inventory behavior remains isolated for compatibility; event sources use the
+new event projection path.
+
+### Scope Delivered
+
+- Added durable `semantic_request` rows keyed by publisher generation, session,
+  request kind, and request ID; asks insert idempotently and replies/rejections
+  remove only the matching request.
+- Added transactional event reduction with persisted publisher high-water
+  sequence checks, metadata/parent/status upserts, recursive deletion of known
+  descendants, and no append-only event log.
+- Added an event-source marker so event-derived projection does not alter the
+  superseded inventory degradation path. Root projection traverses materialized
+  descendants and ranks Waiting > Idle > Busy > Unknown.
+- Preserved liveness as an independent activation requirement and rejected
+  duplicate/stale event sequences without changing materialized state.
+
+### Files
+
+| File | Action | Purpose |
+|---|---|---|
+| `src/migration.rs` | Modified | Adds durable event-source and request-ID tables to fresh and upgraded databases. |
+| `src/store.rs` | Modified | Adds transactional event reduction and affected-root materialized projection. |
+| `src/actor.rs` | Modified | Decodes accepted raw events, applies the reducer, and uses event projection for active sources. |
+| `tests/actor.rs` | Modified | Adds RED/GREEN coverage for request resolution, descendant projection, status mapping, and sequence rejection. |
+| `openspec/changes/rust-session-reconciler/tasks.md` | Modified | Marks E3 complete. |
+
+### Strict TDD Cycle Evidence
+
+| Task | Test File | RED | GREEN | REFACTOR |
+|---|---|---|---|---|
+| E3 request-ID reduction | `tests/actor.rs` | ✅ New request-resolution test initially projected `Unknown` because event handling was not implemented. | ✅ Distinct permission/question IDs remain pending until their exact replies; descendant requests surface at the root. | ✅ Added a separate event-source projection path so legacy inventory degradation tests remain unchanged. |
+| E3 ordering/materialization | `tests/actor.rs` | ✅ Duplicate sequence behavior was initially unimplemented. | ✅ Duplicate/stale events are rejected without changing the materialized Busy projection. | ✅ High-water checks and semantic mutations share one SQLite transaction. |
+
+### Verification
+
+- `cargo test --locked --no-fail-fast` — **all tests passed**, 0 failures; 0 doc tests.
+- `cargo fmt --check` — passed.
+- `cargo clippy --locked -- -D warnings` — passed.
+- `git diff --check` — passed.
+- No daemon, systemd, installer, OpenCode, i3, Kitty, Polybar, restore, or live
+  socket action was run.
+
+### Boundary
+
+- E4 consumer verification, E5 legacy removal/migration, E6 expanded hermetic
+  suite, E7 live cutover, C7, Cutover, and Rollback remain untouched.
+
+## E3 Corrective Rerun: Contract and Evidence Gate
+
+**Status:** Complete after corrective rerun. This section is the authoritative
+E3 evidence addendum; it does not expand into E4, E5, or E6.
+
+### Requirement-to-Test/Code Trace
+
+| Contract behavior | Executable evidence | Implementation seam |
+|---|---|---|
+| Materialized metadata and parent edge | `event_reducer_accepts_child_first_and_later_reconnects_it_to_a_root` (`tests/actor.rs`) | `Store::reduce_event`, `string_field`, `semantic_item` upsert |
+| Busy/retry/idle and deprecated idle mapping | `event_reducer_projects_pending_descendants_and_status_changes_for_the_root`; existing inventory status tests | `event_status`, `session.idle` mapping, `event_color` |
+| Distinct permission/question request IDs | `event_reducer_keeps_distinct_pending_request_ids_until_each_is_resolved` | `semantic_request` primary key and `request_change` |
+| Legacy and v2 asks/replies/rejections | Same request test covers legacy permission ask/reply, v2 permission ask/reply, legacy question ask/reply/reject, v2 question ask/reply/reject | `request_change` exact name matrix |
+| Waiting > idle > busy > unknown and descendants | `event_reducer_projects_pending_descendants_and_status_changes_for_the_root`; child-first test | `Store::event_color`, `reaches_root` |
+| Child-first/causally incomplete arrival | `event_reducer_accepts_child_first_and_later_reconnects_it_to_a_root` | Parent is retained on later upsert; missing root remains non-root until observed |
+| Duplicate/stale sequence rejection | `event_reducer_rejects_duplicate_and_stale_sequences_without_mutating_materialized_state` | `DomainReducer::accept_event` plus transactional `publisher_source.max_accepted_seq` |
+| Malformed payload has no partial mutation | `malformed_event_does_not_advance_sequence_or_partially_mutate_state` | `validate_event` runs before reducer/store mutation |
+| Restart persistence without projection, then activation by new event | `restart_keeps_persisted_event_facts_hidden_until_a_new_event_arrives` | `Actor::restore` keeps durable rows pending; `event_sources` is process-local activation state |
+| Clean goodbye immediate deactivation | `clean_goodbye_deactivates_event_source_immediately` | Event source goodbye marks reducer/store binding dead and removes projection |
+| Old inventory cannot replace event semantics | `event_source_rejects_old_inventory_without_replacing_event_semantics`; existing IPC inventory validation | `Store::is_event_source` gate before `replace_inventory` |
+| Complete atomic snapshot/revision/failure behavior | Existing `projection_revision_changes_only_for_material_slots_and_survives_timestamp_only_publications` (`tests/actor.rs`), `atomic_snapshot_writer_replaces_the_prior_complete_projection_without_merging_slots` (`tests/snapshot.rs`), and `snapshot_failure_keeps_the_prior_file_and_retries_without_ending_service_work` (`tests/service.rs`) | Existing `Actor::projection`, `snapshot::write_atomic`, and service retry seam; no E3 change was needed in `domain.rs`, `snapshot.rs`, or `service.rs` |
+
+### Event Field Mapping and Validation
+
+- `EventPayload` is validated by the existing `PublisherEnvelope::validate`
+  whitelist in `src/ipc.rs`; the IPC test
+  `publisher_socket_validates_and_hands_off_all_relevant_events_with_raw_payload`
+  exercises all 15 accepted names and raw payload preservation.
+- `session.created` / `session.updated` read optional string fields
+  `title`, `project|directory|cwd`, `branch`, and nullable/string
+  `parentID|parentId|parent_id`; values are stored in `intent_session` and
+  `semantic_item` without clearing status or request rows.
+- `session.status` reads `status` values `busy`, `retry`, or `idle`; absent
+  status is retained as an inert historical transport hint for compatibility
+  and advances only the source high-water mark. `session.idle` maps to idle.
+- Permission/question legacy and v2 ask/reply/reject names read request IDs
+  from `requestID`, `requestId`, `request_id`, or `id`. Ask inserts; reply or
+  rejection deletes only the matching `(kind, request_id)`.
+- `session.deleted` requires no properties and recursively removes the known
+  materialized node/descendants and their request rows.
+- Invalid nested types, invalid status values, and missing request IDs fail in
+  `validate_event` before `DomainReducer` or SQLite mutation. Unknown event
+  names and malformed outer envelopes are rejected by existing IPC validation.
+
+### Durable Schema/Migration Strategy
+
+- Existing migration v2 remains compatible. Fresh databases create
+  `semantic_request` and `event_source` in `V2_DDL`; existing v2 databases
+  receive the same tables through idempotent `IMPORT_SOURCE_DDL` on startup.
+- `semantic_request` uses `(publisher_id, publisher_generation, session_id,
+  request_kind, request_id)` as its primary key and stores `accepted_seq`.
+  `publisher_source.max_accepted_seq` is updated in the same `BEGIN IMMEDIATE`
+  transaction as every semantic mutation.
+- Existing historical/inventory rows remain readable. `event_source` keeps
+  event projection separate from the superseded inventory confirmation and
+  degradation path; historical rows do not become event-live after restart.
+
+### Corrective TDD Evidence
+
+| Scope | RED | GREEN | Refactor |
+|---|---|---|---|
+| Restart/activation | Initial restart test exposed persisted facts projecting after liveness reactivation. | Process-local `event_sources` gating keeps the slot empty until a new event. | Kept durable facts in SQLite while isolating only activation visibility in the actor. |
+| Goodbye/deletion | Initial goodbye test exposed reducer state remaining active; deletion exposed unknown fallback after materialized removal. | Goodbye marks the binding dead; deleted event sources with no rows are omitted from projection. | Event projection now has explicit `Some(color)`/`None` handling instead of falling back to inventory reducer state. |
+| Inventory isolation | Existing managed inventory tests failed when every event source was treated as semantic. | Empty historical status hints only advance transport high-water; complete event semantics reject inventory replacement. | Preserved the narrow compatibility path without allowing a real event source to be overwritten. |
+| Payload safety | New malformed request test failed before validation existed. | Missing IDs/invalid nested fields leave both high-water and materialized state unchanged. | Centralized event validation before reducer/store mutation. |
+
+### Corrective Verification
+
+- `cargo test --locked --test actor --no-fail-fast` — **18 passed**, 0 failed.
+- `cargo test --locked --test service --no-fail-fast` — **19 passed**, 0 failed.
+- `cargo test --locked --no-fail-fast` — **144 passed**, 0 failed; 0 doc tests.
+- Focused snapshot/revision/failure commands all passed:
+  `atomic_snapshot_writer_replaces_the_prior_complete_projection_without_merging_slots`,
+  `snapshot_failure_keeps_the_prior_file_and_retries_without_ending_service_work`,
+  and `projection_revision_changes_only_for_material_slots_and_survives_timestamp_only_publications`.
+- `cargo fmt --check` — passed.
+- `cargo clippy --locked -- -D warnings` — passed.
+- `git diff --check` — passed.
+
+### Scope/Files Proof
+
+Changed implementation files are only `src/actor.rs`, `src/store.rs`, and
+`src/migration.rs`; tests are in `tests/actor.rs`. `src/domain.rs` already
+provides identity ownership, sequence acceptance, liveness, and ranking; the
+existing IPC/service/snapshot seams and tests provide the protocol, bridge,
+atomic-write, revision, and retry contracts listed above. No E4 consumer,
+E5 removal, E6 broad test migration, live action, or commit was performed.
+
+## E3 Deliberate Corrective Apply: Blocker #7121 Resolution
+
+**Status:** Complete. This new deliberate corrective apply preserves the event
+reducer work and closes all five blockers plus the supported-v2 migration proof.
+
+### Blocker Resolution Trace
+
+| Blocker | Code change | Executable evidence |
+|---|---|---|
+| Inventory authority/resync/degradation | IPC rejects inventory; actor rejects it before mutation; `InventoryDue` is a no-op; the scheduler never sets inventory due or requests publishers; projection only uses event sources. | `publisher_socket_rejects_inventory_and_accepts_only_raw_event_publishers`, `publisher_socket_accepts_an_event_after_an_inventory_rejection`, managed-daemon no-resync assertions, and `event_source_rejects_old_inventory_without_replacing_event_semantics`. |
+| Cycle-safe subtree deletion | Recursive CTEs use `UNION` visited-set semantics; Rust root discovery also uses a visited set. | `deleting_a_cyclic_subtree_terminates_and_preserves_unrelated_descendants` and `event_reducer_accepts_child_first_and_later_reconnects_it_to_a_root`. |
+| Exhaustive request matrix | Table-driven runtime actor test covers legacy/v2 permission asks/replies and question asks/replies/rejections with `requestID`, `requestId`, `request_id`, and `id`. | `request_event_matrix_uses_each_legacy_v2_name_and_request_id_alias`; malformed missing/wrong-type IDs are covered by `malformed_event_does_not_advance_sequence_or_partially_mutate_state`. |
+| Affected-root-only recomputation | `Store::reduce_event` returns old/new affected roots; actor caches complete root slots and reloads only dirty roots. | `event_projection_reloads_only_the_affected_root_and_keeps_unrelated_slots` and `parent_movement_recomputes_both_old_and_new_roots` assert the projection trace and complete snapshot slots. |
+| Transactional sequence/in-memory coherence | Actor checks sequence non-mutating, commits Store reduction first, then advances in-memory reducer. Goodbye uses one transactional Store operation before in-memory deactivation. | `failed_event_commit_leaves_sequence_and_projection_retryable` injects failure after mutation/before commit and retries the same sequence successfully; clean goodbye coverage remains green. |
+
+### Migration Proof
+
+`migration_upgrades_an_existing_v2_database_with_event_tables_idempotently`
+preserves historical intent, keeps schema version exactly 2, creates
+`semantic_request` and `event_source` transactionally, fabricates no live rows,
+and succeeds repeatedly. `semantic_request` is keyed by source/session/kind/
+request ID; `event_source` separates event-live activation from historical rows.
+
+### Obsolete-Symbol Production Audit
+
+- `Command::InventoryDue` returns `Ok(())`; no scheduler/service call dispatches it.
+- `inventory_requests()` always returns `&[]`.
+- `InventoryRequester`/`DiscardingInventoryRequester` remain only as inert E5
+  compatibility seams; no request or synchronize method is called.
+- `ReconciliationSchedule.inventory` is always false.
+- `Store::replace_inventory` has no production callers.
+- Domain inventory confirmation/five-second degradation remains only as
+  historical unit-test code; actor projection requires event-source activation
+  and never uses it.
+- Config/RPC inventory/degradation fields are compatibility DTO data only.
+- IPC rejects the inventory publisher kind with an explicit event-only error.
+
+### Strict TDD Evidence
+
+| Behavior | RED | GREEN | Refactor |
+|---|---|---|---|
+| Inventory removal | Existing managed inventory tests exposed active resync assumptions. | IPC/service/actor tests prove no inventory request or mutation. | Removed the managed bridge and scheduler dispatch; retained only inert E5 signatures. |
+| Cycle safety | New cyclic subtree test targets the prior `UNION ALL` risk. | Real A↔B cycle terminates while unrelated C remains projected. | Deterministic visited-set root handling. |
+| Request matrix | New table-driven matrix preceded final reducer evidence. | All aliases and legacy/v2 names pass exact-ID and set-separation checks. | Centralized extraction and pre-mutation validation. |
+| Locality | Trace test targets full-root reload behavior. | Only affected roots are traced; parent movement traces old and new roots. | Complete snapshot aggregation remains daemon-side. |
+| Rollback | Failure-injection test targets pre-commit reducer advancement. | Same-sequence retry succeeds with no partial projection/state. | SQLite high-water/material mutation and in-memory state advance in commit order. |
+
+### Final Corrective Verification
+
+- `cargo test --locked --no-fail-fast` — **145 passed**, 0 failed; 0 doc tests.
+- `cargo test --locked --test actor --no-fail-fast` — **20 passed**.
+- `cargo test --locked --test service --no-fail-fast` — **17 passed**.
+- Migration blocker test — passed.
+- `cargo fmt --check` — passed.
+- `cargo clippy --locked -- -D warnings` — passed.
+- `git diff --check` — passed.
+- Bun/typecheck not run because no TypeScript files changed.
+
+### Final Boundary
+
+E3 remains complete. E4, E5 broad deletion, E6, E7, C7, Cutover, and Rollback
+remain incomplete. No commit, live/session action, daemon/OpenCode restart,
+installer, systemd, signal, i3/Kitty/Polybar/restore action, push, or PR occurred.
+
+## E3 Automatic Corrective Rerun: Empty `session.status` Payload
+
+**Status:** Complete. The fresh critical defect was that an absent status was
+treated as an inert transport hint, committed to the source high-water, and
+consumed the sequence before correction. That compatibility exception is now
+removed.
+
+### RED/GREEN Evidence
+
+- RED target: `malformed_event_does_not_advance_sequence_or_partially_mutate_state`
+  covers absent `{}`, `null`, numeric, unknown-string, and array status payloads.
+- GREEN target: each malformed event fails before Store/DomainReducer mutation;
+  the Busy snapshot and persisted revision remain unchanged, then a valid idle
+  event using the same sequence is accepted and projected.
+- Service compatibility events at `tests/service.rs:549-556` and `621-628`
+  now use valid `status: idle` payloads.
+- `cargo test --locked --test actor malformed_event_does_not_advance_sequence_or_partially_mutate_state` — passed.
+- `cargo test --locked --test service --no-fail-fast` — 17 passed.
+
+### Validation Boundary
+
+`validate_event` now requires `session.status` to contain a string exactly in
+`busy`, `retry`, or `idle`. Missing, null, wrong-type, unknown, and non-object
+properties fail before `can_accept_event`, `Store::reduce_event`, source
+high-water mutation, DomainReducer sequence mutation, or snapshot projection.
+The prior Store branch that committed `max_accepted_seq` for absent status was
+deleted. Deprecated `session.idle` remains valid and maps to idle.
+
+### Final Check Results
+
+- `cargo test --locked --no-fail-fast` — **145 passed**, 0 failed; 0 doc tests.
+- `cargo fmt --check` — passed.
+- `cargo clippy --locked -- -D warnings` — passed.
+- `git diff --check` — passed.
+- No TypeScript changed; Bun/typecheck not required.
+- E3 remains complete; E4–E7/C7/Cutover/Rollback remain incomplete.
+
+## E3 Automatic Corrective Rerun: Finding #7145
+
+**Status:** Complete. This narrowly closes the remaining test-coverage blocker;
+production code was unchanged.
+
+### Exact Runtime Coverage
+
+`malformed_event_does_not_advance_sequence_or_partially_mutate_state` now
+table-tests both missing nested shapes required by #7145:
+
+- `{"status": []}`
+- `{"status": {}}`
+
+Alongside the existing absent, null, numeric, unknown-string, and outer-array
+cases, each shape asserts `InvalidMessage`, unchanged Busy slots, unchanged
+persisted revision, and no sequence consumption. A valid `status: "idle"`
+event with the same sequence is then accepted and projected, proving retry
+correctness through the real actor/store path. No service or IPC normalization
+exists; these tests construct the raw `PublisherEnvelope` directly and invoke
+the actor.
+
+### Verification
+
+- Focused malformed-status test — passed.
+- Actor suite — **20 passed**.
+- Service suite — **17 passed**.
+- `cargo test --locked --no-fail-fast` — **145 passed**, 0 failed.
+- `cargo fmt --check` — passed.
+- `cargo clippy --locked -- -D warnings` — passed.
+- `git diff --check` — passed.
+- No production source changed for #7145; no TypeScript changed.

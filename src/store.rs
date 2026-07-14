@@ -1,9 +1,10 @@
-use std::path::Path;
+use std::{collections::HashMap, path::Path};
 
 use rusqlite::{params, Connection, OptionalExtension, Row, TransactionBehavior};
 
 use crate::{
-    domain::{BindingId, BindingState, Location, PublisherSource},
+    domain::{BindingId, BindingState, Color, Location, PublisherSource},
+    ipc::EventPayload,
     migration::migrate,
     paging::PagingError,
     rpc::{
@@ -32,6 +33,8 @@ impl From<rusqlite::Error> for StoreError {
 
 pub struct Store {
     connection: Connection,
+    projection_trace: Vec<String>,
+    fail_next_event: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -67,17 +70,31 @@ pub struct ActiveAssociation {
     pub cwd: String,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EventReduction {
+    pub accepted: bool,
+    pub affected_roots: Vec<String>,
+}
+
 impl Store {
     pub fn open(path: impl AsRef<Path>, now_unix_ms: i64) -> StoreResult<Self> {
         let mut connection = Connection::open(path)?;
         migrate(&mut connection, now_unix_ms)?;
-        Ok(Self { connection })
+        Ok(Self {
+            connection,
+            projection_trace: Vec::new(),
+            fail_next_event: false,
+        })
     }
 
     pub fn in_memory(now_unix_ms: i64) -> StoreResult<Self> {
         let mut connection = Connection::open_in_memory()?;
         migrate(&mut connection, now_unix_ms)?;
-        Ok(Self { connection })
+        Ok(Self {
+            connection,
+            projection_trace: Vec::new(),
+            fail_next_event: false,
+        })
     }
 
     pub fn ensure_session(&mut self, session_id: &str, now_unix_ms: i64) -> StoreResult<()> {
@@ -447,6 +464,287 @@ impl Store {
         Ok(())
     }
 
+    /// Reduce one accepted raw event into materialized state. The transaction
+    /// owns both the source high-water mark and the semantic mutation so a
+    /// replay cannot partially change request state.
+    pub fn reduce_event(
+        &mut self,
+        source: &PublisherSource,
+        event: &EventPayload,
+        sequence: u64,
+        now_unix_ms: i64,
+    ) -> StoreResult<EventReduction> {
+        let fail_after_mutation = self.fail_next_event;
+        self.fail_next_event = false;
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let greatest: u64 = transaction.query_row(
+            "SELECT max_accepted_seq FROM publisher_source WHERE publisher_id = ?1 AND publisher_generation = ?2",
+            params![source.id, source.generation],
+            |row| row.get(0),
+        )?;
+        let active: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM binding WHERE state='active'
+             AND publisher_id=?1 AND publisher_generation=?2)",
+            params![source.id, source.generation],
+            |row| row.get(0),
+        )?;
+        if !active {
+            return Ok(EventReduction {
+                accepted: false,
+                affected_roots: Vec::new(),
+            });
+        }
+        if sequence <= greatest {
+            return Ok(EventReduction {
+                accepted: false,
+                affected_roots: Vec::new(),
+            });
+        }
+        let old_root = root_for_db(&transaction, source, &event.session_id)?;
+        transaction.execute(
+            "INSERT OR IGNORE INTO event_source(publisher_id,publisher_generation) VALUES (?1,?2)",
+            params![source.id, source.generation],
+        )?;
+
+        let payload = &event.payload;
+        let session_id = &event.session_id;
+        transaction.execute(
+            "INSERT INTO intent_session(session_id, created_unix_ms, updated_unix_ms)
+             VALUES (?1, ?2, ?2) ON CONFLICT(session_id) DO UPDATE SET updated_unix_ms = ?2",
+            params![session_id, now_unix_ms],
+        )?;
+        let parent_value = ["parentID", "parentId", "parent_id"]
+            .iter()
+            .find_map(|name| payload.get(*name));
+        let parent_present = parent_value.is_some();
+        let parent = parent_value.and_then(|value| value.as_str().map(str::to_owned));
+        let title = string_field(payload, &["title"]);
+        let project = string_field(payload, &["project", "directory", "cwd"]);
+        let branch = string_field(payload, &["branch"]);
+        if matches!(event.name.as_str(), "session.created" | "session.updated") {
+            transaction.execute(
+                "UPDATE intent_session SET parent_session_id = CASE WHEN ?1 THEN ?2 ELSE parent_session_id END,
+                   title = COALESCE(?3, title), project = COALESCE(?4, project),
+                   branch = COALESCE(?5, branch), cwd = COALESCE(?4, cwd), updated_unix_ms = ?6
+                 WHERE session_id = ?7",
+                params![parent_present, parent, title, project, branch, now_unix_ms, session_id],
+            )?;
+        }
+
+        if event.name == "session.deleted" {
+            transaction.execute(
+                "WITH RECURSIVE descendants(id) AS (
+                   SELECT ?1 UNION SELECT semantic_item.session_id FROM semantic_item
+                   JOIN descendants ON semantic_item.parent_session_id = descendants.id
+                   WHERE semantic_item.publisher_id = ?2 AND semantic_item.publisher_generation = ?3
+                 ) DELETE FROM semantic_request WHERE publisher_id = ?2 AND publisher_generation = ?3
+                   AND session_id IN descendants",
+                params![session_id, source.id, source.generation],
+            )?;
+            transaction.execute(
+                "WITH RECURSIVE descendants(id) AS (
+                   SELECT ?3 UNION SELECT semantic_item.session_id FROM semantic_item
+                   JOIN descendants ON semantic_item.parent_session_id = descendants.id
+                   WHERE semantic_item.publisher_id = ?1 AND semantic_item.publisher_generation = ?2
+                 ) DELETE FROM semantic_item WHERE publisher_id = ?1 AND publisher_generation = ?2
+                   AND session_id IN descendants",
+                params![source.id, source.generation, session_id],
+            )?;
+        } else {
+            let status = event_status(event).unwrap_or_else(|| {
+                transaction.query_row(
+                    "SELECT status FROM semantic_item WHERE publisher_id = ?1 AND publisher_generation = ?2 AND session_id = ?3",
+                    params![source.id, source.generation, session_id], |row| row.get::<_, String>(0)
+                ).unwrap_or_else(|_| "other".into())
+            });
+            transaction.execute(
+                "INSERT INTO semantic_item(publisher_id,publisher_generation,session_id,parent_session_id,status,pending_permission,pending_question,inventory_seq)
+                 VALUES (?1,?2,?3,?4,?5,0,0,?6)
+                 ON CONFLICT(publisher_id,publisher_generation,session_id) DO UPDATE SET
+                   parent_session_id = CASE WHEN ?7 THEN excluded.parent_session_id ELSE semantic_item.parent_session_id END,
+                   status = excluded.status, inventory_seq = excluded.inventory_seq",
+                params![source.id, source.generation, session_id, parent, status, sequence, parent_present],
+            )?;
+            if let Some((kind, request_id)) = request_change(event) {
+                if kind.1 {
+                    transaction.execute(
+                        "INSERT OR IGNORE INTO semantic_request VALUES (?1,?2,?3,?4,?5,?6)",
+                        params![
+                            source.id,
+                            source.generation,
+                            session_id,
+                            kind.0,
+                            request_id,
+                            sequence
+                        ],
+                    )?;
+                } else {
+                    transaction.execute(
+                        "DELETE FROM semantic_request WHERE publisher_id = ?1 AND publisher_generation = ?2
+                         AND session_id = ?3 AND request_kind = ?4 AND request_id = ?5",
+                        params![source.id, source.generation, session_id, kind.0, request_id],
+                    )?;
+                }
+            }
+        }
+        transaction.execute(
+            "UPDATE publisher_source SET max_accepted_seq = ?1 WHERE publisher_id = ?2 AND publisher_generation = ?3",
+            params![sequence, source.id, source.generation],
+        )?;
+        transaction.execute(
+            "UPDATE binding SET inventory_seq = ?1 WHERE state = 'active' AND publisher_id = ?2 AND publisher_generation = ?3",
+            params![sequence, source.id, source.generation],
+        )?;
+        if fail_after_mutation {
+            return Err(StoreError::Sql(rusqlite::Error::InvalidQuery));
+        }
+        transaction.commit()?;
+        let new_root = root_for_db(&self.connection, source, &event.session_id)?;
+        let mut affected_roots = Vec::new();
+        for root in [old_root, new_root] {
+            if let Some(root) = root.or_else(|| Some(event.session_id.clone())) {
+                if !affected_roots.contains(&root) {
+                    affected_roots.push(root);
+                }
+            }
+        }
+        Ok(EventReduction {
+            accepted: true,
+            affected_roots,
+        })
+    }
+
+    pub fn is_event_source(&self, source: &PublisherSource) -> StoreResult<bool> {
+        self.connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM event_source WHERE publisher_id=?1 AND publisher_generation=?2)",
+                params![source.id, source.generation],
+                |row| row.get(0),
+            )
+            .map_err(Into::into)
+    }
+
+    pub fn deactivate_event_binding(
+        &mut self,
+        binding: &BindingId,
+        source: &PublisherSource,
+        sequence: u64,
+    ) -> StoreResult<bool> {
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let greatest: u64 = transaction.query_row(
+            "SELECT max_accepted_seq FROM publisher_source WHERE publisher_id=?1 AND publisher_generation=?2",
+            params![source.id, source.generation],
+            |row| row.get(0),
+        )?;
+        let active: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM binding WHERE state='active' AND session_id=?1
+             AND op_boot_id=?2 AND op_pid=?3 AND op_starttime_ticks=?4
+             AND kitty_boot_id=?5 AND kitty_pid=?6 AND kitty_starttime_ticks=?7
+             AND publisher_id=?8 AND publisher_generation=?9)",
+            params![
+                binding.session_id,
+                binding.opencode.boot_id,
+                binding.opencode.pid,
+                binding.opencode.starttime_ticks,
+                binding.kitty.boot_id,
+                binding.kitty.pid,
+                binding.kitty.starttime_ticks,
+                source.id,
+                source.generation
+            ],
+            |row| row.get(0),
+        )?;
+        if !active || sequence <= greatest {
+            return Ok(false);
+        }
+        transaction.execute(
+            "UPDATE binding SET state='dead', restore_eligible=0 WHERE state='active' AND session_id=?1
+             AND publisher_id=?2 AND publisher_generation=?3",
+            params![binding.session_id, source.id, source.generation],
+        )?;
+        transaction.execute(
+            "UPDATE intent_session SET restore_eligible=0 WHERE session_id=?1",
+            [binding.session_id.as_str()],
+        )?;
+        transaction.execute(
+            "UPDATE publisher_source SET max_accepted_seq=?1 WHERE publisher_id=?2 AND publisher_generation=?3",
+            params![sequence, source.id, source.generation],
+        )?;
+        transaction.commit()?;
+        Ok(true)
+    }
+
+    pub fn event_color(
+        &mut self,
+        source: &PublisherSource,
+        root_id: &str,
+    ) -> StoreResult<Option<Color>> {
+        self.projection_trace.push(root_id.to_owned());
+        let is_event_source: bool = self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM event_source WHERE publisher_id=?1 AND publisher_generation=?2)",
+            params![source.id, source.generation],
+            |row| row.get(0),
+        )?;
+        if !is_event_source {
+            return Ok(None);
+        }
+        let mut statement = self.connection.prepare(
+            "SELECT session_id, parent_session_id, status FROM semantic_item
+             WHERE publisher_id = ?1 AND publisher_generation = ?2",
+        )?;
+        let items = statement
+            .query_map(params![source.id, source.generation], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<String>>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        if items.is_empty() {
+            return Ok(None);
+        }
+        let all_items = items.clone();
+        let mut colors = Vec::new();
+        for (id, parent, status) in items {
+            if id == root_id || reaches_root(&id, parent.as_deref(), root_id, &all_items) {
+                let pending: bool = self.connection.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM semantic_request WHERE publisher_id=?1 AND publisher_generation=?2 AND session_id=?3)",
+                    params![source.id, source.generation, id], |row| row.get(0))?;
+                colors.push(if pending {
+                    Color::Permission
+                } else {
+                    match status.as_str() {
+                        "idle" => Color::Idle,
+                        "busy" | "retry" => Color::Busy,
+                        _ => Color::Unknown,
+                    }
+                });
+            }
+        }
+        Ok(colors
+            .into_iter()
+            .max_by_key(|color| match color {
+                Color::Permission => 3,
+                Color::Idle => 2,
+                Color::Busy => 1,
+                Color::Unknown => 0,
+            })
+            .or(Some(Color::Unknown)))
+    }
+
+    pub fn take_projection_trace(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.projection_trace)
+    }
+
+    pub fn fail_next_event_reduction(&mut self) {
+        self.fail_next_event = true;
+    }
+
     pub fn set_binding_location(
         &mut self,
         binding: &BindingId,
@@ -604,7 +902,17 @@ impl Store {
             "SELECT intent.session_id, intent.project, intent.cwd, intent.title, intent.branch,
                     intent.cost, intent.status, intent.priority, intent.profile,
                     intent.created_unix_ms, intent.updated_unix_ms, binding.workspace,
-                    semantic.status, semantic.pending_permission, semantic.pending_question
+                     semantic.status,
+                     (semantic.pending_permission OR EXISTS(
+                       SELECT 1 FROM semantic_request request WHERE request.publisher_id = semantic.publisher_id
+                         AND request.publisher_generation = semantic.publisher_generation
+                         AND request.session_id = semantic.session_id AND request.request_kind = 'permission'
+                     )),
+                     (semantic.pending_question OR EXISTS(
+                       SELECT 1 FROM semantic_request request WHERE request.publisher_id = semantic.publisher_id
+                         AND request.publisher_generation = semantic.publisher_generation
+                         AND request.session_id = semantic.session_id AND request.request_kind = 'question'
+                     ))
              FROM intent_session AS intent
              JOIN binding ON binding.session_id = intent.session_id AND binding.state = 'active'
              JOIN semantic_item AS semantic ON semantic.publisher_id = binding.publisher_id
@@ -661,7 +969,17 @@ impl Store {
             "SELECT intent.session_id, intent.project, COALESCE(intent.cwd, ''), intent.title,
                     intent.branch, intent.cost, intent.status, intent.priority, intent.profile,
                     intent.created_unix_ms, intent.updated_unix_ms, binding.workspace,
-                    semantic.status, semantic.pending_permission, semantic.pending_question
+                     semantic.status,
+                     (semantic.pending_permission OR EXISTS(
+                       SELECT 1 FROM semantic_request request WHERE request.publisher_id = semantic.publisher_id
+                         AND request.publisher_generation = semantic.publisher_generation
+                         AND request.session_id = semantic.session_id AND request.request_kind = 'permission'
+                     )),
+                     (semantic.pending_question OR EXISTS(
+                       SELECT 1 FROM semantic_request request WHERE request.publisher_id = semantic.publisher_id
+                         AND request.publisher_generation = semantic.publisher_generation
+                         AND request.session_id = semantic.session_id AND request.request_kind = 'question'
+                     ))
              FROM intent_session AS intent
              LEFT JOIN binding ON binding.session_id = intent.session_id AND binding.state = 'active'
              LEFT JOIN semantic_item AS semantic ON semantic.publisher_id = binding.publisher_id
@@ -684,7 +1002,17 @@ impl Store {
             "SELECT intent.session_id, intent.project, COALESCE(intent.cwd, ''), intent.title,
                     intent.branch, intent.cost, intent.status, intent.priority, intent.profile,
                     intent.created_unix_ms, intent.updated_unix_ms, binding.workspace,
-                    semantic.status, semantic.pending_permission, semantic.pending_question
+                     semantic.status,
+                     (semantic.pending_permission OR EXISTS(
+                       SELECT 1 FROM semantic_request request WHERE request.publisher_id = semantic.publisher_id
+                         AND request.publisher_generation = semantic.publisher_generation
+                         AND request.session_id = semantic.session_id AND request.request_kind = 'permission'
+                     )),
+                     (semantic.pending_question OR EXISTS(
+                       SELECT 1 FROM semantic_request request WHERE request.publisher_id = semantic.publisher_id
+                         AND request.publisher_generation = semantic.publisher_generation
+                         AND request.session_id = semantic.session_id AND request.request_kind = 'question'
+                     ))
              FROM intent_session AS intent
              LEFT JOIN binding ON binding.session_id = intent.session_id AND binding.state = 'active'
              LEFT JOIN semantic_item AS semantic ON semantic.publisher_id = binding.publisher_id
@@ -950,6 +1278,94 @@ fn session_row_from(row: &Row<'_>) -> rusqlite::Result<SessionRow> {
         effective_state,
         workspace: row.get(11)?,
     })
+}
+
+fn root_for_db(
+    connection: &Connection,
+    source: &PublisherSource,
+    session_id: &str,
+) -> StoreResult<Option<String>> {
+    let mut statement = connection.prepare(
+        "SELECT session_id, parent_session_id FROM semantic_item
+         WHERE publisher_id=?1 AND publisher_generation=?2",
+    )?;
+    let parents = statement
+        .query_map(params![source.id, source.generation], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+        })?
+        .collect::<Result<HashMap<_, _>, _>>()?;
+    if !parents.contains_key(session_id) {
+        return Ok(None);
+    }
+    let mut current = session_id.to_owned();
+    let mut visited = std::collections::HashSet::new();
+    while visited.insert(current.clone()) {
+        match parents.get(&current).and_then(Option::as_deref) {
+            Some(parent) if parents.contains_key(parent) => current = parent.to_owned(),
+            Some(_) => return Ok(Some(current)),
+            None => return Ok(Some(current)),
+        }
+    }
+    // Malformed cycles are deterministic and remain local to the affected
+    // session rather than making root discovery unbounded.
+    Ok(Some(current))
+}
+
+fn string_field(payload: &serde_json::Value, names: &[&str]) -> Option<String> {
+    names.iter().find_map(|name| {
+        payload
+            .get(*name)
+            .and_then(|value| value.as_str())
+            .map(str::to_owned)
+    })
+}
+
+fn event_status(event: &EventPayload) -> Option<String> {
+    match event.name.as_str() {
+        "session.status" => string_field(&event.payload, &["status", "type"]),
+        "session.idle" => Some("idle".into()),
+        _ => None,
+    }
+}
+
+fn request_change(event: &EventPayload) -> Option<((&'static str, bool), String)> {
+    let (kind, adding) = match event.name.as_str() {
+        "permission.asked" | "permission.v2.asked" => ("permission", true),
+        "permission.replied" | "permission.v2.replied" => ("permission", false),
+        "question.asked" | "question.v2.asked" => ("question", true),
+        "question.replied"
+        | "question.v2.replied"
+        | "question.rejected"
+        | "question.v2.rejected" => ("question", false),
+        _ => return None,
+    };
+    let request_id = string_field(
+        &event.payload,
+        &["requestID", "requestId", "request_id", "id"],
+    )?;
+    Some(((kind, adding), request_id))
+}
+
+fn reaches_root(
+    _id: &str,
+    parent: Option<&str>,
+    root_id: &str,
+    items: &[(String, Option<String>, String)],
+) -> bool {
+    let mut parent = parent.map(str::to_owned);
+    for _ in 0..=items.len() {
+        let Some(current) = parent else {
+            return false;
+        };
+        if current == root_id {
+            return true;
+        }
+        parent = items
+            .iter()
+            .find(|item| item.0 == current)
+            .and_then(|item| item.1.clone());
+    }
+    false
 }
 
 fn intent_status_from_database(status: &str) -> rusqlite::Result<IntentStatus> {

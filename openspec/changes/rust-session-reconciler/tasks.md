@@ -8,7 +8,7 @@ Completed N5/N6 inventory cadence, `InventoryDue`, confirmation/degradation, SDK
 |---|---|---|
 | E1 [x] | Event envelope/spec changes | Raw event names/payload preservation and sequence contract. |
 | E2 [x] | Plugin simplification | Remove inventory/query/resync/cost-refresh semantics; first-event binding only. |
-| E3 | Daemon reducer/store migration | Materialized event reducer, distinct request-ID sets, affected-root snapshot updates. |
+| E3 [x] | Daemon reducer/store migration | Materialized event reducer, distinct request-ID sets, affected-root snapshot updates. |
 | E4 | Consumer/snapshot verification | One-second read-only Polybar; no poll-time reduction. |
 | E5 | Removal/migration | Remove inventory bridge/timers and migrate durable materialized state. |
 | E6 | Hermetic tests | Event ordering, request resolution, restart/liveness separation, snapshot atomicity. |

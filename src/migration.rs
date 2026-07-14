@@ -28,10 +28,32 @@ ALTER TABLE intent_session ADD COLUMN parent_session_id TEXT;
 ALTER TABLE intent_session ADD COLUMN source_created_unix_ms INTEGER;
 ALTER TABLE intent_session ADD COLUMN source_updated_unix_ms INTEGER;
 CREATE TABLE import_source(marker_name TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN ('legacy','opencode')), path TEXT NOT NULL, fingerprint TEXT, PRIMARY KEY(marker_name, role));
+CREATE TABLE semantic_request(
+  publisher_id TEXT NOT NULL, publisher_generation TEXT NOT NULL,
+  session_id TEXT NOT NULL, request_kind TEXT NOT NULL CHECK(request_kind IN ('permission','question')),
+  request_id TEXT NOT NULL, accepted_seq INTEGER NOT NULL CHECK(accepted_seq >= 0),
+  PRIMARY KEY(publisher_id,publisher_generation,session_id,request_kind,request_id),
+  FOREIGN KEY(publisher_id,publisher_generation) REFERENCES publisher_source(publisher_id,publisher_generation)
+);
+CREATE INDEX ix_semantic_request_session ON semantic_request(publisher_id,publisher_generation,session_id);
+CREATE TABLE event_source(publisher_id TEXT NOT NULL, publisher_generation TEXT NOT NULL,
+  PRIMARY KEY(publisher_id,publisher_generation),
+  FOREIGN KEY(publisher_id,publisher_generation) REFERENCES publisher_source(publisher_id,publisher_generation));
 ";
 
 const IMPORT_SOURCE_DDL: &str = "
 CREATE TABLE IF NOT EXISTS import_source(marker_name TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN ('legacy','opencode')), path TEXT NOT NULL, fingerprint TEXT, PRIMARY KEY(marker_name, role));
+CREATE TABLE IF NOT EXISTS semantic_request(
+  publisher_id TEXT NOT NULL, publisher_generation TEXT NOT NULL,
+  session_id TEXT NOT NULL, request_kind TEXT NOT NULL CHECK(request_kind IN ('permission','question')),
+  request_id TEXT NOT NULL, accepted_seq INTEGER NOT NULL CHECK(accepted_seq >= 0),
+  PRIMARY KEY(publisher_id,publisher_generation,session_id,request_kind,request_id),
+  FOREIGN KEY(publisher_id,publisher_generation) REFERENCES publisher_source(publisher_id,publisher_generation)
+);
+CREATE INDEX IF NOT EXISTS ix_semantic_request_session ON semantic_request(publisher_id,publisher_generation,session_id);
+CREATE TABLE IF NOT EXISTS event_source(publisher_id TEXT NOT NULL, publisher_generation TEXT NOT NULL,
+  PRIMARY KEY(publisher_id,publisher_generation),
+  FOREIGN KEY(publisher_id,publisher_generation) REFERENCES publisher_source(publisher_id,publisher_generation));
 ";
 
 pub fn migrate(connection: &mut Connection, applied_unix_ms: i64) -> rusqlite::Result<()> {
@@ -187,6 +209,61 @@ mod tests {
                 "source_created_unix_ms",
                 "source_updated_unix_ms",
             ]
+        );
+    }
+
+    #[test]
+    fn migration_upgrades_an_existing_v2_database_with_event_tables_idempotently() {
+        let mut db = Connection::open_in_memory().unwrap();
+        migrate(&mut db, 10).unwrap();
+        db.execute(
+            "INSERT INTO intent_session(session_id, title, project, created_unix_ms, updated_unix_ms)
+             VALUES ('historical', 'Historical', '/old', 1, 2)",
+            [],
+        )
+        .unwrap();
+        db.execute_batch(
+            "DROP TABLE semantic_request;
+             DROP TABLE event_source;",
+        )
+        .unwrap();
+        migrate(&mut db, 20).unwrap();
+        migrate(&mut db, 30).unwrap();
+
+        assert_eq!(
+            db.query_row("SELECT MAX(version) FROM schema_migration", [], |row| row
+                .get::<_, i64>(
+                0
+            ))
+            .unwrap(),
+            2
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT title, project, restore_eligible FROM intent_session WHERE session_id='historical'",
+                [],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, i64>(2)?)),
+            )
+            .unwrap(),
+            ("Historical".into(), "/old".into(), 0)
+        );
+        assert!(
+            db.query_row("SELECT COUNT(*) FROM semantic_request", [], |row| row
+                .get::<_, i64>(0))
+                .unwrap()
+                == 0
+        );
+        assert!(
+            db.query_row("SELECT COUNT(*) FROM event_source", [], |row| row
+                .get::<_, i64>(0))
+                .unwrap()
+                == 0
+        );
+        assert_eq!(
+            db.query_row("SELECT COUNT(*) FROM binding", [], |row| row
+                .get::<_, i64>(0))
+                .unwrap(),
+            0
         );
     }
 }

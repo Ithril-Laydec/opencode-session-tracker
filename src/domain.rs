@@ -275,6 +275,20 @@ impl DomainReducer {
         self.accept_sequence(source, sequence)
     }
 
+    pub fn can_accept_event(
+        &self,
+        id: &BindingId,
+        source: &PublisherSource,
+        sequence: u64,
+    ) -> bool {
+        self.owned_active_binding_index(id, source)
+            .is_some_and(|_| {
+                self.publisher_sequences
+                    .get(source)
+                    .is_none_or(|greatest| sequence > *greatest)
+            })
+    }
+
     pub fn accept_inventory(
         &mut self,
         id: &BindingId,
@@ -348,6 +362,15 @@ impl DomainReducer {
         }
         self.bindings[binding_index].restore_eligible = false;
         ObservationResult::Accepted
+    }
+
+    pub fn can_accept_goodbye(
+        &self,
+        id: &BindingId,
+        source: &PublisherSource,
+        sequence: u64,
+    ) -> bool {
+        self.can_accept_event(id, source, sequence)
     }
 
     fn accept_sequence(&mut self, source: PublisherSource, sequence: u64) -> ObservationResult {

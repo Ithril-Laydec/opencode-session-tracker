@@ -5,14 +5,12 @@ use std::{
     process::Command as ProcessCommand,
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc::{self as std_mpsc, Receiver as StdReceiver, SyncSender},
-        Arc, Mutex,
+        mpsc as std_mpsc, Arc,
     },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use serde_json::json;
 use tokio::{
     sync::mpsc::{self, error::TrySendError, Receiver, Sender},
     time::MissedTickBehavior,
@@ -34,7 +32,6 @@ use crate::{
 };
 
 pub const ACTOR_QUEUE_CAPACITY: usize = 1_024;
-const INVENTORY_BRIDGE_CAPACITY: usize = 128;
 const RPC_RESPONSE_DEADLINE: Duration = Duration::from_secs(2);
 const SNAPSHOT_RETRY_SECONDS: [u64; 3] = [1, 2, 5];
 const SNAPSHOT_RETRY_SUSTAINED_SECONDS: u64 = 60;
@@ -149,6 +146,7 @@ pub enum QueueResult {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ReconciliationRequest {
     pub full: bool,
+    /// Compatibility field; always false in the event-only scheduler.
     pub inventory: bool,
     pub liveness: bool,
 }
@@ -156,7 +154,6 @@ pub struct ReconciliationRequest {
 #[derive(Default)]
 pub struct ReconciliationSchedule {
     last_tick: Option<u64>,
-    last_inventory: Option<u64>,
     last_liveness: Option<u64>,
 }
 
@@ -169,24 +166,17 @@ impl ReconciliationSchedule {
         let full = self
             .last_tick
             .is_none_or(|last_tick| now.saturating_sub(last_tick) > 2);
-        let inventory = full
-            || self
-                .last_inventory
-                .is_none_or(|last_inventory| now.saturating_sub(last_inventory) >= 2);
         let liveness = full
             || self
                 .last_liveness
                 .is_none_or(|last_liveness| now.saturating_sub(last_liveness) >= 1);
         self.last_tick = Some(now);
-        if inventory {
-            self.last_inventory = Some(now);
-        }
         if liveness {
             self.last_liveness = Some(now);
         }
         ReconciliationRequest {
             full,
-            inventory,
+            inventory: false,
             liveness,
         }
     }
@@ -224,97 +214,17 @@ pub trait LivenessSource: Clone + Send + 'static {
     ) -> CollectorOutcome<crate::domain::Location>;
 }
 
+/// Compatibility-only seam retained for the later mechanical E5 removal.
+/// Event-only production code never calls either method.
 pub trait InventoryRequester {
-    fn request(&self, requests: &[InventoryRequest]);
-
+    fn request(&self, _requests: &[InventoryRequest]) {}
     fn synchronize(&self, _requests: &[InventoryRequest]) {}
-}
-
-#[derive(Clone)]
-struct ManagedInventoryRequester {
-    pending: Arc<Mutex<Vec<InventoryRequest>>>,
-    wakeups: SyncSender<()>,
-}
-
-struct ManagedInventoryBridge {
-    pending: Arc<Mutex<Vec<InventoryRequest>>>,
-    wakeups: StdReceiver<()>,
-}
-
-fn managed_inventory_bridge() -> (ManagedInventoryRequester, ManagedInventoryBridge) {
-    let pending = Arc::new(Mutex::new(Vec::new()));
-    let (wakeups, received_wakeups) = std_mpsc::sync_channel(1);
-    (
-        ManagedInventoryRequester {
-            pending: Arc::clone(&pending),
-            wakeups,
-        },
-        ManagedInventoryBridge {
-            pending,
-            wakeups: received_wakeups,
-        },
-    )
-}
-
-impl InventoryRequester for ManagedInventoryRequester {
-    fn request(&self, requests: &[InventoryRequest]) {
-        let Ok(mut pending) = self.pending.try_lock() else {
-            return;
-        };
-        let mut added = false;
-        for request in requests {
-            if pending.contains(request) {
-                continue;
-            }
-            if pending.len() == INVENTORY_BRIDGE_CAPACITY {
-                break;
-            }
-            pending.push(request.clone());
-            added = true;
-        }
-        drop(pending);
-        if added {
-            let _ = self.wakeups.try_send(());
-        }
-    }
-
-    fn synchronize(&self, requests: &[InventoryRequest]) {
-        let Ok(mut pending) = self.pending.try_lock() else {
-            return;
-        };
-        pending.retain(|request| requests.contains(request));
-    }
-}
-
-impl ManagedInventoryBridge {
-    fn inventory_requested_for(&mut self, message: &crate::ipc::PublisherEnvelope) -> bool {
-        while self.wakeups.try_recv().is_ok() {}
-        let Some(kitty) = &message.kitty else {
-            return false;
-        };
-        let Ok(pending) = self.pending.lock() else {
-            return false;
-        };
-        pending.iter().any(|request| {
-            request.source.id == message.publisher.id
-                && request.source.generation == message.publisher.generation
-                && request.binding.session_id == message.session_id
-                && request.binding.opencode.boot_id == message.opencode.boot_id
-                && request.binding.opencode.pid == message.opencode.pid
-                && request.binding.opencode.starttime_ticks == message.opencode.starttime_ticks
-                && request.binding.kitty.boot_id == kitty.boot_id
-                && request.binding.kitty.pid == kitty.pid
-                && request.binding.kitty.starttime_ticks == kitty.starttime_ticks
-        })
-    }
 }
 
 #[derive(Clone, Copy)]
 struct DiscardingInventoryRequester;
 
-impl InventoryRequester for DiscardingInventoryRequester {
-    fn request(&self, _requests: &[InventoryRequest]) {}
-}
+impl InventoryRequester for DiscardingInventoryRequester {}
 
 #[derive(Clone, Copy)]
 struct NoopLivenessSource;
@@ -426,7 +336,7 @@ async fn run_until_shutdown_with_liveness<C, L, R, F>(
     clock: &C,
     snapshot_path: &Path,
     liveness: L,
-    inventory: R,
+    _inventory: R,
     shutdown: F,
 ) -> Result<Actor, ServiceError>
 where
@@ -441,7 +351,7 @@ where
     reconcile_due(
         &mut actor,
         liveness.clone(),
-        &inventory,
+        &DiscardingInventoryRequester,
         schedule.due(initial.monotonic_seconds),
         initial,
     )
@@ -462,14 +372,12 @@ where
                             Ok(outcome) => outcome,
                             Err(error) => return Err(ServiceError::Actor(error)),
                         };
-                        inventory.synchronize(actor.inventory_requests());
                         let _ = reply.send(outcome);
                     } else {
                         match actor.handle(command, now) {
                             Ok(()) | Err(ActorError::StaleSource) => {}
                             Err(error) => return Err(ServiceError::Actor(error)),
                         }
-                        inventory.synchronize(actor.inventory_requests());
                     }
                     write_snapshot(&mut actor, &mut snapshots, snapshot_path, now)?;
                 }
@@ -478,7 +386,7 @@ where
             _ = tick.tick() => {
                 let now = clock.now();
                 let due = schedule.due(now.monotonic_seconds);
-                reconcile_due(&mut actor, liveness.clone(), &inventory, due, now).await?;
+        reconcile_due(&mut actor, liveness.clone(), &DiscardingInventoryRequester, due, now).await?;
                 write_snapshot(&mut actor, &mut snapshots, snapshot_path, now)?;
             },
         }
@@ -489,7 +397,7 @@ where
 pub async fn reconcile_due<L, R>(
     actor: &mut Actor,
     liveness: L,
-    inventory: &R,
+    _inventory: &R,
     due: ReconciliationRequest,
     now: Timestamp,
 ) -> Result<(), ServiceError>
@@ -500,16 +408,9 @@ where
     if due.liveness {
         reconcile_liveness(actor, liveness, now).await?;
     }
-    if due.inventory {
-        actor
-            .handle(Command::InventoryDue, now)
-            .map_err(ServiceError::Actor)?;
-        inventory.request(actor.inventory_requests());
-    }
     actor
         .handle(Command::Tick, now)
         .map_err(ServiceError::Actor)?;
-    inventory.synchronize(actor.inventory_requests());
     Ok(())
 }
 
@@ -573,21 +474,14 @@ where
         .map_err(ServiceError::Listener)?;
     ipc.set_nonblocking(true).map_err(ServiceError::Listener)?;
     let running = Arc::new(AtomicBool::new(true));
-    let (inventory, inventory_bridge) = managed_inventory_bridge();
-    let bridge = spawn_publisher_bridge(
-        ipc,
-        sender,
-        inventory_bridge,
-        Arc::clone(&running),
-        metrics.clone(),
-    );
+    let bridge = spawn_publisher_bridge(ipc, sender, Arc::clone(&running), metrics.clone());
     let result = run_until_shutdown_with_liveness(
         actor,
         receiver,
         &clock,
         &config.snapshot_path,
         liveness,
-        inventory,
+        DiscardingInventoryRequester,
         shutdown,
     )
     .await;
@@ -632,7 +526,6 @@ pub async fn run_daemon(config: Config) -> Result<(), ServiceError> {
 fn spawn_publisher_bridge(
     ipc: IpcServer,
     sender: CommandSender,
-    mut inventory: ManagedInventoryBridge,
     running: Arc<AtomicBool>,
     metrics: RuntimeMetrics,
 ) -> thread::JoinHandle<io::Result<IpcServer>> {
@@ -641,7 +534,7 @@ fn spawn_publisher_bridge(
         while running.load(Ordering::Acquire) {
             match ipc.serve_message_with_requests(
                 &mut publishers,
-                |message| dispatch_publisher(&sender, &mut inventory, message),
+                |message| dispatch_publisher(&sender, message),
                 |request| dispatch_rpc(&sender, request),
             ) {
                 Ok(()) => {
@@ -659,7 +552,6 @@ fn spawn_publisher_bridge(
 
 fn dispatch_publisher(
     sender: &CommandSender,
-    inventory: &mut ManagedInventoryBridge,
     message: crate::ipc::PublisherEnvelope,
 ) -> ReplyEnvelope {
     let request_id = message.request_id.clone();
@@ -669,10 +561,9 @@ fn dispatch_publisher(
         reply: reply_sender,
     }) {
         QueueResult::Accepted => match reply_receiver.recv_timeout(RPC_RESPONSE_DEADLINE) {
-            Ok(PublisherHandling::Accepted) => ReplyEnvelope::accepted(
-                request_id,
-                json!({"inventory_requested": inventory.inventory_requested_for(&message)}),
-            ),
+            Ok(PublisherHandling::Accepted) => {
+                ReplyEnvelope::accepted(request_id, serde_json::json!({}))
+            }
             Ok(PublisherHandling::StaleSource) => ReplyEnvelope::rejected(
                 request_id,
                 "STALE_SOURCE",
