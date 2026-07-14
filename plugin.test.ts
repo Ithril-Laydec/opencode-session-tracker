@@ -8,45 +8,24 @@ import {
 
 type PluginFactory = (input: unknown, options?: unknown) => unknown | Promise<unknown>
 
-class PluginDiscoveryError extends Error {
-  constructor(
-    readonly stage: "load" | "factory",
-    readonly exportName: string | undefined,
-    readonly cause: unknown,
-  ) {
-    super(`plugin ${stage} failed${exportName ? ` for export ${exportName}` : ""}`)
-  }
-}
-
-function factoryFromExport(value: unknown): PluginFactory {
-  if (typeof value === "function") return value as PluginFactory
-  if (value && typeof value === "object" && typeof (value as { server?: unknown }).server === "function") {
-    return (value as { server: PluginFactory }).server
-  }
-  throw new TypeError("Plugin export is not a function")
+function readV1Server(value: unknown): PluginFactory | undefined {
+  if (!value || typeof value !== "object") return
+  const plugin = value as { id?: unknown; server?: unknown }
+  if (typeof plugin.id !== "string" || typeof plugin.server !== "function") return
+  return plugin.server as PluginFactory
 }
 
 async function discoverAndInvokePluginEntry(
   load: () => Promise<Record<string, unknown>>,
   input: unknown,
 ): Promise<{ exportNames: string[]; hooks: unknown[] }> {
-  let entry: Record<string, unknown>
-  try {
-    entry = await load()
-  } catch (error) {
-    throw new PluginDiscoveryError("load", undefined, error)
+  const entry = await load()
+  const server = readV1Server(entry.default)
+  if (!server) throw new TypeError("Plugin has no valid V1 default export")
+  return {
+    exportNames: Object.keys(entry),
+    hooks: [await server(input)],
   }
-
-  const entries = Object.entries(entry)
-  const hooks: unknown[] = []
-  for (const [exportName, exported] of entries) {
-    try {
-      hooks.push(await factoryFromExport(exported)(input))
-    } catch (error) {
-      throw new PluginDiscoveryError("factory", exportName, error)
-    }
-  }
-  return { exportNames: entries.map(([name]) => name), hooks }
 }
 
 describe("C1 — auto-discovered plugin entry", () => {
@@ -60,7 +39,13 @@ describe("C1 — auto-discovered plugin entry", () => {
     expect(typeof createSessionTrackerHooks).toBe("function")
   })
 
-  test("enumerates the sole entry export and invokes its factory with an injected fake publisher", async () => {
+  test("detects the V1 default first and ignores named exports", async () => {
+    const productionEntry = await import("./plugin")
+    expect(Object.keys(productionEntry).sort()).toEqual(["default"])
+    expect(Object.keys(productionEntry.default).sort()).toEqual(["id", "server"])
+    expect(productionEntry.default.id).toBe("session-tracker")
+    expect(typeof productionEntry.default.server).toBe("function")
+
     const realEntry = await import("./plugin")
     const published: unknown[] = []
     let created: unknown
@@ -86,12 +71,17 @@ describe("C1 — auto-discovered plugin entry", () => {
     })
 
     const discovered = await discoverAndInvokePluginEntry(
-      async () => ({ default: entry }),
+      async () => ({
+        default: entry,
+        namedLegacyExport: async () => {
+          throw new Error("named legacy export must not execute")
+        },
+      }),
       { client: { fake: true }, directory: "/workspace" },
     )
 
     expect(Object.keys(realEntry).sort()).toEqual(["default"])
-    expect(discovered.exportNames).toEqual(["default"])
+    expect(discovered.exportNames).toEqual(["default", "namedLegacyExport"])
     expect(discovered.hooks).toHaveLength(1)
     expect(created).toMatchObject({
       sessionId: "ses-injected",
@@ -103,33 +93,6 @@ describe("C1 — auto-discovered plugin entry", () => {
       },
     })
     expect(published).toEqual(["started"])
-  })
-
-  test("surfaces entry-load and factory rejections instead of swallowing them", async () => {
-    const loadFailure = new Error("entry did not load")
-    const factoryFailure = new Error("factory rejected")
-
-    try {
-      await discoverAndInvokePluginEntry(async () => { throw loadFailure }, {})
-      throw new Error("expected entry-load rejection")
-    } catch (error) {
-      expect(error).toBeInstanceOf(PluginDiscoveryError)
-      expect((error as PluginDiscoveryError).stage).toBe("load")
-      expect((error as PluginDiscoveryError).cause).toBe(loadFailure)
-    }
-
-    try {
-      await discoverAndInvokePluginEntry(
-        async () => ({ default: { id: "rejecting", server: async () => { throw factoryFailure } } }),
-        {},
-      )
-      throw new Error("expected factory rejection")
-    } catch (error) {
-      expect(error).toBeInstanceOf(PluginDiscoveryError)
-      expect((error as PluginDiscoveryError).stage).toBe("factory")
-      expect((error as PluginDiscoveryError).exportName).toBe("default")
-      expect((error as PluginDiscoveryError).cause).toBe(factoryFailure)
-    }
   })
 })
 
@@ -291,6 +254,7 @@ describe("N6 — bounded publisher lifecycle", () => {
 
   test("drops a failed event and reconnects with hello plus a newer inventory before later hints", async () => {
     const sent: any[] = []
+    const retryTimers: Array<{ callback: () => void; milliseconds: number }> = []
     let failEvent = true
     const publisher = createSessionObservationPublisher({
       client: {
@@ -312,7 +276,15 @@ describe("N6 — bounded publisher lifecycle", () => {
         let next = 30
         return () => `00000000-0000-4000-8000-${String(next++).padStart(12, "0")}`
       })(),
-      timer: { setInterval: () => undefined, clearInterval: () => {} },
+      timer: {
+        setInterval: () => undefined,
+        clearInterval: () => {},
+        setTimeout: (callback: () => void, milliseconds: number) => {
+          retryTimers.push({ callback, milliseconds })
+          return callback
+        },
+        clearTimeout: () => {},
+      },
       transport: {
         send: async (line: string) => {
           const message = JSON.parse(line)
@@ -335,14 +307,99 @@ describe("N6 — bounded publisher lifecycle", () => {
     await publisher.flush()
 
     expect(sent.map((message) => message.kind)).toEqual([
+      "hello", "inventory", "event",
+    ])
+    expect(sent.map((message) => message.publisher.seq)).toEqual([1, 2, 3])
+    expect(retryTimers[0]?.milliseconds).toBeGreaterThanOrEqual(1_000)
+    retryTimers.shift()!.callback()
+    await publisher.flush()
+    expect(sent.map((message) => message.kind)).toEqual([
       "hello", "inventory", "event", "hello", "inventory",
     ])
     expect(sent.map((message) => message.publisher.seq)).toEqual([1, 2, 3, 4, 5])
-    expect(publisher.stats()).toEqual({
-      dropped: 0,
+    expect(publisher.stats()).toMatchObject({
+      accepted: 4,
       rejected: 0,
+      pending: 0,
+      retries: 1,
+      dropped: 0,
       transportFailures: 1,
       inventoryFailures: 0,
+    })
+  })
+
+  test("defers stale validation inventories without rehello spin and succeeds after liveness release", async () => {
+    const sent: any[] = []
+    const retryTimers: Array<{ callback: () => void; milliseconds: number }> = []
+    let livenessReleased = false
+    const publisher = createSessionObservationPublisher({
+      client: {
+        session: {
+          list: async () => ({ data: [{ id: "ses-root" }] }),
+          status: async () => ({ data: { "ses-root": { type: "idle" } } }),
+          messages: async () => ({ data: [] }),
+        },
+        permission: { list: async () => ({ data: [] }) },
+        question: { list: async () => ({ data: [] }) },
+      },
+      sessionId: "ses-root",
+      cwd: "/project",
+      identity: {
+        opencode: { boot_id: "00000000-0000-4000-8000-000000000001", pid: 101, starttime_ticks: 11 },
+        kitty: null,
+      },
+      timer: {
+        setInterval: () => undefined,
+        clearInterval: () => {},
+        setTimeout: (callback: () => void, milliseconds: number) => {
+          retryTimers.push({ callback, milliseconds })
+          return callback
+        },
+        clearTimeout: () => {},
+      },
+      transport: {
+        send: async (line: string) => {
+          const message = JSON.parse(line)
+          sent.push(message)
+          if (message.kind === "inventory" && !livenessReleased) {
+            return { ok: false, error: { code: "STALE_SOURCE" } }
+          }
+          return { ok: true }
+        },
+      },
+    })
+
+    publisher.start()
+    await publisher.flush()
+
+    expect(sent.map((message) => message.kind)).toEqual(["hello", "inventory"])
+    expect(retryTimers[0]?.milliseconds).toBeGreaterThanOrEqual(1_000)
+    expect(publisher.stats()).toMatchObject({
+      accepted: 1,
+      rejected: 1,
+      pending: 1,
+      retries: 1,
+    })
+
+    retryTimers.shift()!.callback()
+    await publisher.flush()
+    expect(sent.map((message) => message.kind)).toEqual(["hello", "inventory", "inventory"])
+    expect(retryTimers[0]?.milliseconds).toBeGreaterThanOrEqual(1_000)
+    expect(publisher.stats().pending).toBe(1)
+
+    livenessReleased = true
+    retryTimers.shift()!.callback()
+    await publisher.flush()
+
+    expect(sent.map((message) => message.kind)).toEqual([
+      "hello", "inventory", "inventory", "inventory",
+    ])
+    expect(sent.filter((message) => message.kind === "hello")).toHaveLength(1)
+    expect(publisher.stats()).toMatchObject({
+      accepted: 2,
+      rejected: 2,
+      pending: 0,
+      retries: 2,
     })
   })
 
@@ -425,49 +482,57 @@ describe("N6 — bounded publisher lifecycle", () => {
     expect(publisher.stats().transportFailures).toBe(attempts)
   })
 
-  test("binds a new session from its first event before publishing its inventory", async () => {
-    const sent: any[] = []
-    const publisher = createSessionObservationPublisher({
-      client: {
-        session: {
-          list: async () => ({ data: [{ id: "ses-new", title: "New" }] }),
-          status: async () => ({ data: { "ses-new": { type: "idle" } } }),
-          messages: async () => ({ data: [] }),
+  for (const event of [
+    { type: "session.created", properties: { sessionID: "ses-new" } },
+    { type: "session.status", properties: { sessionID: "ses-new", status: { type: "idle" } } },
+    { type: "permission.asked", properties: { sessionID: "ses-new" } },
+    { type: "question.asked", properties: { sessionID: "ses-new" } },
+  ]) {
+    test(`binds a new session from its first ${event.type} event`, async () => {
+      const sent: any[] = []
+      const publisher = createSessionObservationPublisher({
+        client: {
+          session: {
+            list: async () => ({ data: [{ id: "ses-new", title: "New" }] }),
+            status: async () => ({ data: { "ses-new": { type: "idle" } } }),
+            messages: async () => ({ data: [] }),
+          },
+          permission: { list: async () => ({ data: [] }) },
+          question: { list: async () => ({ data: [] }) },
         },
-        permission: { list: async () => ({ data: [] }) },
-        question: { list: async () => ({ data: [] }) },
-      },
-      sessionId: undefined as any,
-      cwd: "/project",
-      identity: {
-        opencode: { boot_id: "00000000-0000-4000-8000-000000000001", pid: 101, starttime_ticks: 11 },
-        kitty: null,
-      },
-      timer: { setInterval: () => undefined, clearInterval: () => {} },
-      transport: { send: async (line: string) => {
-        sent.push(JSON.parse(line))
-        return { ok: true }
-      } },
+        sessionId: undefined,
+        cwd: "/project",
+        identity: {
+          opencode: { boot_id: "00000000-0000-4000-8000-000000000001", pid: 101, starttime_ticks: 11 },
+          kitty: null,
+        },
+        timer: { setInterval: () => undefined, clearInterval: () => {} },
+        transport: { send: async (line: string) => {
+          sent.push(JSON.parse(line))
+          return { ok: true }
+        } },
+      })
+
+      publisher.start()
+      await publisher.flush()
+      publisher.publishEvent(event)
+      await publisher.flush()
+
+      expect(sent.map((message) => message.kind)).toEqual(["hello", "inventory", "event"])
+      expect(sent.map((message) => message.session_id)).toEqual(["ses-new", "ses-new", "ses-new"])
+      expect(sent[2].payload).toEqual({ name: event.type, session_id: "ses-new" })
     })
-
-    publisher.start()
-    await publisher.flush()
-    publisher.publishEvent({ type: "session.created", properties: { info: { id: "ses-new" } } })
-    await publisher.flush()
-
-    expect(sent.map((message) => message.kind)).toEqual(["hello", "inventory", "event"])
-    expect(sent.map((message) => message.session_id)).toEqual(["ses-new", "ses-new", "ses-new"])
-  })
+  }
 })
 
 describe("N6 — OpenCode hook boundary", () => {
   test("starts a publisher once and delegates event and disposal hooks without awaiting transport", async () => {
     const published: unknown[] = []
-    let stopped = false
+    let stopCalls = 0
     const hooks = createSessionTrackerHooks({
       start: () => published.push("started"),
       publishEvent: (event: unknown) => published.push(event),
-      stop: () => { stopped = true },
+      stop: () => { stopCalls++ },
     })
     const event = { type: "session.updated", properties: { info: { id: "ses-root" } } }
 
@@ -475,6 +540,6 @@ describe("N6 — OpenCode hook boundary", () => {
     await hooks.dispose!()
 
     expect(published).toEqual(["started", event])
-    expect(stopped).toBe(true)
+    expect(stopCalls).toBe(1)
   })
 })

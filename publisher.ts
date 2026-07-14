@@ -60,6 +60,8 @@ export interface PublisherTransport {
 export interface PublisherTimer {
   setInterval(callback: () => void, milliseconds: number): unknown
   clearInterval(handle: unknown): void
+  setTimeout?(callback: () => void, milliseconds: number): unknown
+  clearTimeout?(handle: unknown): void
 }
 
 export type PublisherController = {
@@ -158,8 +160,11 @@ type PublisherMessage = {
 }
 
 export type PublisherStats = {
+  accepted: number
   dropped: number
   rejected: number
+  pending: number
+  retries: number
   transportFailures: number
   inventoryFailures: number
 }
@@ -179,6 +184,8 @@ export type SessionObservationPublisherOptions = {
 const realTimer: PublisherTimer = {
   setInterval: (callback, milliseconds) => setInterval(callback, milliseconds),
   clearInterval: (handle) => clearInterval(handle as ReturnType<typeof setInterval>),
+  setTimeout: (callback, milliseconds) => setTimeout(callback, milliseconds),
+  clearTimeout: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
 }
 
 function eventHint(event: any): { name: string; sessionId: string } | undefined {
@@ -207,6 +214,9 @@ function encode(message: PublisherMessage): string | undefined {
   return new TextEncoder().encode(line).byteLength <= MAX_PUBLISHER_MESSAGE_BYTES ? line : undefined
 }
 
+const RETRY_BACKOFF_MILLISECONDS = [1_000, 2_000, 5_000, 60_000] as const
+type RetryKind = "validation" | "recovery"
+
 /**
  * Keeps OpenCode hooks outside the transport path. Events are hints and can be
  * dropped; inventories are coalesced because they are the semantic authority.
@@ -220,8 +230,11 @@ export class SessionObservationPublisher {
   private sessionId: string | undefined
   private readonly queue: PublisherMessage[] = []
   private readonly statsValue: PublisherStats = {
+    accepted: 0,
     dropped: 0,
     rejected: 0,
+    pending: 0,
+    retries: 0,
     transportFailures: 0,
     inventoryFailures: 0,
   }
@@ -234,6 +247,12 @@ export class SessionObservationPublisher {
   private reconnectInventorySequence: number | undefined
   private retryPending = false
   private recoveryActive = false
+  private publisherActive = false
+  private retryTimer: unknown
+  private retryKind: RetryKind | undefined
+  private retryDue = false
+  private retryAttempt = 0
+  private pendingValidation = false
   private initialInventoryPending = false
   private readonly heldEvents: PublisherMessage[] = []
 
@@ -251,6 +270,7 @@ export class SessionObservationPublisher {
     if (this.started) return
     this.started = true
     if (this.hello) {
+      this.initialInventoryPending = true
       this.enqueue(this.hello)
       this.requestInventory()
     }
@@ -261,6 +281,10 @@ export class SessionObservationPublisher {
     if (!this.started) return
     this.started = false
     this.timer.clearInterval(this.interval)
+    if (this.retryTimer !== undefined) {
+      this.timer.clearTimeout?.(this.retryTimer)
+      this.retryTimer = undefined
+    }
     if (!this.hello) return
     this.enqueue(this.message("goodbye", { disable_restore: true }))
   }
@@ -270,7 +294,7 @@ export class SessionObservationPublisher {
     if (!hint) return
     if (!this.hello) this.activate(hint.sessionId)
     const message = this.message("event", { name: hint.name, session_id: hint.sessionId })
-    if (this.initialInventoryPending) {
+    if (this.initialInventoryPending || this.pendingValidation || this.retryPending) {
       if (this.heldEvents.length === this.queueCapacity) this.statsValue.dropped++
       else this.heldEvents.push(message)
       return
@@ -314,7 +338,6 @@ export class SessionObservationPublisher {
   }
 
   private enqueue(message: PublisherMessage): void {
-    this.retryPending = false
     if (message.kind === "inventory") {
       const existing = this.queue.findIndex((item) => item.kind === "inventory")
       if (existing >= 0) this.queue.splice(existing, 1)
@@ -336,15 +359,17 @@ export class SessionObservationPublisher {
       this.queue.push(message)
     }
     this.startDrain()
-    if (message.kind === "inventory" && this.initialInventoryPending) {
-      this.initialInventoryPending = false
-      const held = this.heldEvents.splice(0)
-      for (const event of held) this.enqueue(event)
-    }
   }
 
-  private requestInventory(reconnect = false): void {
+  private requestInventory(reconnect = false, fromRecovery = false): void {
     if (!this.hello) return
+    if (this.recoveryActive && !fromRecovery) {
+      if (!this.retryDue) return
+      this.beginRecovery()
+      return
+    }
+    if (this.pendingValidation && !this.retryDue) return
+    this.retryDue = false
     if (reconnect && this.reconnectInventorySequence === undefined) {
       this.reconnectInventorySequence = this.takeSequence()
     }
@@ -394,10 +419,21 @@ export class SessionObservationPublisher {
         const reply = await this.options.transport.send(line, PUBLISHER_DEADLINES)
         if (!reply.ok) {
           this.statsValue.rejected++
+          if (
+            reply.error?.code === "STALE_SOURCE"
+            && message.kind === "inventory"
+            && !this.publisherActive
+            && !this.recoveryActive
+          ) {
+            this.deferPendingValidation()
+            continue
+          }
           if (reply.error?.code === "STALE_SOURCE") this.recover(message)
           continue
         }
-        if (message.kind === "inventory") this.recoveryActive = false
+        this.statsValue.accepted++
+        if (message.kind === "hello") this.publisherActive = false
+        if (message.kind === "inventory") this.finishInventory()
         if (reply.data?.inventory_requested === true) this.requestInventory()
       } catch {
         this.statsValue.transportFailures++
@@ -409,16 +445,15 @@ export class SessionObservationPublisher {
 
   private recover(message: PublisherMessage): void {
     if (message.kind === "goodbye") return
-    const requestInventory = !this.recoveryActive
     this.recoveryActive = true
+    this.publisherActive = false
+    this.pendingValidation = false
+    this.statsValue.pending = 0
     this.retryPending = true
     const goodbyes = this.queue.filter((item) => item.kind === "goodbye")
     this.queue.length = 0
-    this.hello = this.message("hello", {})
-    this.queue.push(this.hello)
-    if (requestInventory) this.requestInventory(true)
-    else this.inventoryRequested = false
     this.queue.push(...goodbyes)
+    this.scheduleRetry("recovery")
   }
 
   private activate(sessionId: string): void {
@@ -427,6 +462,57 @@ export class SessionObservationPublisher {
     this.initialInventoryPending = true
     this.enqueue(this.hello)
     this.requestInventory(true)
+  }
+
+  private finishInventory(): void {
+    this.publisherActive = true
+    this.recoveryActive = false
+    this.pendingValidation = false
+    this.statsValue.pending = 0
+    this.retryAttempt = 0
+    this.retryKind = undefined
+    this.retryDue = false
+    this.initialInventoryPending = false
+    const held = this.heldEvents.splice(0)
+    for (const event of held) this.enqueue(event)
+  }
+
+  private deferPendingValidation(): void {
+    this.pendingValidation = true
+    this.statsValue.pending = 1
+    this.scheduleRetry("validation")
+  }
+
+  private scheduleRetry(kind: RetryKind): void {
+    if (this.retryTimer !== undefined || (this.retryKind === kind && this.retryDue)) return
+    this.retryKind = kind
+    const delay = RETRY_BACKOFF_MILLISECONDS[
+      Math.min(this.retryAttempt, RETRY_BACKOFF_MILLISECONDS.length - 1)
+    ]!
+    this.retryAttempt++
+    this.statsValue.retries++
+    const callback = () => {
+      this.retryTimer = undefined
+      this.retryDue = true
+      if (kind === "validation") {
+        this.requestInventory()
+      } else {
+        this.beginRecovery()
+      }
+    }
+    if (this.timer.setTimeout) {
+      this.retryTimer = this.timer.setTimeout(callback, delay)
+    } else {
+      this.retryDue = true
+    }
+  }
+
+  private beginRecovery(): void {
+    this.retryPending = false
+    this.retryDue = false
+    this.initialInventoryPending = true
+    this.enqueue(this.hello = this.message("hello", {}))
+    this.requestInventory(true, true)
   }
 }
 
