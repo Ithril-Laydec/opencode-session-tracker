@@ -374,6 +374,90 @@ async fn service_ignores_a_stale_publisher_observation_without_stopping() {
     assert!(snapshot_path.is_file());
 }
 
+#[test]
+fn actor_status_reports_publisher_outcomes_pending_validation_and_retries() {
+    let mut actor = Actor::new(Store::in_memory(0).unwrap(), "generation-publisher-stats");
+    let initial = Timestamp {
+        monotonic_seconds: 0,
+        unix_ms: 0,
+    };
+    actor
+        .handle(
+            Command::Publisher(publisher(PublisherKind::Hello, 1, serde_json::json!({}))),
+            initial,
+        )
+        .unwrap();
+    assert!(matches!(
+        actor.handle(
+            Command::Publisher(publisher(
+                PublisherKind::Inventory,
+                2,
+                serde_json::json!({
+                    "sessions": [{"id": "ses-root", "parent_id": null, "status": "idle"}],
+                    "pending_permissions": [],
+                    "pending_questions": [],
+                }),
+            )),
+            initial,
+        ),
+        Err(ActorError::StaleSource)
+    ));
+
+    let status = |actor: &mut Actor, now: Timestamp| {
+        let (reply, result) = std::sync::mpsc::channel();
+        actor
+            .handle(
+                Command::Rpc {
+                    request_id: "550e8400-e29b-41d4-a716-446655440010".into(),
+                    operation: RpcOperation::Status {},
+                    reply,
+                },
+                now,
+            )
+            .unwrap();
+        result.recv().unwrap().data
+    };
+
+    let pending = status(&mut actor, initial);
+    assert_eq!(pending["accepted_messages"], 1);
+    assert_eq!(pending["rejected_messages"], 1);
+    assert_eq!(pending["pending_publishers"], 1);
+    assert_eq!(pending["publisher_retries"], 0);
+
+    actor
+        .handle(
+            Command::Liveness {
+                binding: binding(),
+                outcome: CollectorOutcome::Live(Location::new(13, "DP-1")),
+            },
+            Timestamp {
+                monotonic_seconds: 1,
+                unix_ms: 1_000,
+            },
+        )
+        .unwrap();
+    actor
+        .handle(
+            Command::InventoryDue,
+            Timestamp {
+                monotonic_seconds: 1,
+                unix_ms: 1_000,
+            },
+        )
+        .unwrap();
+
+    let retry = status(
+        &mut actor,
+        Timestamp {
+            monotonic_seconds: 1,
+            unix_ms: 1_000,
+        },
+    );
+    assert_eq!(retry["pending_publishers"], 0);
+    assert_eq!(retry["pending_inventory_requests"], 1);
+    assert_eq!(retry["publisher_retries"], 1);
+}
+
 #[tokio::test]
 async fn service_still_reports_unexpected_publisher_actor_failures() {
     let runtime = TempDir::new();

@@ -39,12 +39,43 @@ pub struct RuntimeMetrics {
 
 #[derive(Default)]
 struct RuntimeMetricsInner {
+    publisher_accepted: AtomicU64,
+    publisher_rejected: AtomicU64,
+    publisher_retries: AtomicU64,
     ipc_reply_failures: AtomicU64,
     snapshot_failures: AtomicU64,
     snapshot_retry_pending: AtomicBool,
 }
 
 impl RuntimeMetrics {
+    pub fn record_publisher_accepted(&self) {
+        self.inner
+            .publisher_accepted
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_publisher_rejected(&self) {
+        self.inner
+            .publisher_rejected
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_publisher_retry(&self) {
+        self.inner.publisher_retries.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn publisher_accepted(&self) -> u64 {
+        self.inner.publisher_accepted.load(Ordering::Relaxed)
+    }
+
+    pub fn publisher_rejected(&self) -> u64 {
+        self.inner.publisher_rejected.load(Ordering::Relaxed)
+    }
+
+    pub fn publisher_retries(&self) -> u64 {
+        self.inner.publisher_retries.load(Ordering::Relaxed)
+    }
+
     pub fn record_ipc_reply_failures(&self, failures: u64) {
         self.inner
             .ipc_reply_failures
@@ -243,6 +274,7 @@ impl Actor {
                         && !self.inventory_due.contains(association)
                     {
                         self.inventory_due.push(association.clone());
+                        self.metrics.record_publisher_retry();
                     }
                 }
                 Ok(())
@@ -441,9 +473,12 @@ impl Actor {
             RpcOperation::Status {} => to_json(StatusData {
                 generation: self.daemon_generation.clone(),
                 revision: self.store.projection_state()?.revision,
-                accepted_messages: 0,
+                accepted_messages: self.metrics.publisher_accepted(),
                 dropped_messages: 0,
-                rejected_messages: 0,
+                rejected_messages: self.metrics.publisher_rejected(),
+                pending_publishers: self.pending.len() as u64,
+                pending_inventory_requests: self.inventory_due.len() as u64,
+                publisher_retries: self.metrics.publisher_retries(),
                 inventory_failures: 0,
                 collector_failures: 0,
                 ipc_reply_failures: self.metrics.ipc_reply_failures(),
@@ -584,6 +619,20 @@ impl Actor {
     }
 
     fn handle_publisher(
+        &mut self,
+        message: PublisherEnvelope,
+        now: Timestamp,
+    ) -> Result<(), ActorError> {
+        let result = self.handle_publisher_inner(message, now);
+        match &result {
+            Ok(()) => self.metrics.record_publisher_accepted(),
+            Err(ActorError::StaleSource) => self.metrics.record_publisher_rejected(),
+            Err(_) => {}
+        }
+        result
+    }
+
+    fn handle_publisher_inner(
         &mut self,
         message: PublisherEnvelope,
         now: Timestamp,

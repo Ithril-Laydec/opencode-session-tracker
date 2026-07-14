@@ -1424,34 +1424,38 @@ manual cutover or rollback checkbox was changed.
 
 - [ ] **C3:** Paginated RPC core/server work only. C4–C7, Manual Cutover, and Rollback remain untouched.
 
-## C1 Gate Correction: Observable Discovery Harness
+## C1 Gate Correction: OpenCode V1 Loader Contract
 
-**Status:** C1 remains complete with its missing failed-load evidence corrected. No C2 or C3+ behavior changed.
+**Status:** C1 remains complete. The regression now models the OpenCode 1.17.20
+loader contract rather than an invented legacy discovery harness. No C2 or C3+
+behavior changed.
 
 ### Scope Delivered
 
-- Kept `plugin.ts` as a default-only V1 entry and moved its construction into the
-  packaged `publisher.ts` factory, so a fake publisher can be injected without
-  exporting a test seam from the auto-discovered module.
-- Added a minimal test-local discovery harness that enumerates entry exports,
-  resolves V1 `{ server }` values or legacy callable values, invokes every
-  resolved factory, and wraps load/factory failures in an observable typed error
-  rather than swallowing them.
-- Regression coverage verifies the real entry has only `default`, the injected
-  V1 factory starts the fake publisher with the expected publisher options, and
-  both rejected entry loading and rejected factory execution surface their stage,
-  export name, and original cause.
+- Kept `plugin.ts` as a default-only V1 entry with the valid
+  `{ id: "session-tracker", server }` module shape.
+- The regression selects the default V1 module first and ignores named exports
+  alongside it, matching `readV1Plugin(..., "server", "detect")` and the
+  production `applyPlugin` early return in OpenCode 1.17.20.
+- The injected V1 factory starts the fake publisher with the expected options;
+  the first valid `session.created`, `session.status`, `permission.asked`, or
+  `question.asked` event binds from `properties.sessionID`. Disposal invokes the
+  publisher stop path once.
+- Obsolete test-local legacy export iteration and invented load/factory error
+  assertions were removed; production entry loading remains covered by the
+  real module shape and the V1-only invocation path.
 
 ### TDD Cycle Evidence
 
 | Task | Test File | Layer | Safety Net | RED | GREEN | TRIANGULATE | REFACTOR |
 |---|---|---|---|---|---|---|---|
-| C1 gate correction | `plugin.test.ts`, `bin/lib/legacy-removal.test.ts` | Bun module/discovery/package integration | ✅ `plugin.test.ts`: 9/9; contract: 6/6 | ✅ New regression first failed because `publisher.ts` did not export `createSessionTrackerPlugin`. | ✅ Focused suite: 11/11; contract: 6/6; typecheck passes. | ✅ Real entry export enumeration, injected fake publisher factory, rejected module load, and rejected factory invocation cover independent paths. | ✅ Kept the auto-discovered entry at one default export; extracted only construction/dependency injection into packaged `publisher.ts`. |
+| C1 gate correction | `plugin.test.ts` | Bun module/discovery/package integration | ✅ Prior focused suite: 12/12 | ✅ New V1-default/named-export and `properties.sessionID` cases were written before removing the conflicting legacy harness assertions. | ✅ Focused suite: 14/14; the production entry remains one valid default module. | ✅ Four first-event shapes cover session creation, status, permission, and question activation; a throwing named export proves it is not invoked. | ✅ Removed invented legacy iteration/error wrapping and kept only the loader-visible V1 contract. |
 
 ### Verification
 
-- `bun test` — **138 passed**, 0 failed.
-- `bun run typecheck`, `bun run test:contract`, `bun run pack:check`, and `bun pm pack --dry-run --ignore-scripts` — passed; package remains **17 files**.
+- `bun test plugin.test.ts` — **14 passed**, 0 failed.
+- Full Bun, typecheck, contract, package, Rust, format, and Clippy results for
+  this cleanup batch are recorded in the publisher/status section below.
 - No OpenCode code was modified or loaded, and no live process, socket, or daemon was started.
 
 ### Commit Boundary
@@ -1936,3 +1940,82 @@ cursors, and count-only summaries:
   OpenCode, then verify publisher recovery and the parent priority-manager/UI
   consumer. Do not update the parent gitlink until that full C7 work is
   complete.
+
+## C7 Corrective: Bounded Publisher Validation and Actor Status
+
+**Status:** The nested corrective implementation and hermetic evidence are
+complete. **C7 remains unchecked.** This batch did not restart a daemon or
+OpenCode, install an artifact, modify the parent repository, or perform any
+live-process action. The prior daemon-only evidence above remains an audit
+record; it does not authorize the separately required OpenCode/publisher/UI
+verification.
+
+### Scope Delivered
+
+- An accepted `hello` followed by `STALE_SOURCE` inventory replies is now
+  classified as pending collector validation, not transport/restart failure.
+  The publisher retains one bounded held-event buffer, does not enqueue an
+  immediate replacement hello, and retries inventory only through delayed
+  `1s, 2s, 5s, 60s` backoff. Repeated stale inventories therefore produce
+  bounded sends and CPU use; after fake liveness release, one delayed inventory
+  succeeds without a hello spin.
+- Transport failures and stale non-inventory observations retain a separate
+  recovery path. That path clears nonessential queued work and schedules a
+  delayed, bounded rehello followed by a fresh inventory; it no longer shares
+  pending-validation state or performs an immediate rehello.
+- Publisher stats now report accepted replies, rejected replies, pending
+  validation, and scheduled retries in Bun tests. The actor's `status` RPC now
+  reports real accepted/rejected publisher counters, pending associations,
+  pending inventory requests, and retry requests instead of hardcoded publisher
+  zeros. Existing paging, RPC, snapshot, and service contracts remain
+  additive and unchanged.
+- The C1 regression now follows OpenCode 1.17.20 V1 loading: a valid default
+  `{id,server}` module wins before named exports, named exports are ignored,
+  and the production entry is only the default module. Four valid first-event
+  shapes activate from `properties.sessionID`; disposal stops the publisher
+  once. Obsolete invented legacy-harness assertions were removed.
+
+### Files
+
+| File | Action | Purpose |
+|---|---|---|
+| `publisher.ts` | Modified | Separates validation pending from transport recovery, adds delayed backoff, held-event bounds, and publisher stats. |
+| `plugin.test.ts` | Modified | Proves stale-inventory bounded retry/no-rehello behavior, eventual release, delayed recovery, real stats, and the OpenCode V1 loader/event/disposal contract. |
+| `src/actor.rs` | Modified | Records publisher outcomes/retry requests and projects live counters through actor status. |
+| `src/rpc.rs` | Modified | Adds additive status fields for pending publishers, pending inventory requests, and publisher retries. |
+| `tests/{rpc_dispatch,service}.rs` | Modified | Covers managed-socket status values and actor pending/retry transitions. |
+| `openspec/changes/rust-session-reconciler/apply-progress.md` | Modified | Records this C7 correction without checking C7 or authorizing live work. |
+
+### TDD Cycle Evidence
+
+| Corrective scope | Test File | Layer | RED | GREEN | REFACTOR |
+|---|---|---|---|---|---|
+| OpenCode V1 loader contract | `plugin.test.ts` | Bun module/publisher integration | ✅ New regression cases were written before removing the conflicting legacy harness assertions. | ✅ 14/14 focused tests pass; default-only production entry, ignored named export, four `properties.sessionID` activation events, and one disposal stop are covered. | ✅ Removed invented legacy iteration/error wrapping and retained the actual V1 selection path. |
+| Pending validation versus recovery | `plugin.test.ts` | Bun publisher integration with fake transport/timers | ✅ Initial stale-inventory test failed because the old publisher emitted repeated hello/inventory messages immediately. | ✅ 14/14 focused plugin tests pass; repeated stale replies stay bounded, retries are delayed, and one released inventory succeeds with one hello total. | ✅ Retry state, bounded held events, and delayed recovery are isolated behind injected timer/transport seams. |
+| Actor publisher status | `tests/{rpc_dispatch,service}.rs` | Rust actor and managed Unix-socket integration | ✅ Status assertions first observed hardcoded zero accepted/rejected values and no pending/retry fields. | ✅ Managed RPC status and actor transition tests pass with real accepted=1, rejected=1, pending=1, then retry/pending-inventory values. | ✅ Shared `RuntimeMetrics` remains the existing actor/service seam; fields are additive to the status DTO. |
+
+### Verification
+
+- `cargo metadata --locked --no-deps --format-version 1` — passed.
+- `cargo check --locked` — passed.
+- `cargo test --locked --no-fail-fast` — **126 passed**, 0 failed; 0 doc tests.
+- `cargo fmt --check` and `cargo clippy --locked -- -D warnings` — passed.
+- `bun test` — **151 passed**, 0 failed; `bun run typecheck` — passed.
+- `bun test plugin.test.ts --test-name-pattern='defers stale validation inventories'`
+  — **100/100** repeated serial STALE_SOURCE stress runs passed; no unbounded
+  rehello or retry spin observed.
+- `cargo test --locked --test rpc_dispatch --quiet` — **16/16** parallel
+  STALE_SOURCE stress invocations passed.
+- `bun run test:contract`, `bun run pack:check`, and
+  `bun pm pack --dry-run --ignore-scripts` — passed; package remains the
+  17-file runtime contract.
+- No daemon, systemd action, installed artifact, OpenCode process, parent
+  repository, user database, socket outside temporary test paths, i3, Kitty,
+  Polybar, restore, or workspace command was started or touched.
+
+### Remaining Work
+
+- [ ] **C7 remains unchecked:** obtain separate explicit approval before any
+  OpenCode restart/reload, then verify publisher recovery and parent UI. No
+  parent gitlink update or manual Cutover/Rollback is authorized by this
+  corrective batch.

@@ -360,6 +360,10 @@ async fn managed_daemon_dispatches_every_rpc_dto_through_the_actor_and_socket() 
 
     assert!(hello.ok);
     assert!(status_after_stale.ok);
+    assert_eq!(status_after_stale.data["accepted_messages"], 1);
+    assert_eq!(status_after_stale.data["rejected_messages"], 1);
+    assert_eq!(status_after_stale.data["pending_publishers"], 1);
+    assert_eq!(status_after_stale.data["publisher_retries"], 0);
     assert_eq!(detail_after_validation.data["session_id"], "ses-root");
     assert!(inventory.ok);
     for (operation, reply) in &replies {
