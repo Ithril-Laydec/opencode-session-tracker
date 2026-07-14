@@ -21,8 +21,6 @@ fn config_uses_the_exact_xdg_reconciler_paths_and_required_schedule() {
     assert_eq!(
         config.schedule,
         Schedule {
-            inventory_seconds: 2,
-            semantic_degradation_seconds: 5,
             liveness_seconds: 1,
             removal_seconds: 30,
         }

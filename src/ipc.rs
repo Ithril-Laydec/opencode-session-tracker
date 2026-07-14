@@ -42,7 +42,6 @@ pub struct ProcessDto {
 pub enum PublisherKind {
     Hello,
     Event,
-    Inventory,
     Goodbye,
 }
 
@@ -107,9 +106,6 @@ impl PublisherEnvelope {
                         .then_some(())
                         .ok_or_else(|| ProtocolError::invalid("invalid relevant event"))
                 }),
-            PublisherKind::Inventory => Err(ProtocolError::invalid(
-                "inventory messages are unsupported; send raw events",
-            )),
             PublisherKind::Goodbye => {
                 serde_json::from_value::<GoodbyePayload>(self.payload.clone())
                     .map_err(|_| ProtocolError::invalid("goodbye must disable restore"))

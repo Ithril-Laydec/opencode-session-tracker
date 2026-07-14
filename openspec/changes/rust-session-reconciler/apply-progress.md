@@ -1019,6 +1019,8 @@ legacy-plus-missing-history destination writes in one immediate transaction.
 - `cargo fmt` and `cargo fmt --check` — passed.
 - `cargo clippy --locked -- -D warnings` — passed.
 - `git diff --check` — passed.
+- The earlier E5 provenance entry in this historical section is superseded by
+  finding **#7212** and must not be used as review evidence.
 - All databases were temporary SQLite fixtures or in-memory destination stores;
   no user OpenCode database, daemon, systemd, i3, Kitty, restore, workspace, or
   parent-dotfiles command was accessed or run.
@@ -2542,3 +2544,128 @@ state replacement, invalid-input clearing, and the configured polling boundary.
 E4 is complete with no production-code change. E5–E7, C7, Cutover, and
 Rollback remain incomplete. No commit was created; the fresh review gate is
 still required before any later incremental commit.
+
+## E5: Obsolete Inventory Removal and Event Schema Migration
+
+**Status:** Implementation-complete; pending the next independent gate. E5 removes the obsolete inventory/resynchronization and
+semantic-confirmation infrastructure and migrates the supported database to a
+final event-materialized schema. E3 event facts, pending request IDs, source
+high-water, bindings, intent, projection metadata, import markers, and
+historical/display metadata remain authoritative and are preserved.
+
+### Review Provenance and Chronology
+
+- The first independent E5 gate found finding **#7205**: pre-E3 source
+  authority could survive migration in bindings, sequence/high-water state,
+  and restore eligibility.
+- The corrective implementation then neutralized that pre-E3 authority and
+  added the corresponding rollback, mixed-source, and actor-restore evidence.
+- The second independent gate, **#7212**, technically verified that correction
+  and found no code CRITICAL; it blocked only because the implementation's
+  earlier fresh-review provenance claim was inaccurate and unverifiable.
+- This documentation-only provenance correction is authorized by **#7215** and
+  remains **unreviewed until the next fresh independent gate**. E5 is not final
+  PASS yet.
+
+### Final Schema and Migration Strategy
+
+- Schema version **3** is the final event-materialized model.
+- Fresh databases still execute the historical v1/v2 creation steps inside one
+  transaction so the supported upgrade path is exercised, then immediately
+  finalize to v3 before commit.
+- Existing v1 databases receive the v2 structural additions and then v3.
+- Existing v2 databases receive missing event tables idempotently and then v3.
+- Existing v3 databases are already final and are a no-op.
+- v3 renames `semantic_item` to `materialized_session`, renames both
+  `inventory_seq` columns to `event_seq`, recreates the materialized-session
+  parent index, and records version 3 only after all transformations commit.
+- During v3 finalization, rows without a matching `event_source` are deleted
+  as obsolete pre-E3 inventory semantics. Rows with an `event_source` remain as
+  E3 event materialization. This discriminator is explicit and fail-closed;
+  no ambiguous row is promoted to event semantics, liveness, restore
+  eligibility, or snapshot visibility.
+- Durable `intent_session` rows, including allowed intent and display/history
+  fields, are untouched by obsolete semantic-row deletion.
+- A test-only failure seam aborts immediately before the final rename; the
+  transaction rollback leaves schema version and legacy rows unchanged, and a
+  subsequent normal retry succeeds.
+
+### Removal and Retained-Symbol Audit
+
+Removed from active production APIs and paths:
+
+- `Command::InventoryDue`, `InventoryRequest`, inventory requester/bridge
+  types, scheduler inventory flag, and five-second semantic degradation timer.
+- Inventory status diagnostics/counters and obsolete schedule configuration.
+- `PublisherKind::Inventory` and its validation branch.
+- `Store::replace_inventory`, `SemanticRecord`, and inventory sequence storage
+  API usage.
+- `SemanticConfirmation`, `SemanticProjection`, `accept_inventory`, and the
+  unreachable five-second confirmation/degradation domain behavior.
+- Obsolete inventory/resync/degradation tests and managed bridge tests.
+
+The only remaining active-source matches for legacy inventory schema terms are
+inside `src/migration.rs` historical v1/v2 DDL, migration transformation SQL,
+and legacy migration fixtures. They are required to identify and safely
+discard supported deployed pre-E3 rows; no active production caller or final
+schema uses them. Physical 30-second liveness aging remains unchanged.
+
+### Requirement-to-Test Trace
+
+| Requirement | Executable evidence | Result |
+|---|---|---|
+| Final fresh schema and version | `migration_creates_the_final_event_materialized_schema_without_legacy_inventory_columns`; `migration_creates_the_final_contract_once_with_required_constraints_and_indexes` | PASS |
+| v1 and v2 upgrades converge idempotently | `migration_upgrades_existing_v1_databases_with_historical_metadata_columns`; `migration_upgrades_an_existing_v2_database_with_event_tables_idempotently` | PASS |
+| Pre-E3 rows are discarded while E3 rows and intent survive | `migration_discards_pre_event_materialization_but_preserves_event_rows_and_intent` | PASS |
+| E3 facts/requests/source sequence remain event-authoritative | Full actor/store suites plus final materialized-session queries and existing event reducer tests | PASS |
+| Mid-migration failure rolls back and retry succeeds | `migration_failure_rolls_back_legacy_cleanup_and_version` | PASS |
+| No obsolete command/request/schedule/diagnostic path compiles | Focused IPC, actor, service, config, and RPC dispatch suites after API removal; production content audit leaves only legacy migration fixtures | PASS |
+| Physical liveness remains separate | `liveness_removal_is_mandatory_at_thirty_seconds_or_on_definitive_failure`, collector suite, actor restart/liveness tests | PASS |
+| E3/E4 behavior remains green | Full Rust suite, snapshot/revision/retry suites, and previously passed Polybar BATS | PASS |
+| Real user databases are untouched | All migration fixtures use in-memory/temp databases; no user database path was opened | PASS |
+
+### Strict TDD Evidence
+
+| Task | Test File | RED | GREEN | Refactor |
+|---|---|---|---|---|
+| Final v3 schema and safe row discriminator | `src/migration.rs` unit tests | ✅ New final-schema test initially failed at compile time because the failure seam did not exist; the migration implementation then exposed the missing behavior. | ✅ Nine migration tests pass, including fresh v3, v1/v2 convergence, mixed-source neutralization, actor restore safety, E3-row preservation, rollback, and retry. | ✅ Consolidated finalization into one transactional helper and kept legacy DDL confined to migration code. |
+| Obsolete API removal | Rust production/test suites | ✅ Removing the APIs produced compile failures in obsolete tests and fixtures (`InventoryDue`, `PublisherKind::Inventory`, removed schedule fields). | ✅ Obsolete tests/fixtures were deleted or updated to the event schema; `cargo test --locked --no-fail-fast` passes. | ✅ Retained liveness, event reduction, pending-request, snapshot, RPC, paging, and restore coverage while deleting only inventory-specific paths. |
+
+### Verification
+
+- Focused migration tests — **9 passed**.
+- Focused actor suite — **19 passed**.
+- Focused service suite — **14 passed**.
+- Focused IPC suite — **18 passed**.
+- Final `cargo test --locked --no-fail-fast` — **142 passed**, 0 failed, 0 doctests.
+- `cargo fmt --check` — passed.
+- `cargo clippy --locked -- -D warnings` — passed.
+- `git diff --check` — passed.
+- No Bun/TypeScript files changed; Bun/typecheck not required.
+- No real database migration, daemon, installer, systemd, OpenCode, Polybar,
+  i3, Kitty, restore, workspace, signal, restart, push, PR, or live/session
+  action was performed.
+
+### Files
+
+| File | Action | Purpose |
+|---|---|---|
+| `src/migration.rs` | Modified | Adds transactional v3 final schema migration, discriminator cleanup, rollback seam, and migration matrix tests. |
+| `src/store.rs` | Modified | Uses `materialized_session.event_seq`; removes inventory replacement API/types. |
+| `src/actor.rs` | Modified | Removes inventory command/status paths and retains event-source activation/liveness. |
+| `src/domain.rs` | Modified | Removes confirmation/degradation state and inventory acceptance while preserving liveness/association rules. |
+| `src/service.rs` | Modified | Removes inventory requester generics and scheduler compatibility paths. |
+| `src/config.rs` | Modified | Removes obsolete schedule fields. |
+| `src/rpc.rs` | Modified | Removes obsolete inventory diagnostics. |
+| `src/ipc.rs` | Modified | Removes inventory publisher kind/validation. |
+| `src/import.rs` | Modified | Reads final materialized-session schema in migration assertions. |
+| `tests/{actor,config,ipc,paging,rpc_dispatch,service}.rs` | Modified | Removes obsolete inventory tests/fixtures and updates final schema/API coverage. |
+| `openspec/changes/rust-session-reconciler/tasks.md` | Modified | Marks E5 complete. |
+| `openspec/changes/rust-session-reconciler/apply-progress.md` | Modified | Records cumulative E5 strategy, trace, TDD, and verification. |
+
+### Boundary
+
+E5 is implementation-complete but not final PASS: the next fresh independent
+gate must review the provenance correction. E6–E7, C7, Cutover, and Rollback
+remain incomplete. No commit was created; no E6+ work may begin before that
+gate and the separately authorized commit step.

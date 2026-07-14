@@ -45,17 +45,6 @@ pub struct DisplayMetadata<'a> {
     pub cost: Option<f64>,
 }
 
-pub struct SemanticRecord<'a> {
-    pub session_id: &'a str,
-    pub parent_session_id: Option<&'a str>,
-    pub status: &'a str,
-    pub pending_permission: bool,
-    pub pending_question: bool,
-    pub profile: &'a str,
-    pub cwd: &'a str,
-    pub display: DisplayMetadata<'a>,
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ProjectionState {
     pub revision: u64,
@@ -365,105 +354,6 @@ impl Store {
         associations
     }
 
-    pub fn replace_inventory(
-        &mut self,
-        binding: &BindingId,
-        source: &PublisherSource,
-        sequence: u64,
-        records: &[SemanticRecord<'_>],
-        now_unix_ms: i64,
-    ) -> StoreResult<()> {
-        if records.iter().any(|record| {
-            record
-                .display
-                .cost
-                .is_some_and(|cost| !cost.is_finite() || cost < 0.0)
-        }) {
-            return Err(StoreError::InvalidDisplayCost);
-        }
-        let transaction = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        for record in records {
-            transaction.execute(
-                "INSERT INTO intent_session(session_id, profile, cwd, created_unix_ms, updated_unix_ms)
-                 VALUES (?1, ?2, ?3, ?4, ?4) ON CONFLICT(session_id) DO NOTHING",
-                params![record.session_id, record.profile, record.cwd, now_unix_ms],
-            )?;
-            transaction.execute(
-                "UPDATE intent_session SET profile = ?1, cwd = ?2,
-                 title = CASE WHEN ?3 THEN ?4 ELSE title END,
-                 project = CASE WHEN ?5 THEN ?6 ELSE project END,
-                 branch = CASE WHEN ?7 THEN ?8 ELSE branch END,
-                 cost = CASE WHEN ?9 THEN ?10 ELSE cost END,
-                 updated_unix_ms = ?11 WHERE session_id = ?12",
-                params![
-                    record.profile,
-                    record.cwd,
-                    record.display.title.is_some(),
-                    record.display.title,
-                    record.display.project.is_some(),
-                    record.display.project,
-                    record.display.branch.is_some(),
-                    record.display.branch,
-                    record.display.cost.is_some(),
-                    record.display.cost,
-                    now_unix_ms,
-                    record.session_id,
-                ],
-            )?;
-        }
-        transaction.execute(
-            "DELETE FROM semantic_item WHERE publisher_id = ?1 AND publisher_generation = ?2",
-            params![source.id, source.generation],
-        )?;
-        for record in records {
-            transaction.execute(
-                "INSERT INTO semantic_item(publisher_id, publisher_generation, session_id,
-                   parent_session_id, status, pending_permission, pending_question, inventory_seq)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                params![
-                    source.id,
-                    source.generation,
-                    record.session_id,
-                    record.parent_session_id,
-                    record.status,
-                    record.pending_permission,
-                    record.pending_question,
-                    sequence,
-                ],
-            )?;
-        }
-        let updated = transaction.execute(
-            "UPDATE binding SET inventory_seq = ?1 WHERE state = 'active' AND session_id = ?2
-               AND op_boot_id = ?3 AND op_pid = ?4 AND op_starttime_ticks = ?5
-               AND kitty_boot_id = ?6 AND kitty_pid = ?7 AND kitty_starttime_ticks = ?8
-               AND publisher_id = ?9 AND publisher_generation = ?10",
-            params![
-                sequence,
-                binding.session_id,
-                binding.opencode.boot_id,
-                binding.opencode.pid,
-                binding.opencode.starttime_ticks,
-                binding.kitty.boot_id,
-                binding.kitty.pid,
-                binding.kitty.starttime_ticks,
-                source.id,
-                source.generation,
-            ],
-        )?;
-        if updated == 0 {
-            return Err(StoreError::SessionNotFound);
-        }
-        transaction.execute(
-            "UPDATE publisher_source SET max_accepted_seq = ?1
-             WHERE publisher_id = ?2 AND publisher_generation = ?3",
-            params![sequence, source.id, source.generation],
-        )?;
-        transaction.commit()?;
-        Ok(())
-    }
-
     /// Reduce one accepted raw event into materialized state. The transaction
     /// owns both the source high-water mark and the semantic mutation so a
     /// replay cannot partially change request state.
@@ -536,35 +426,35 @@ impl Store {
         if event.name == "session.deleted" {
             transaction.execute(
                 "WITH RECURSIVE descendants(id) AS (
-                   SELECT ?1 UNION SELECT semantic_item.session_id FROM semantic_item
-                   JOIN descendants ON semantic_item.parent_session_id = descendants.id
-                   WHERE semantic_item.publisher_id = ?2 AND semantic_item.publisher_generation = ?3
+                   SELECT ?1 UNION SELECT materialized_session.session_id FROM materialized_session
+                   JOIN descendants ON materialized_session.parent_session_id = descendants.id
+                   WHERE materialized_session.publisher_id = ?2 AND materialized_session.publisher_generation = ?3
                  ) DELETE FROM semantic_request WHERE publisher_id = ?2 AND publisher_generation = ?3
                    AND session_id IN descendants",
                 params![session_id, source.id, source.generation],
             )?;
             transaction.execute(
                 "WITH RECURSIVE descendants(id) AS (
-                   SELECT ?3 UNION SELECT semantic_item.session_id FROM semantic_item
-                   JOIN descendants ON semantic_item.parent_session_id = descendants.id
-                   WHERE semantic_item.publisher_id = ?1 AND semantic_item.publisher_generation = ?2
-                 ) DELETE FROM semantic_item WHERE publisher_id = ?1 AND publisher_generation = ?2
+                   SELECT ?3 UNION SELECT materialized_session.session_id FROM materialized_session
+                   JOIN descendants ON materialized_session.parent_session_id = descendants.id
+                   WHERE materialized_session.publisher_id = ?1 AND materialized_session.publisher_generation = ?2
+                 ) DELETE FROM materialized_session WHERE publisher_id = ?1 AND publisher_generation = ?2
                    AND session_id IN descendants",
                 params![source.id, source.generation, session_id],
             )?;
         } else {
             let status = event_status(event).unwrap_or_else(|| {
                 transaction.query_row(
-                    "SELECT status FROM semantic_item WHERE publisher_id = ?1 AND publisher_generation = ?2 AND session_id = ?3",
+                    "SELECT status FROM materialized_session WHERE publisher_id = ?1 AND publisher_generation = ?2 AND session_id = ?3",
                     params![source.id, source.generation, session_id], |row| row.get::<_, String>(0)
                 ).unwrap_or_else(|_| "other".into())
             });
             transaction.execute(
-                "INSERT INTO semantic_item(publisher_id,publisher_generation,session_id,parent_session_id,status,pending_permission,pending_question,inventory_seq)
+                "INSERT INTO materialized_session(publisher_id,publisher_generation,session_id,parent_session_id,status,pending_permission,pending_question,event_seq)
                  VALUES (?1,?2,?3,?4,?5,0,0,?6)
                  ON CONFLICT(publisher_id,publisher_generation,session_id) DO UPDATE SET
-                   parent_session_id = CASE WHEN ?7 THEN excluded.parent_session_id ELSE semantic_item.parent_session_id END,
-                   status = excluded.status, inventory_seq = excluded.inventory_seq",
+                   parent_session_id = CASE WHEN ?7 THEN excluded.parent_session_id ELSE materialized_session.parent_session_id END,
+                   status = excluded.status, event_seq = excluded.event_seq",
                 params![source.id, source.generation, session_id, parent, status, sequence, parent_present],
             )?;
             if let Some((kind, request_id)) = request_change(event) {
@@ -594,7 +484,7 @@ impl Store {
             params![sequence, source.id, source.generation],
         )?;
         transaction.execute(
-            "UPDATE binding SET inventory_seq = ?1 WHERE state = 'active' AND publisher_id = ?2 AND publisher_generation = ?3",
+            "UPDATE binding SET event_seq = ?1 WHERE state = 'active' AND publisher_id = ?2 AND publisher_generation = ?3",
             params![sequence, source.id, source.generation],
         )?;
         if fail_after_mutation {
@@ -693,7 +583,7 @@ impl Store {
             return Ok(None);
         }
         let mut statement = self.connection.prepare(
-            "SELECT session_id, parent_session_id, status FROM semantic_item
+            "SELECT session_id, parent_session_id, status FROM materialized_session
              WHERE publisher_id = ?1 AND publisher_generation = ?2",
         )?;
         let items = statement
@@ -915,10 +805,10 @@ impl Store {
                      ))
              FROM intent_session AS intent
              JOIN binding ON binding.session_id = intent.session_id AND binding.state = 'active'
-             JOIN semantic_item AS semantic ON semantic.publisher_id = binding.publisher_id
+             JOIN materialized_session AS semantic ON semantic.publisher_id = binding.publisher_id
                  AND semantic.publisher_generation = binding.publisher_generation
                  AND semantic.session_id = intent.session_id
-                 AND semantic.inventory_seq = binding.inventory_seq
+                  AND semantic.event_seq = binding.event_seq
              WHERE intent.status IN ('open', 'reopen')
                AND semantic.parent_session_id IS NULL
                AND (?1 IS NULL OR intent.project = ?1)
@@ -982,10 +872,10 @@ impl Store {
                      ))
              FROM intent_session AS intent
              LEFT JOIN binding ON binding.session_id = intent.session_id AND binding.state = 'active'
-             LEFT JOIN semantic_item AS semantic ON semantic.publisher_id = binding.publisher_id
+             LEFT JOIN materialized_session AS semantic ON semantic.publisher_id = binding.publisher_id
                  AND semantic.publisher_generation = binding.publisher_generation
                  AND semantic.session_id = intent.session_id
-                 AND semantic.inventory_seq = binding.inventory_seq
+                  AND semantic.event_seq = binding.event_seq
              WHERE intent.parent_session_id IS NULL
                AND (?1 IS NULL OR intent.project = ?1)
              ORDER BY intent.updated_unix_ms DESC, intent.session_id ASC",
@@ -1015,10 +905,10 @@ impl Store {
                      ))
              FROM intent_session AS intent
              LEFT JOIN binding ON binding.session_id = intent.session_id AND binding.state = 'active'
-             LEFT JOIN semantic_item AS semantic ON semantic.publisher_id = binding.publisher_id
+             LEFT JOIN materialized_session AS semantic ON semantic.publisher_id = binding.publisher_id
                  AND semantic.publisher_generation = binding.publisher_generation
                  AND semantic.session_id = intent.session_id
-                 AND semantic.inventory_seq = binding.inventory_seq
+                  AND semantic.event_seq = binding.event_seq
              WHERE intent.parent_session_id IS NULL AND intent.session_id LIKE ?1
              ORDER BY intent.updated_unix_ms DESC, intent.session_id ASC",
         )?;
@@ -1152,10 +1042,10 @@ impl Store {
                 "SELECT binding.workspace, binding.monitor, binding.x11_window, binding.i3_mark
                  FROM intent_session AS intent
                  JOIN binding ON binding.session_id = intent.session_id AND binding.state = 'active'
-                 JOIN semantic_item AS semantic ON semantic.publisher_id = binding.publisher_id
+                  JOIN materialized_session AS semantic ON semantic.publisher_id = binding.publisher_id
                    AND semantic.publisher_generation = binding.publisher_generation
                    AND semantic.session_id = intent.session_id
-                   AND semantic.inventory_seq = binding.inventory_seq
+                    AND semantic.event_seq = binding.event_seq
                  WHERE semantic.parent_session_id IS NULL
                    AND binding.workspace IS NOT NULL AND binding.monitor IS NOT NULL
                    AND binding.x11_window IS NOT NULL AND binding.i3_mark IS NOT NULL
@@ -1211,10 +1101,10 @@ impl Store {
                         semantic.status, semantic.pending_permission, semantic.pending_question
                  FROM intent_session AS intent
                  LEFT JOIN binding ON binding.session_id = intent.session_id AND binding.state = 'active'
-                 LEFT JOIN semantic_item AS semantic ON semantic.publisher_id = binding.publisher_id
+                  LEFT JOIN materialized_session AS semantic ON semantic.publisher_id = binding.publisher_id
                      AND semantic.publisher_generation = binding.publisher_generation
                      AND semantic.session_id = intent.session_id
-                     AND semantic.inventory_seq = binding.inventory_seq
+                    AND semantic.event_seq = binding.event_seq
                  WHERE intent.session_id = ?1",
                 [session_id],
                 session_row_from,
@@ -1286,7 +1176,7 @@ fn root_for_db(
     session_id: &str,
 ) -> StoreResult<Option<String>> {
     let mut statement = connection.prepare(
-        "SELECT session_id, parent_session_id FROM semantic_item
+        "SELECT session_id, parent_session_id FROM materialized_session
          WHERE publisher_id=?1 AND publisher_generation=?2",
     )?;
     let parents = statement
@@ -1422,12 +1312,12 @@ mod tests {
         )
         .unwrap();
         db.execute(
-            "INSERT INTO binding(binding_id, session_id, op_boot_id, op_pid, op_starttime_ticks, kitty_boot_id, kitty_pid, kitty_starttime_ticks, publisher_id, publisher_generation, association_generation, state, restore_eligible, inventory_seq, workspace) VALUES (?1, ?2, 'boot', ?1, ?1, 'boot', ?3, ?1, 'publisher', 'generation', ?1, ?4, 1, 1, ?5)",
+            "INSERT INTO binding(binding_id, session_id, op_boot_id, op_pid, op_starttime_ticks, kitty_boot_id, kitty_pid, kitty_starttime_ticks, publisher_id, publisher_generation, association_generation, state, restore_eligible, event_seq, workspace) VALUES (?1, ?2, 'boot', ?1, ?1, 'boot', ?3, ?1, 'publisher', 'generation', ?1, ?4, 1, 1, ?5)",
             params![binding_id, session_id, kitty_pid, binding_state, workspace],
         )
         .unwrap();
         db.execute(
-            "INSERT INTO semantic_item VALUES ('publisher', 'generation', ?1, ?2, ?3, ?4, ?5, NULL, NULL, NULL, NULL, 1)",
+            "INSERT INTO materialized_session VALUES ('publisher', 'generation', ?1, ?2, ?3, ?4, ?5, NULL, NULL, NULL, NULL, 1)",
             params![session_id, parent_id, semantic_status, pending_permission, pending_question],
         )
         .unwrap();

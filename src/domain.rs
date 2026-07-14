@@ -37,43 +37,6 @@ impl Color {
         }
     }
 }
-const SEMANTIC_FRESHNESS_SECONDS: u64 = 5;
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct SemanticProjection {
-    pub color: Color,
-    pub degraded: bool,
-}
-impl SemanticProjection {
-    pub fn new(color: Color, degraded: bool) -> Self {
-        Self { color, degraded }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct SemanticConfirmation {
-    color: Option<Color>,
-    confirmed_at: u64,
-}
-
-impl SemanticConfirmation {
-    pub fn at(color: Option<Color>, confirmed_at: u64) -> Self {
-        Self {
-            color,
-            confirmed_at,
-        }
-    }
-
-    pub fn project(self, now: u64) -> SemanticProjection {
-        match self.color {
-            Some(color) if now.saturating_sub(self.confirmed_at) < SEMANTIC_FRESHNESS_SECONDS => {
-                SemanticProjection::new(color, false)
-            }
-            Some(color) => SemanticProjection::new(color, true),
-            None => SemanticProjection::new(Color::Unknown, true),
-        }
-    }
-}
-
 const LIVENESS_TIMEOUT_SECONDS: u64 = 30;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -143,7 +106,6 @@ struct Binding {
     owner: PublisherSource,
     state: BindingState,
     last_liveness_ok: u64,
-    semantic: SemanticConfirmation,
     restore_eligible: bool,
     location: Option<Location>,
 }
@@ -213,7 +175,6 @@ impl DomainReducer {
             owner,
             state: BindingState::Active,
             last_liveness_ok: now,
-            semantic: SemanticConfirmation::at(None, now),
             restore_eligible: true,
             location: None,
         });
@@ -287,32 +248,6 @@ impl DomainReducer {
                     .get(source)
                     .is_none_or(|greatest| sequence > *greatest)
             })
-    }
-
-    pub fn accept_inventory(
-        &mut self,
-        id: &BindingId,
-        source: PublisherSource,
-        sequence: u64,
-        color: Color,
-        now: u64,
-    ) -> ObservationResult {
-        let Some(binding_index) = self.owned_active_binding_index(id, &source) else {
-            return ObservationResult::StaleSource;
-        };
-        if self.accept_sequence(source, sequence) != ObservationResult::Accepted {
-            return ObservationResult::Duplicate;
-        }
-        self.bindings[binding_index].semantic = SemanticConfirmation::at(Some(color), now);
-        ObservationResult::Accepted
-    }
-
-    pub fn projection(&self, id: &BindingId, now: u64) -> Option<SemanticProjection> {
-        self.bindings
-            .iter()
-            .rev()
-            .find(|binding| binding.id == *id && binding.state == BindingState::Active)
-            .map(|binding| binding.semantic.project(now))
     }
 
     pub fn update_location(
@@ -484,8 +419,7 @@ fn belongs_to_root(item: &SemanticItem, root_id: &str, items: &[SemanticItem]) -
 mod tests {
     use super::{
         root_color, ActivationResult, BindingId, BindingState, Color, DomainReducer, Location,
-        ObservationResult, ProcessIdentity, PublisherSource, SemanticConfirmation, SemanticItem,
-        SemanticProjection, SemanticStatus,
+        ObservationResult, ProcessIdentity, PublisherSource, SemanticItem, SemanticStatus,
     };
 
     struct FakeClock {
@@ -584,35 +518,6 @@ mod tests {
     }
 
     #[test]
-    fn semantic_confirmation_degrades_at_five_seconds_without_hiding_liveness() {
-        let cases = [
-            (
-                "fresh confirmation",
-                Some(Color::Idle),
-                4,
-                SemanticProjection::new(Color::Idle, false),
-            ),
-            (
-                "expired confirmation preserves its color",
-                Some(Color::Idle),
-                5,
-                SemanticProjection::new(Color::Idle, true),
-            ),
-            (
-                "no confirmation is degraded unknown",
-                None,
-                5,
-                SemanticProjection::new(Color::Unknown, true),
-            ),
-        ];
-        for (name, color, now, expected) in cases {
-            let clock = FakeClock::at(now);
-            let confirmation = SemanticConfirmation::at(color, 0);
-            assert_eq!(confirmation.project(clock.now), expected, "{name}");
-        }
-    }
-
-    #[test]
     fn liveness_removal_is_mandatory_at_thirty_seconds_or_on_definitive_failure() {
         let mut clock = FakeClock::at(0);
         let id = binding("ses-live", 200);
@@ -631,38 +536,6 @@ mod tests {
     }
 
     #[test]
-    fn publisher_sequences_deduplicate_and_inventory_beats_events() {
-        let id = binding("ses-source", 300);
-        let owner = PublisherSource::new("publisher", "generation");
-        let mut reducer = DomainReducer::default();
-        reducer.activate(id.clone(), source("publisher"), 0);
-        assert_eq!(
-            reducer.accept_inventory(&id, owner.clone(), 2, Color::Idle, 0),
-            ObservationResult::Accepted
-        );
-        assert_eq!(
-            reducer.projection(&id, 0),
-            Some(SemanticProjection::new(Color::Idle, false))
-        );
-        assert_eq!(
-            reducer.accept_event(&id, owner.clone(), 1),
-            ObservationResult::Duplicate
-        );
-        assert_eq!(
-            reducer.accept_event(&id, owner.clone(), 3),
-            ObservationResult::Accepted
-        );
-        assert_eq!(
-            reducer.accept_inventory(&id, owner, 2, Color::Busy, 0),
-            ObservationResult::Duplicate
-        );
-        assert_eq!(
-            reducer.projection(&id, 0),
-            Some(SemanticProjection::new(Color::Idle, false))
-        );
-    }
-
-    #[test]
     fn validated_same_kitty_replacement_rejects_every_late_x_message() {
         let x = binding("ses-x", 400);
         let x_owner = PublisherSource::new("x", "first-generation");
@@ -675,41 +548,18 @@ mod tests {
         let mut reducer = DomainReducer::default();
         reducer.activate(x.clone(), x_owner.clone(), 0);
         assert_eq!(
-            reducer.accept_inventory(&x, x_owner.clone(), 1, Color::Busy, 0,),
-            ObservationResult::Accepted
-        );
-        assert_eq!(
             reducer.update_location(&x, x_owner.clone(), 2, Location::new(3, "monitor-a")),
             ObservationResult::Accepted
         );
         reducer.activate(y.clone(), y_owner.clone(), 1);
         assert_eq!(reducer.state(&x), Some(BindingState::Superseded));
         assert!(!reducer.restore_eligible(&x));
-        assert_eq!(reducer.projection(&x, 1), None);
         assert_eq!(reducer.state(&y), Some(BindingState::Active));
-        assert_eq!(
-            reducer.accept_inventory(&y, y_owner.clone(), 1, Color::Idle, 1,),
-            ObservationResult::Accepted
-        );
         assert_eq!(
             reducer.goodbye(&y, y_owner.clone(), 2),
             ObservationResult::Accepted
         );
         assert!(!reducer.restore_eligible(&y));
-        assert_eq!(
-            reducer.projection(&y, 1),
-            Some(SemanticProjection::new(Color::Idle, false))
-        );
-        assert_eq!(
-            reducer.accept_inventory(
-                &x,
-                PublisherSource::new("x", "later-generation"),
-                99,
-                Color::Idle,
-                2,
-            ),
-            ObservationResult::StaleSource
-        );
         assert_eq!(
             reducer.update_location(
                 &x,
@@ -746,10 +596,6 @@ mod tests {
             ActivationResult::Accepted
         );
         assert_eq!(
-            reducer.accept_inventory(&y, y_owner.clone(), 1, Color::Idle, 1),
-            ObservationResult::Accepted
-        );
-        assert_eq!(
             reducer.update_location(&y, y_owner.clone(), 2, Location::new(3, "monitor-a")),
             ObservationResult::Accepted
         );
@@ -760,10 +606,6 @@ mod tests {
         );
         assert_eq!(reducer.state(&y), Some(BindingState::Active));
         assert!(reducer.restore_eligible(&y));
-        assert_eq!(
-            reducer.projection(&y, 2),
-            Some(SemanticProjection::new(Color::Idle, false))
-        );
         assert_eq!(reducer.location(&y), Some(Location::new(3, "monitor-a")));
 
         let new_x = BindingId::new(
@@ -836,14 +678,6 @@ mod tests {
         let mut reducer = DomainReducer::default();
         reducer.activate(id.clone(), owner.clone(), 0);
         assert_eq!(
-            reducer.accept_inventory(&id, owner.clone(), 1, Color::Idle, 0),
-            ObservationResult::Accepted
-        );
-        assert_eq!(
-            reducer.accept_inventory(&id, intruder.clone(), 2, Color::Busy, 0),
-            ObservationResult::StaleSource
-        );
-        assert_eq!(
             reducer.accept_event(&id, intruder.clone(), 3),
             ObservationResult::StaleSource
         );
@@ -857,9 +691,5 @@ mod tests {
         );
         assert!(reducer.restore_eligible(&id));
         assert_eq!(reducer.location(&id), None);
-        assert_eq!(
-            reducer.projection(&id, 0),
-            Some(SemanticProjection::new(Color::Idle, false))
-        );
     }
 }

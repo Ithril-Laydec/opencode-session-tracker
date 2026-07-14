@@ -118,7 +118,6 @@ pub enum Command {
         binding: BindingId,
         outcome: CollectorOutcome<Location>,
     },
-    InventoryDue,
     Tick,
     Rpc {
         request_id: String,
@@ -134,9 +133,9 @@ pub enum PublisherHandling {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct InventoryRequest {
-    pub binding: BindingId,
-    pub source: PublisherSource,
+struct ActiveSource {
+    binding: BindingId,
+    source: PublisherSource,
 }
 
 #[derive(Debug)]
@@ -158,8 +157,7 @@ pub struct Actor {
     daemon_generation: String,
     bindings: Vec<BindingId>,
     pending: Vec<PendingAssociation>,
-    active_sources: Vec<InventoryRequest>,
-    event_sources: Vec<PublisherSource>,
+    active_sources: Vec<ActiveSource>,
     dirty_roots: Vec<String>,
     root_slots: BTreeMap<String, (String, Slot)>,
     projection_initialized: bool,
@@ -192,7 +190,6 @@ impl Actor {
             bindings: Vec::new(),
             pending: Vec::new(),
             active_sources: Vec::new(),
-            event_sources: Vec::new(),
             dirty_roots: Vec::new(),
             root_slots: BTreeMap::new(),
             projection_initialized: false,
@@ -227,7 +224,6 @@ impl Actor {
             bindings: Vec::new(),
             pending,
             active_sources: Vec::new(),
-            event_sources: Vec::new(),
             dirty_roots: Vec::new(),
             root_slots: BTreeMap::new(),
             projection_initialized: false,
@@ -278,11 +274,6 @@ impl Actor {
                 self.dirty_roots.push(binding.session_id.clone());
                 Ok(())
             }
-            Command::InventoryDue => {
-                // Kept as a source-compatible command until the mechanical
-                // E5 removal. Event-only production never dispatches it.
-                Ok(())
-            }
             Command::Tick => {
                 self.paging.purge(now.monotonic_seconds);
                 self.reducer.expire_liveness(now.monotonic_seconds);
@@ -330,9 +321,6 @@ impl Actor {
                 continue;
             };
             if self.reducer.state(&active_source.binding) != Some(BindingState::Active) {
-                continue;
-            }
-            if !self.event_sources.contains(&active_source.source) {
                 continue;
             }
             let Some(location) = self.reducer.location(&active_source.binding) else {
@@ -511,9 +499,7 @@ impl Actor {
                 dropped_messages: 0,
                 rejected_messages: self.metrics.publisher_rejected(),
                 pending_publishers: self.pending.len() as u64,
-                pending_inventory_requests: 0,
                 publisher_retries: self.metrics.publisher_retries(),
-                inventory_failures: 0,
                 collector_failures: 0,
                 ipc_reply_failures: self.metrics.ipc_reply_failures(),
                 snapshot_failures: self.metrics.snapshot_failures(),
@@ -644,10 +630,6 @@ impl Actor {
         candidates
     }
 
-    pub fn inventory_requests(&self) -> &[InventoryRequest] {
-        &[]
-    }
-
     pub fn handle_publisher_for_response(
         &mut self,
         message: PublisherEnvelope,
@@ -679,9 +661,6 @@ impl Actor {
         message: PublisherEnvelope,
         now: Timestamp,
     ) -> Result<(), ActorError> {
-        if message.kind == PublisherKind::Inventory {
-            return Err(ActorError::StaleSource);
-        }
         message
             .validate()
             .map_err(|error| ActorError::InvalidMessage(error.message))?;
@@ -718,13 +697,13 @@ impl Actor {
                     ObservationResult::Accepted
                 );
                 self.dirty_roots.extend(reduction.affected_roots);
-                if !self.event_sources.contains(&source) {
-                    self.event_sources.push(source);
+                if !self
+                    .active_sources
+                    .iter()
+                    .any(|active| active.source == source)
+                {
+                    self.active_sources.push(ActiveSource { binding, source });
                 }
-            }
-            PublisherKind::Inventory => {
-                let _ = (binding, source, now);
-                return Err(ActorError::StaleSource);
             }
             PublisherKind::Goodbye => {
                 let _: GoodbyePayload =
@@ -749,7 +728,7 @@ impl Actor {
                 );
                 self.reducer
                     .report_liveness(&binding, now.monotonic_seconds, false);
-                self.event_sources.retain(|active| active != &source);
+                self.active_sources.retain(|active| active.source != source);
                 self.root_slots.remove(&binding.session_id);
                 self.dirty_roots.push(binding.session_id);
             }
@@ -822,7 +801,7 @@ impl Actor {
                 )?;
                 self.store
                     .set_binding_location(&association.binding, &location)?;
-                let active = InventoryRequest {
+                let active = ActiveSource {
                     binding: association.binding.clone(),
                     source: association.source.clone(),
                 };
@@ -1168,7 +1147,7 @@ mod tests {
     }
 
     #[test]
-    fn historical_parent_and_child_remain_inert_until_a_new_live_binding_and_inventory_arrive() {
+    fn historical_parent_and_child_remain_inert_until_a_new_live_event_arrives() {
         let legacy_path = legacy_path();
         create_legacy_cutoff(&legacy_path);
         let mut reader = FakePageReader {
@@ -1205,7 +1184,7 @@ mod tests {
             store
                 .test_connection()
                 .query_row(
-                    "SELECT COUNT(*) FROM semantic_item WHERE session_id IN (?1, ?2)",
+                    "SELECT COUNT(*) FROM materialized_session WHERE session_id IN (?1, ?2)",
                     params![HISTORY_PARENT, HISTORY_CHILD],
                     |row| row.get::<_, i64>(0),
                 )

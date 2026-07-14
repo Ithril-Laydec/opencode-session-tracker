@@ -58,8 +58,6 @@ fn config(temporary: &TempDir) -> Config {
         snapshot_path: temporary.path.join("runtime/polybar-snapshot.json"),
         data_path: temporary.path.join("data/session-reconciler.db"),
         schedule: Schedule {
-            inventory_seconds: 2,
-            semantic_degradation_seconds: 5,
             liveness_seconds: 1,
             removal_seconds: 30,
         },
@@ -216,29 +214,7 @@ async fn managed_daemon_dispatches_every_rpc_dto_through_the_actor_and_socket() 
         serde_json::to_value(publisher(PublisherKind::Hello, 1, serde_json::json!({}))).unwrap(),
     )
     .await;
-    let early_inventory = transact(
-        &socket,
-        serde_json::to_value(publisher(
-            PublisherKind::Inventory,
-            2,
-            serde_json::json!({
-                "sessions": [{"id": "ses-root", "parent_id": null, "status": "idle", "title": "Root", "project": "/project", "cwd": "/project"}],
-                "pending_permissions": [],
-                "pending_questions": [],
-            }),
-        ))
-        .unwrap(),
-    )
-    .await;
-    assert!(!early_inventory.ok);
-    assert_eq!(
-        early_inventory
-            .error
-            .as_ref()
-            .map(|error| error.code.as_str()),
-        Some("INVALID_MESSAGE")
-    );
-    let status_after_stale = rpc(&socket, "status", serde_json::json!({})).await;
+    let status_after_hello = rpc(&socket, "status", serde_json::json!({})).await;
     let detail_after_validation = wait_for_session_detail(&socket).await;
     let event_created = transact(
         &socket,
@@ -365,11 +341,11 @@ async fn managed_daemon_dispatches_every_rpc_dto_through_the_actor_and_socket() 
     }
 
     assert!(hello.ok);
-    assert!(status_after_stale.ok);
-    assert_eq!(status_after_stale.data["accepted_messages"], 1);
-    assert_eq!(status_after_stale.data["rejected_messages"], 0);
-    assert_eq!(status_after_stale.data["pending_publishers"], 1);
-    assert_eq!(status_after_stale.data["publisher_retries"], 0);
+    assert!(status_after_hello.ok);
+    assert_eq!(status_after_hello.data["accepted_messages"], 1);
+    assert_eq!(status_after_hello.data["rejected_messages"], 0);
+    assert_eq!(status_after_hello.data["pending_publishers"], 1);
+    assert_eq!(status_after_hello.data["publisher_retries"], 0);
     assert_eq!(detail_after_validation.data["session_id"], "ses-root");
     assert!(event_created.ok);
     assert!(event_status.ok);

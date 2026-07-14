@@ -17,9 +17,7 @@ use tokio::{
 };
 
 use crate::{
-    actor::{
-        Actor, ActorError, Command, InventoryRequest, PublisherHandling, RuntimeMetrics, Timestamp,
-    },
+    actor::{Actor, ActorError, Command, PublisherHandling, RuntimeMetrics, Timestamp},
     collectors::{
         proc::{AdapterError, LinuxProc},
         CollectorOutcome, CommandRunner, LivenessCollector,
@@ -146,8 +144,6 @@ pub enum QueueResult {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ReconciliationRequest {
     pub full: bool,
-    /// Compatibility field; always false in the event-only scheduler.
-    pub inventory: bool,
     pub liveness: bool,
 }
 
@@ -174,11 +170,7 @@ impl ReconciliationSchedule {
         if liveness {
             self.last_liveness = Some(now);
         }
-        ReconciliationRequest {
-            full,
-            inventory: false,
-            liveness,
-        }
+        ReconciliationRequest { full, liveness }
     }
 }
 
@@ -213,18 +205,6 @@ pub trait LivenessSource: Clone + Send + 'static {
         binding: &crate::domain::BindingId,
     ) -> CollectorOutcome<crate::domain::Location>;
 }
-
-/// Compatibility-only seam retained for the later mechanical E5 removal.
-/// Event-only production code never calls either method.
-pub trait InventoryRequester {
-    fn request(&self, _requests: &[InventoryRequest]) {}
-    fn synchronize(&self, _requests: &[InventoryRequest]) {}
-}
-
-#[derive(Clone, Copy)]
-struct DiscardingInventoryRequester;
-
-impl InventoryRequester for DiscardingInventoryRequester {}
 
 #[derive(Clone, Copy)]
 struct NoopLivenessSource;
@@ -322,7 +302,6 @@ where
         clock,
         snapshot_path,
         NoopLivenessSource,
-        DiscardingInventoryRequester,
         shutdown,
     )
     .await?;
@@ -330,19 +309,17 @@ where
     write_snapshot(&mut actor, &mut snapshots, snapshot_path, clock.now())
 }
 
-async fn run_until_shutdown_with_liveness<C, L, R, F>(
+async fn run_until_shutdown_with_liveness<C, L, F>(
     mut actor: Actor,
     mut receiver: Receiver<Command>,
     clock: &C,
     snapshot_path: &Path,
     liveness: L,
-    _inventory: R,
     shutdown: F,
 ) -> Result<Actor, ServiceError>
 where
     C: Clock,
     L: LivenessSource,
-    R: InventoryRequester,
     F: Future<Output = ()>,
 {
     let mut schedule = ReconciliationSchedule::new();
@@ -351,7 +328,6 @@ where
     reconcile_due(
         &mut actor,
         liveness.clone(),
-        &DiscardingInventoryRequester,
         schedule.due(initial.monotonic_seconds),
         initial,
     )
@@ -386,7 +362,7 @@ where
             _ = tick.tick() => {
                 let now = clock.now();
                 let due = schedule.due(now.monotonic_seconds);
-        reconcile_due(&mut actor, liveness.clone(), &DiscardingInventoryRequester, due, now).await?;
+                reconcile_due(&mut actor, liveness.clone(), due, now).await?;
                 write_snapshot(&mut actor, &mut snapshots, snapshot_path, now)?;
             },
         }
@@ -394,16 +370,14 @@ where
     Ok(actor)
 }
 
-pub async fn reconcile_due<L, R>(
+pub async fn reconcile_due<L>(
     actor: &mut Actor,
     liveness: L,
-    _inventory: &R,
     due: ReconciliationRequest,
     now: Timestamp,
 ) -> Result<(), ServiceError>
 where
     L: LivenessSource,
-    R: InventoryRequester,
 {
     if due.liveness {
         reconcile_liveness(actor, liveness, now).await?;
@@ -481,7 +455,6 @@ where
         &clock,
         &config.snapshot_path,
         liveness,
-        DiscardingInventoryRequester,
         shutdown,
     )
     .await;

@@ -4,8 +4,6 @@ use uuid::Uuid;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Schedule {
-    pub inventory_seconds: u64,
-    pub semantic_degradation_seconds: u64,
     pub liveness_seconds: u64,
     pub removal_seconds: u64,
 }
@@ -33,8 +31,6 @@ impl Config {
             runtime_dir,
             data_path: data_root.join("opencode/session-reconciler.db"),
             schedule: Schedule {
-                inventory_seconds: 2,
-                semantic_degradation_seconds: 5,
                 liveness_seconds: 1,
                 removal_seconds: 30,
             },
@@ -56,8 +52,6 @@ impl Config {
             runtime_dir,
             data_path,
             schedule: Schedule {
-                inventory_seconds: 2,
-                semantic_degradation_seconds: 5,
                 liveness_seconds: 1,
                 removal_seconds: 30,
             },

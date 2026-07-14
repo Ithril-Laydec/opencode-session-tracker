@@ -224,10 +224,6 @@ fn hello(sequence: u64) -> String {
     publisher("hello", sequence, "{}")
 }
 
-fn inventory(sequence: u64, payload: &str) -> String {
-    publisher("inventory", sequence, payload)
-}
-
 fn hello_with_cwd(cwd: &str) -> String {
     format!(
         "{}\n",
@@ -271,28 +267,6 @@ fn publisher_socket_accepts_hello_and_deduplicates_its_sequence() {
     assert_eq!(accepted.data, serde_json::json!({"deduplicated": false}));
     assert!(duplicate.ok);
     assert_eq!(duplicate.data, serde_json::json!({"deduplicated": true}));
-}
-
-#[test]
-fn publisher_socket_rejects_inventory_without_the_complete_semantic_dto() {
-    let temp_socket = TempSocket::new();
-    let config = IpcConfig::for_runtime(temp_socket.runtime_dir());
-    let socket_path = SocketPath::from_runtime(temp_socket.runtime_dir());
-    let server = IpcServer::bind(config).unwrap();
-    let server_thread = thread::spawn(move || {
-        let mut publishers = PublisherGate::default();
-        server.serve_publisher(&mut publishers).unwrap();
-        server.serve_publisher(&mut publishers).unwrap();
-    });
-
-    let accepted = transact(socket_path.as_path(), &hello(1));
-    let rejected = transact(socket_path.as_path(), &inventory(2, r#"{"sessions":[]}"#));
-    server_thread.join().unwrap();
-
-    assert!(accepted.ok);
-    assert!(!rejected.ok);
-    assert_eq!(rejected.request_id, "550e8400-e29b-41d4-a716-446655440000");
-    assert_eq!(rejected.error.unwrap().code, "INVALID_MESSAGE");
 }
 
 #[test]
@@ -351,77 +325,6 @@ fn publisher_socket_uses_configured_deadlines_permissions_and_line_limit() {
 
     assert!(!rejected.ok);
     assert_eq!(rejected.error.unwrap().code, "MESSAGE_TOO_LARGE");
-}
-
-#[test]
-fn publisher_socket_rejects_inventory_and_accepts_only_raw_event_publishers() {
-    let temp_socket = TempSocket::new();
-    let config = IpcConfig::for_runtime(temp_socket.runtime_dir());
-    let socket_path = SocketPath::from_runtime(temp_socket.runtime_dir());
-    let server = IpcServer::bind(config).unwrap();
-    let server_thread = thread::spawn(move || {
-        let mut publishers = PublisherGate::default();
-        for _ in 0..4 {
-            server.serve_publisher(&mut publishers).unwrap();
-        }
-    });
-
-    let replies = [
-        transact(socket_path.as_path(), &hello(1)),
-        transact(
-            socket_path.as_path(),
-            &inventory(
-                2,
-                r#"{"sessions":[{"id":"ses-1","parent_id":null,"status":"idle","title":"title","project":"/project","cwd":"/project","branch":"main","cost":1.25}],"pending_permissions":[],"pending_questions":[]}"#,
-            ),
-        ),
-        transact(
-            socket_path.as_path(),
-            &publisher(
-                "event",
-                3,
-                r#"{"name":"session.status","session_id":"ses-1","payload":{"status":"idle"}}"#,
-            ),
-        ),
-        transact(
-            socket_path.as_path(),
-            &publisher("goodbye", 4, r#"{"disable_restore":true}"#),
-        ),
-    ];
-    server_thread.join().unwrap();
-
-    assert!(replies[0].ok);
-    assert!(!replies[1].ok);
-    assert!(replies[2].ok);
-    assert!(replies[3].ok);
-}
-
-#[test]
-fn publisher_socket_accepts_an_event_after_an_inventory_rejection() {
-    let temp_socket = TempSocket::new();
-    let config = IpcConfig::for_runtime(temp_socket.runtime_dir());
-    let socket_path = SocketPath::from_runtime(temp_socket.runtime_dir());
-    let server = IpcServer::bind(config).unwrap();
-    let server_thread = thread::spawn(move || {
-        let mut publishers = PublisherGate::default();
-        for _ in 0..3 {
-            server.serve_publisher(&mut publishers).unwrap();
-        }
-    });
-
-    assert!(transact(socket_path.as_path(), &hello(1)).ok);
-    assert!(!transact(socket_path.as_path(), &inventory(3, r#"{"sessions":[{"id":"ses-1","parent_id":null,"status":"idle"}],"pending_permissions":[],"pending_questions":[]}"#)).ok);
-    let stale = transact(
-        socket_path.as_path(),
-        &publisher(
-            "event",
-            2,
-            r#"{"name":"session.status","session_id":"ses-1","payload":{"status":"idle"}}"#,
-        ),
-    );
-    server_thread.join().unwrap();
-
-    assert!(stale.ok);
 }
 
 #[test]

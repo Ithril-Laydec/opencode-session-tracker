@@ -840,37 +840,6 @@ fn failed_event_commit_leaves_sequence_and_projection_retryable() {
 }
 
 #[test]
-fn event_source_rejects_old_inventory_without_replacing_event_semantics() {
-    let mut actor = activate_actor();
-    actor
-        .handle(
-            Command::Publisher(event(
-                2,
-                "session.status",
-                "ses-root",
-                json!({"status": "busy"}),
-            )),
-            time(2),
-        )
-        .unwrap();
-    assert!(matches!(
-        actor.handle(
-            Command::Publisher(publisher(
-                PublisherKind::Inventory,
-                3,
-                json!({"sessions": [{"id": "ses-root", "parent_id": null, "status": "idle"}], "pending_permissions": [], "pending_questions": []}),
-            )),
-            time(3),
-        ),
-        Err(session_reconciler::actor::ActorError::StaleSource)
-    ));
-    assert_eq!(
-        actor.projection(time(3)).unwrap().slots["3"].color,
-        Color::Busy
-    );
-}
-
-#[test]
 fn clean_goodbye_deactivates_event_source_immediately() {
     let mut actor = activate_actor();
     actor

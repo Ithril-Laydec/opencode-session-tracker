@@ -2122,7 +2122,7 @@ mod tests {
             )
         );
         let counts = store.test_connection().query_row(
-            "SELECT (SELECT COUNT(*) FROM import_marker WHERE name = ?1), (SELECT COUNT(*) FROM binding), (SELECT COUNT(*) FROM semantic_item)",
+            "SELECT (SELECT COUNT(*) FROM import_marker WHERE name = ?1), (SELECT COUNT(*) FROM binding), (SELECT COUNT(*) FROM materialized_session)",
             [LEGACY_IMPORT_MARKER], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?)),
         ).unwrap();
         assert_eq!(counts, (1, 0, 0));

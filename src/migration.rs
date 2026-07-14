@@ -1,6 +1,6 @@
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
 
-const VERSION: i64 = 2;
+const VERSION: i64 = 3;
 
 const V1_DDL: &str = "
 CREATE TABLE schema_migration(version INTEGER PRIMARY KEY, applied_unix_ms INTEGER NOT NULL);
@@ -57,6 +57,19 @@ CREATE TABLE IF NOT EXISTS event_source(publisher_id TEXT NOT NULL, publisher_ge
 ";
 
 pub fn migrate(connection: &mut Connection, applied_unix_ms: i64) -> rusqlite::Result<()> {
+    migrate_internal(connection, applied_unix_ms, false)
+}
+
+#[cfg(test)]
+fn migrate_with_failure(connection: &mut Connection, applied_unix_ms: i64) -> rusqlite::Result<()> {
+    migrate_internal(connection, applied_unix_ms, true)
+}
+
+fn migrate_internal(
+    connection: &mut Connection,
+    applied_unix_ms: i64,
+    fail_before_final_rename: bool,
+) -> rusqlite::Result<()> {
     connection.execute_batch(
         "PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL;",
     )?;
@@ -79,6 +92,11 @@ pub fn migrate(connection: &mut Connection, applied_unix_ms: i64) -> rusqlite::R
             "INSERT INTO schema_migration(version, applied_unix_ms) VALUES (2, ?1)",
             [applied_unix_ms],
         )?;
+        finalize_event_schema(&transaction, fail_before_final_rename)?;
+        transaction.execute(
+            "INSERT INTO schema_migration(version, applied_unix_ms) VALUES (3, ?1)",
+            [applied_unix_ms],
+        )?;
         return transaction.commit();
     }
 
@@ -96,25 +114,122 @@ pub fn migrate(connection: &mut Connection, applied_unix_ms: i64) -> rusqlite::R
                 "INSERT INTO schema_migration(version, applied_unix_ms) VALUES (2, ?1)",
                 [applied_unix_ms],
             )?;
+            finalize_event_schema(&transaction, fail_before_final_rename)?;
+            transaction.execute(
+                "INSERT INTO schema_migration(version, applied_unix_ms) VALUES (3, ?1)",
+                [applied_unix_ms],
+            )?;
             transaction.commit()
         }
-        Some(VERSION) => {
+        Some(2) => {
             let transaction =
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             transaction.execute_batch(IMPORT_SOURCE_DDL)?;
+            finalize_event_schema(&transaction, fail_before_final_rename)?;
+            transaction.execute(
+                "INSERT INTO schema_migration(version, applied_unix_ms) VALUES (3, ?1)",
+                [applied_unix_ms],
+            )?;
             transaction.commit()
         }
+        Some(VERSION) => Ok(()),
         _ => Err(rusqlite::Error::InvalidQuery),
     }
 }
 
+fn finalize_event_schema(
+    transaction: &Transaction<'_>,
+    fail_before_final_rename: bool,
+) -> rusqlite::Result<()> {
+    transaction.execute_batch(
+        "CREATE TEMP TABLE e5_obsolete_source AS
+           SELECT publisher_id, publisher_generation FROM publisher_source
+           WHERE NOT EXISTS (
+             SELECT 1 FROM event_source
+             WHERE event_source.publisher_id = publisher_source.publisher_id
+               AND event_source.publisher_generation = publisher_source.publisher_generation
+           );
+         CREATE TEMP TABLE e5_obsolete_session AS
+           SELECT DISTINCT binding.session_id
+           FROM binding JOIN e5_obsolete_source AS source
+             ON source.publisher_id = binding.publisher_id
+            AND source.publisher_generation = binding.publisher_generation;",
+    )?;
+    transaction.execute(
+        "DELETE FROM semantic_request
+         WHERE EXISTS (
+           SELECT 1 FROM e5_obsolete_source AS source
+           WHERE source.publisher_id = semantic_request.publisher_id
+             AND source.publisher_generation = semantic_request.publisher_generation
+         )",
+        [],
+    )?;
+    transaction.execute(
+        "DELETE FROM semantic_item
+         WHERE EXISTS (
+           SELECT 1 FROM e5_obsolete_source AS source
+           WHERE source.publisher_id = semantic_item.publisher_id
+             AND source.publisher_generation = semantic_item.publisher_generation
+         )",
+        [],
+    )?;
+    transaction.execute(
+        "UPDATE intent_session SET restore_eligible = 0
+         WHERE session_id IN (SELECT session_id FROM e5_obsolete_session)
+           AND NOT EXISTS (
+             SELECT 1 FROM binding
+             JOIN event_source ON event_source.publisher_id = binding.publisher_id
+                              AND event_source.publisher_generation = binding.publisher_generation
+             WHERE binding.session_id = intent_session.session_id
+               AND binding.state = 'active'
+           )",
+        [],
+    )?;
+    transaction.execute(
+        "DELETE FROM binding
+         WHERE EXISTS (
+           SELECT 1 FROM e5_obsolete_source AS source
+           WHERE source.publisher_id = binding.publisher_id
+             AND source.publisher_generation = binding.publisher_generation
+         )",
+        [],
+    )?;
+    transaction.execute(
+        "UPDATE publisher_source SET max_accepted_seq = 0
+         WHERE EXISTS (
+           SELECT 1 FROM e5_obsolete_source AS source
+           WHERE source.publisher_id = publisher_source.publisher_id
+             AND source.publisher_generation = publisher_source.publisher_generation
+         )",
+        [],
+    )?;
+    transaction.execute(
+        "UPDATE projection_meta SET revision = 0, material_hash = ''
+         WHERE id = 1 AND EXISTS (SELECT 1 FROM e5_obsolete_source)",
+        [],
+    )?;
+    if fail_before_final_rename {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    transaction.execute_batch(
+        "ALTER TABLE binding RENAME COLUMN inventory_seq TO event_seq;
+         ALTER TABLE semantic_item RENAME TO materialized_session;
+         ALTER TABLE materialized_session RENAME COLUMN inventory_seq TO event_seq;
+         DROP INDEX ix_semantic_parent;
+         CREATE INDEX ix_materialized_parent ON materialized_session(publisher_id,publisher_generation,parent_session_id);
+         DROP TABLE e5_obsolete_session;
+         DROP TABLE e5_obsolete_source;",
+    )?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{migrate, V1_DDL};
+    use super::{migrate, migrate_with_failure, V1_DDL};
     use rusqlite::{params, Connection};
 
     #[test]
-    fn migration_creates_the_v2_contract_once_with_required_constraints_and_indexes() {
+    fn migration_creates_the_final_contract_once_with_required_constraints_and_indexes() {
         let mut db = Connection::open_in_memory().unwrap();
 
         migrate(&mut db, 100).unwrap();
@@ -124,7 +239,7 @@ mod tests {
             db.query_row("SELECT COUNT(*) FROM schema_migration", [], |row| row
                 .get::<_, i64>(0))
                 .unwrap(),
-            2
+            3
         );
         for column in [
             "parent_session_id",
@@ -163,7 +278,7 @@ mod tests {
             .unwrap()
             .collect::<Result<Vec<_>, _>>()
             .unwrap();
-        for expected in "ix_binding_state ix_binding_workspace ix_intent_list ix_intent_priority ix_semantic_parent ux_active_kitty ux_active_opencode ux_active_session ux_active_x11".split_whitespace() {
+        for expected in "ix_binding_state ix_binding_workspace ix_intent_list ix_intent_priority ix_materialized_parent ux_active_kitty ux_active_opencode ux_active_session ux_active_x11".split_whitespace() {
             assert!(
                 indexes.contains(&expected.to_string()),
                 "missing {expected}"
@@ -190,7 +305,7 @@ mod tests {
                 .unwrap()
                 .collect::<Result<Vec<_>, _>>()
                 .unwrap(),
-            vec![1, 2]
+            vec![1, 2, 3]
         );
         assert_eq!(
             db.prepare(
@@ -215,16 +330,22 @@ mod tests {
     #[test]
     fn migration_upgrades_an_existing_v2_database_with_event_tables_idempotently() {
         let mut db = Connection::open_in_memory().unwrap();
-        migrate(&mut db, 10).unwrap();
+        db.execute_batch(V1_DDL).unwrap();
+        db.execute(
+            "INSERT INTO schema_migration(version, applied_unix_ms) VALUES (1, 1)",
+            [],
+        )
+        .unwrap();
+        db.execute_batch(super::V2_DDL).unwrap();
+        db.execute(
+            "INSERT INTO schema_migration(version, applied_unix_ms) VALUES (2, 2)",
+            [],
+        )
+        .unwrap();
         db.execute(
             "INSERT INTO intent_session(session_id, title, project, created_unix_ms, updated_unix_ms)
              VALUES ('historical', 'Historical', '/old', 1, 2)",
             [],
-        )
-        .unwrap();
-        db.execute_batch(
-            "DROP TABLE semantic_request;
-             DROP TABLE event_source;",
         )
         .unwrap();
         migrate(&mut db, 20).unwrap();
@@ -236,7 +357,7 @@ mod tests {
                 0
             ))
             .unwrap(),
-            2
+            3
         );
         assert_eq!(
             db.query_row(
@@ -263,6 +384,424 @@ mod tests {
             db.query_row("SELECT COUNT(*) FROM binding", [], |row| row
                 .get::<_, i64>(0))
                 .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn migration_creates_the_final_event_materialized_schema_without_legacy_inventory_columns() {
+        let mut db = Connection::open_in_memory().unwrap();
+
+        migrate(&mut db, 100).unwrap();
+
+        assert_eq!(
+            db.query_row("SELECT MAX(version) FROM schema_migration", [], |row| row
+                .get::<_, i64>(
+                0
+            ))
+            .unwrap(),
+            3
+        );
+        for (table, expected) in [
+            ("materialized_session", true),
+            ("semantic_item", false),
+            ("event_source", true),
+        ] {
+            let exists: bool = db
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+                    [table],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(exists, expected, "unexpected table state for {table}");
+        }
+        for (table, column) in [
+            ("binding", "event_seq"),
+            ("materialized_session", "event_seq"),
+        ] {
+            assert!(db
+                .prepare("SELECT 1 FROM pragma_table_info(?1) WHERE name=?2")
+                .unwrap()
+                .exists([table, column])
+                .unwrap());
+        }
+        for (table, column) in [
+            ("binding", "inventory_seq"),
+            ("materialized_session", "inventory_seq"),
+        ] {
+            assert!(!db
+                .prepare("SELECT 1 FROM pragma_table_info(?1) WHERE name=?2")
+                .unwrap()
+                .exists([table, column])
+                .unwrap());
+        }
+    }
+
+    #[test]
+    fn migration_discards_pre_event_materialization_but_preserves_event_rows_and_intent() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch(V1_DDL).unwrap();
+        db.execute(
+            "INSERT INTO schema_migration(version, applied_unix_ms) VALUES (1, 10)",
+            [],
+        )
+        .unwrap();
+        db.execute_batch(super::V2_DDL).unwrap();
+        db.execute(
+            "INSERT INTO schema_migration(version, applied_unix_ms) VALUES (2, 20)",
+            [],
+        )
+        .unwrap();
+        db.execute_batch(
+            "INSERT INTO publisher_source(publisher_id,publisher_generation,max_accepted_seq)
+                 VALUES ('legacy','g',7),('event','g',8);
+             INSERT INTO intent_session(session_id,title,project,created_unix_ms,updated_unix_ms)
+                 VALUES ('legacy-session','Legacy','/legacy',1,2),('event-session','Event','/event',1,2);
+             INSERT INTO semantic_item(publisher_id,publisher_generation,session_id,status,pending_permission,pending_question,inventory_seq)
+                 VALUES ('legacy','g','legacy-session','busy',0,0,7),('event','g','event-session','idle',0,0,8);
+             INSERT INTO event_source(publisher_id,publisher_generation) VALUES ('event','g');",
+        )
+        .unwrap();
+
+        migrate(&mut db, 30).unwrap();
+
+        assert_eq!(
+            db.query_row("SELECT COUNT(*) FROM materialized_session", [], |row| row
+                .get::<_, i64>(
+                0
+            ))
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT session_id,status,event_seq FROM materialized_session",
+                [],
+                |row| Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?
+                )),
+            )
+            .unwrap(),
+            ("event-session".into(), "idle".into(), 8)
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT title,project,restore_eligible FROM intent_session WHERE session_id='legacy-session'",
+                [],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, i64>(2)?)),
+            )
+            .unwrap(),
+            ("Legacy".into(), "/legacy".into(), 0)
+        );
+    }
+
+    #[test]
+    fn migration_failure_rolls_back_legacy_cleanup_and_version() {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch(V1_DDL).unwrap();
+        db.execute(
+            "INSERT INTO schema_migration(version, applied_unix_ms) VALUES (1, 10)",
+            [],
+        )
+        .unwrap();
+        db.execute_batch(super::V2_DDL).unwrap();
+        db.execute(
+            "INSERT INTO schema_migration(version, applied_unix_ms) VALUES (2, 20)",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO publisher_source(publisher_id,publisher_generation,max_accepted_seq) VALUES ('legacy','g',7)",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO intent_session(session_id,created_unix_ms,updated_unix_ms) VALUES ('legacy-session',1,2)",
+            [],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO semantic_item(publisher_id,publisher_generation,session_id,status,pending_permission,pending_question,inventory_seq) VALUES ('legacy','g','legacy-session','busy',0,0,7)",
+            [],
+        )
+        .unwrap();
+
+        assert!(migrate_with_failure(&mut db, 30).is_err());
+        assert_eq!(
+            db.query_row("SELECT MAX(version) FROM schema_migration", [], |row| row
+                .get::<_, i64>(
+                0
+            ))
+            .unwrap(),
+            2
+        );
+        assert_eq!(
+            db.query_row("SELECT COUNT(*) FROM semantic_item", [], |row| row
+                .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        migrate(&mut db, 40).unwrap();
+        assert_eq!(
+            db.query_row("SELECT MAX(version) FROM schema_migration", [], |row| row
+                .get::<_, i64>(
+                0
+            ))
+            .unwrap(),
+            3
+        );
+    }
+
+    fn v2_database_with_mixed_sources() -> Connection {
+        let db = Connection::open_in_memory().unwrap();
+        seed_v2_mixed_sources(&db);
+        db
+    }
+
+    fn seed_v2_mixed_sources(db: &Connection) {
+        db.execute_batch(V1_DDL).unwrap();
+        db.execute(
+            "INSERT INTO schema_migration(version, applied_unix_ms) VALUES (1, 10)",
+            [],
+        )
+        .unwrap();
+        db.execute_batch(super::V2_DDL).unwrap();
+        db.execute(
+            "INSERT INTO schema_migration(version, applied_unix_ms) VALUES (2, 20)",
+            [],
+        )
+        .unwrap();
+        db.execute_batch(
+            "INSERT INTO publisher_source VALUES ('legacy','generation',77),('event','generation',88);
+             INSERT INTO intent_session(session_id,status,priority,profile,cwd,title,project,branch,cost,preferred_restore_workspace,preferred_restore_monitor,restore_eligible,created_unix_ms,updated_unix_ms)
+                 VALUES ('legacy-session','open',4,'personal','/legacy','Legacy','/legacy','old',2.5,7,'DP-1',1,1,2),
+                        ('event-session','open',5,'personal','/event','Event','/event','main',3.5,3,'DP-2',1,1,2);
+             INSERT INTO opencode_incarnation VALUES ('boot',10,100,'opencode'),('boot',11,101,'opencode');
+             INSERT INTO kitty_incarnation VALUES ('boot',20,200,'kitty'),('boot',21,201,'kitty');
+             INSERT INTO binding(binding_id,session_id,op_boot_id,op_pid,op_starttime_ticks,kitty_boot_id,kitty_pid,kitty_starttime_ticks,publisher_id,publisher_generation,association_generation,state,restore_eligible,inventory_seq,x11_window,i3_mark,workspace,monitor)
+                 VALUES (1,'legacy-session','boot',10,100,'boot',20,200,'legacy','generation',1,'active',1,77,900,'oc_legacy',7,'DP-1'),
+                        (2,'event-session','boot',11,101,'boot',21,201,'event','generation',2,'active',1,88,901,'oc_event',3,'DP-2');
+             INSERT INTO semantic_item(publisher_id,publisher_generation,session_id,status,pending_permission,pending_question,inventory_seq)
+                 VALUES ('legacy','generation','legacy-session','busy',1,0,77),('event','generation','event-session','idle',0,1,88);
+             INSERT INTO semantic_request VALUES ('legacy','generation','legacy-session','permission','old-request',77),('event','generation','event-session','question','event-request',88);
+             INSERT INTO event_source VALUES ('event','generation');
+             INSERT INTO projection_meta VALUES (1,42,'stale-material-hash');",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn migration_neutralizes_obsolete_source_authority_but_preserves_event_source_and_intent() {
+        let mut db = v2_database_with_mixed_sources();
+        migrate(&mut db, 30).unwrap();
+
+        assert_eq!(
+            db.query_row(
+                "SELECT COUNT(*) FROM binding WHERE publisher_id='legacy'",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT max_accepted_seq FROM publisher_source WHERE publisher_id='legacy'",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT COUNT(*) FROM materialized_session WHERE publisher_id='legacy'",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT COUNT(*) FROM semantic_request WHERE publisher_id='legacy'",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            db.query_row("SELECT title,project,branch,cost,preferred_restore_workspace,preferred_restore_monitor,restore_eligible FROM intent_session WHERE session_id='legacy-session'", [], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, f64>(3)?, row.get::<_, Option<i64>>(4)?, row.get::<_, Option<String>>(5)?, row.get::<_, i64>(6)?))).unwrap(),
+            ("Legacy".into(), "/legacy".into(), "old".into(), 2.5, Some(7), Some("DP-1".into()), 0)
+        );
+        assert_eq!(
+            db.query_row("SELECT event_seq,x11_window,i3_mark,workspace,monitor,restore_eligible FROM binding WHERE publisher_id='event'", [], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, String>(2)?, row.get::<_, i64>(3)?, row.get::<_, String>(4)?, row.get::<_, i64>(5)?))).unwrap(),
+            (88, 901, "oc_event".into(), 3, "DP-2".into(), 1)
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT status,event_seq FROM materialized_session WHERE publisher_id='event'",
+                [],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            )
+            .unwrap(),
+            ("idle".into(), 88)
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT max_accepted_seq FROM publisher_source WHERE publisher_id='event'",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            88
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT COUNT(*) FROM semantic_request WHERE publisher_id='event'",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT revision,material_hash FROM projection_meta WHERE id=1",
+                [],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            )
+            .unwrap(),
+            (0, "".into())
+        );
+        assert_eq!(
+            db.prepare("PRAGMA foreign_key_check")
+                .unwrap()
+                .query_map([], |_| Ok(()))
+                .unwrap()
+                .count(),
+            0
+        );
+    }
+
+    #[test]
+    fn restored_actor_cannot_reload_pre_event_bindings_or_project_stale_slots() {
+        let path = std::env::temp_dir().join(format!(
+            "session-reconciler-e5-restore-{}-{}.db",
+            std::process::id(),
+            1
+        ));
+        let mut db = Connection::open(&path).unwrap();
+        seed_v2_mixed_sources(&db);
+        migrate(&mut db, 30).unwrap();
+        drop(db);
+
+        let store = crate::store::Store::open(&path, 40).unwrap();
+        let mut actor = crate::actor::Actor::restore(store, "generation-after-migration").unwrap();
+        assert!(actor
+            .liveness_candidates()
+            .iter()
+            .all(|binding| binding.session_id != "legacy-session"));
+        assert!(actor.restore_candidates().unwrap().is_empty());
+        assert!(actor
+            .projection(crate::actor::Timestamp {
+                monotonic_seconds: 0,
+                unix_ms: 40,
+            })
+            .unwrap()
+            .slots
+            .is_empty());
+
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn migration_failure_rolls_back_source_neutralization_and_retry_is_idempotent() {
+        let mut db = v2_database_with_mixed_sources();
+        assert!(migrate_with_failure(&mut db, 30).is_err());
+        assert_eq!(
+            db.query_row("SELECT MAX(version) FROM schema_migration", [], |row| row
+                .get::<_, i64>(
+                0
+            ))
+            .unwrap(),
+            2
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT COUNT(*) FROM binding WHERE publisher_id='legacy'",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT max_accepted_seq FROM publisher_source WHERE publisher_id='legacy'",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            77
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT COUNT(*) FROM semantic_item WHERE publisher_id='legacy'",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT COUNT(*) FROM semantic_request WHERE publisher_id='legacy'",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT restore_eligible FROM intent_session WHERE session_id='legacy-session'",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT revision,material_hash FROM projection_meta WHERE id=1",
+                [],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            )
+            .unwrap(),
+            (42, "stale-material-hash".into())
+        );
+        migrate(&mut db, 40).unwrap();
+        migrate(&mut db, 50).unwrap();
+        assert_eq!(
+            db.query_row("SELECT MAX(version) FROM schema_migration", [], |row| row
+                .get::<_, i64>(
+                0
+            ))
+            .unwrap(),
+            3
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT COUNT(*) FROM binding WHERE publisher_id='legacy'",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
             0
         );
     }

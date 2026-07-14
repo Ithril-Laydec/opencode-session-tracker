@@ -318,14 +318,14 @@ fn seed_paging_database(path: &Path) {
                 session_id, op_boot_id, op_pid, op_starttime_ticks,
                 kitty_boot_id, kitty_pid, kitty_starttime_ticks,
                 publisher_id, publisher_generation, association_generation,
-                state, restore_eligible, inventory_seq, workspace
+                state, restore_eligible, event_seq, workspace
              ) VALUES (
                 'ses-0000', 'boot', 10, 100, 'boot', 20, 200,
                 'publisher', 'generation', 1, 'active', 1, 1, 13
              );
-             INSERT INTO semantic_item(
+             INSERT INTO materialized_session(
                 publisher_id, publisher_generation, session_id, parent_session_id, status,
-                pending_permission, pending_question, inventory_seq
+                pending_permission, pending_question, event_seq
              ) VALUES ('publisher', 'generation', 'ses-0000', NULL, 'idle', 0, 0, 1);
              INSERT INTO opencode_incarnation VALUES ('restore-boot', 30, 300, 'opencode');
              INSERT INTO kitty_incarnation VALUES ('restore-boot', 40, 400, 'kitty');
@@ -334,7 +334,7 @@ fn seed_paging_database(path: &Path) {
                 session_id, op_boot_id, op_pid, op_starttime_ticks,
                 kitty_boot_id, kitty_pid, kitty_starttime_ticks,
                 publisher_id, publisher_generation, association_generation,
-                state, restore_eligible, inventory_seq
+                state, restore_eligible, event_seq
              ) VALUES (
                 'ses-restore', 'restore-boot', 30, 300, 'restore-boot', 40, 400,
                 'restore-publisher', 'restore-generation', 2, 'dead', 1, 0
@@ -728,7 +728,7 @@ fn seed_large_collection(path: &Path, collection: LargeCollection) {
                         session_id, op_boot_id, op_pid, op_starttime_ticks,
                         kitty_boot_id, kitty_pid, kitty_starttime_ticks,
                         publisher_id, publisher_generation, association_generation,
-                        state, restore_eligible, inventory_seq
+                        state, restore_eligible, event_seq
                      ) VALUES (
                         ?1, 'large-boot', ?2, ?2, 'large-boot', ?3, ?2,
                         'large-publisher', 'large-generation', ?2, ?4, ?5, 1
@@ -739,9 +739,9 @@ fn seed_large_collection(path: &Path, collection: LargeCollection) {
             if matches!(collection, LargeCollection::ListPriority) {
                 transaction
                     .execute(
-                        "INSERT INTO semantic_item(
+                        "INSERT INTO materialized_session(
                             publisher_id, publisher_generation, session_id, parent_session_id, status,
-                            pending_permission, pending_question, inventory_seq
+                            pending_permission, pending_question, event_seq
                          ) VALUES ('large-publisher', 'large-generation', ?1, NULL, 'idle', 0, 0, 1)",
                         [&session_id],
                     )
