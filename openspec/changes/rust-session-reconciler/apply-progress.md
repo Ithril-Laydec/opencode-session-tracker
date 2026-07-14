@@ -1634,3 +1634,56 @@ artifacts, or a live daemon.
 
 - [ ] **C5:** Parent `priority-manager.ts` paged consumer only. C6–C7, Manual
   Cutover, and Rollback remain untouched.
+
+## C1–C4 Publisher Handoff Race Correction
+
+**Status:** C1–C4 remain complete. This corrective evidence fixes a reproduced
+pre-existing managed-daemon handoff race without changing completed task status,
+starting C5, modifying parent-dotfiles, staging installed artifacts, or taking a
+live action.
+
+### Scope Delivered
+
+- The publisher bridge now blocks only its dedicated bridge thread until the
+  actor finishes each message, then ACKs the actor result rather than queue
+  admission. A full queue still returns `QUEUE_FULL` immediately.
+- Expected `StaleSource` publisher ordering is translated to the structured
+  `STALE_SOURCE` reply and remains nonfatal in both managed and direct service
+  loops. Invalid and other unexpected actor failures still return fatal
+  `ServiceError::Actor` values.
+- The RPC-dispatch integration sends Hello followed immediately by Inventory.
+  It proves the early inventory receives `STALE_SOURCE`, `status` remains
+  queryable, polls actor-visible `session_detail` until validation completes,
+  and then proves a later inventory succeeds before exercising every RPC DTO.
+- Blocking Unix test transactions run through `spawn_blocking`; no fixed
+  validation sleep remains in `rpc_dispatch`, and shutdown assertions report a
+  daemon result instead of masking it behind an unwrap.
+
+### Files
+
+| File | Action | Purpose |
+|---|---|---|
+| `src/actor.rs` | Modified | Adds an actor-result handoff for publisher bridge replies. |
+| `src/service.rs` | Modified | Waits for actor processing before publisher ACK and keeps expected stale ordering nonfatal. |
+| `tests/rpc_dispatch.rs` | Modified | Adds immediate Hello/Inventory recovery coverage with async-safe socket transactions and actor-visible readiness. |
+| `tests/service.rs` | Modified | Covers direct stale-source survival, fatal invalid actor errors, and nonblocking managed-daemon test transactions. |
+| `tasks.md`, `apply-progress.md` | Modified | Records correction evidence without altering C1–C4 completion. |
+
+### TDD Cycle Evidence
+
+| Corrective scope | Test File | Layer | Safety Net | RED | GREEN | TRIANGULATE | REFACTOR |
+|---|---|---|---|---|---|---|---|
+| Publisher actor-confirmed handoff | `tests/rpc_dispatch.rs` | Hermetic managed-daemon Unix-socket integration | ✅ Pre-change `rpc_dispatch`: 1/1; `service`: 16/16 | ✅ Immediate Hello → Inventory failed at `assert!(!early_inventory.ok)`: the bridge ACKed queue admission. | ✅ `rpc_dispatch`: 1/1; `service`: 18/18. | ✅ Early stale reply, status after stale, actor-visible `session_detail` polling, later accepted inventory, direct stale loop survival, and fatal invalid-actor preservation. | ✅ Moved blocking transactions to `spawn_blocking`, removed the fixed validation sleep, then ran `cargo fmt` with targeted suites still green. |
+
+### Verification
+
+- Targeted stress: `cargo test --locked --test rpc_dispatch --quiet` passed **16/16 serial** and **16/16 parallel** invocations (eight workers).
+- Targeted GREEN: `cargo test --locked --test rpc_dispatch` — **1 passed**; `cargo test --locked --test service` — **18 passed**.
+- Full Rust: `cargo metadata --locked --no-deps --format-version 1`, `cargo check --locked`, `cargo fmt --check`, and `cargo clippy --locked -- -D warnings` passed; `cargo test --locked --no-fail-fast` — **124 passed**, 0 failed.
+- Full Bun: `bun test` — **148 passed**, 0 failed; `bun run typecheck`, `bun run test:contract`, `bun run pack:check`, and `bun pm pack --dry-run --ignore-scripts` passed (17 package files).
+- No installed daemon, systemd action, OpenCode process, parent artifact, user database, or live socket was used; every socket/database path was test-local.
+
+### Commit Boundary
+
+1. The nested Rust handoff implementation and its hermetic regression tests are one local review batch below the 800-line limit.
+2. The OpenSpec correction evidence is a separate local documentation batch. C1–C4 remain checked and C5–C7 remain untouched.
