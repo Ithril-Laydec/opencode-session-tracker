@@ -19,7 +19,9 @@ use tokio::{
 };
 
 use crate::{
-    actor::{Actor, ActorError, Command, InventoryRequest, RuntimeMetrics, Timestamp},
+    actor::{
+        Actor, ActorError, Command, InventoryRequest, PublisherHandling, RuntimeMetrics, Timestamp,
+    },
     collectors::{
         proc::{AdapterError, LinuxProc},
         CollectorOutcome, CommandRunner, LivenessCollector,
@@ -455,8 +457,20 @@ where
             command = receiver.recv() => match command {
                 Some(command) => {
                     let now = clock.now();
-                    actor.handle(command, now).map_err(ServiceError::Actor)?;
-                    inventory.synchronize(actor.inventory_requests());
+                    if let Command::PublisherAwait { message, reply } = command {
+                        let outcome = match actor.handle_publisher_for_response(message, now) {
+                            Ok(outcome) => outcome,
+                            Err(error) => return Err(ServiceError::Actor(error)),
+                        };
+                        inventory.synchronize(actor.inventory_requests());
+                        let _ = reply.send(outcome);
+                    } else {
+                        match actor.handle(command, now) {
+                            Ok(()) | Err(ActorError::StaleSource) => {}
+                            Err(error) => return Err(ServiceError::Actor(error)),
+                        }
+                        inventory.synchronize(actor.inventory_requests());
+                    }
                     write_snapshot(&mut actor, &mut snapshots, snapshot_path, now)?;
                 }
                 None => break,
@@ -627,21 +641,7 @@ fn spawn_publisher_bridge(
         while running.load(Ordering::Acquire) {
             match ipc.serve_message_with_requests(
                 &mut publishers,
-                |message| {
-                    let request_id = message.request_id.clone();
-                    let inventory_requested = inventory.inventory_requested_for(&message);
-                    match sender.submit_publisher(Command::Publisher(message)) {
-                        QueueResult::Accepted => ReplyEnvelope::accepted(
-                            request_id,
-                            json!({"inventory_requested": inventory_requested}),
-                        ),
-                        QueueResult::Dropped | QueueResult::QueueFull => ReplyEnvelope::rejected(
-                            request_id,
-                            "QUEUE_FULL",
-                            "publisher command queue is full",
-                        ),
-                    }
-                },
+                |message| dispatch_publisher(&sender, &mut inventory, message),
                 |request| dispatch_rpc(&sender, request),
             ) {
                 Ok(()) => {
@@ -655,6 +655,41 @@ fn spawn_publisher_bridge(
         }
         Ok(ipc)
     })
+}
+
+fn dispatch_publisher(
+    sender: &CommandSender,
+    inventory: &mut ManagedInventoryBridge,
+    message: crate::ipc::PublisherEnvelope,
+) -> ReplyEnvelope {
+    let request_id = message.request_id.clone();
+    let (reply_sender, reply_receiver) = std_mpsc::channel();
+    match sender.submit_publisher(Command::PublisherAwait {
+        message: message.clone(),
+        reply: reply_sender,
+    }) {
+        QueueResult::Accepted => match reply_receiver.recv_timeout(RPC_RESPONSE_DEADLINE) {
+            Ok(PublisherHandling::Accepted) => ReplyEnvelope::accepted(
+                request_id,
+                json!({"inventory_requested": inventory.inventory_requested_for(&message)}),
+            ),
+            Ok(PublisherHandling::StaleSource) => ReplyEnvelope::rejected(
+                request_id,
+                "STALE_SOURCE",
+                "publisher source is not active",
+            ),
+            Err(std_mpsc::RecvTimeoutError::Timeout | std_mpsc::RecvTimeoutError::Disconnected) => {
+                ReplyEnvelope::rejected(
+                    request_id,
+                    "DAEMON_UNAVAILABLE",
+                    "reconciler daemon did not complete the publisher message",
+                )
+            }
+        },
+        QueueResult::Dropped | QueueResult::QueueFull => {
+            ReplyEnvelope::rejected(request_id, "QUEUE_FULL", "publisher command queue is full")
+        }
+    }
 }
 
 fn dispatch_rpc(sender: &CommandSender, request: RpcRequest) -> ReplyEnvelope {

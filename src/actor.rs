@@ -79,6 +79,10 @@ impl RuntimeMetrics {
 
 pub enum Command {
     Publisher(PublisherEnvelope),
+    PublisherAwait {
+        message: PublisherEnvelope,
+        reply: Sender<PublisherHandling>,
+    },
     Liveness {
         binding: BindingId,
         outcome: CollectorOutcome<Location>,
@@ -90,6 +94,12 @@ pub enum Command {
         operation: RpcOperation,
         reply: Sender<ReplyEnvelope>,
     },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PublisherHandling {
+    Accepted,
+    StaleSource,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -189,6 +199,11 @@ impl Actor {
     pub fn handle(&mut self, command: Command, now: Timestamp) -> Result<(), ActorError> {
         match command {
             Command::Publisher(message) => self.handle_publisher(message, now),
+            Command::PublisherAwait { message, reply } => {
+                let outcome = self.handle_publisher_for_response(message, now)?;
+                let _ = reply.send(outcome);
+                Ok(())
+            }
             Command::Liveness { binding, outcome } => {
                 if let Some(index) = self
                     .pending
@@ -554,6 +569,18 @@ impl Actor {
 
     pub fn inventory_requests(&self) -> &[InventoryRequest] {
         &self.inventory_due
+    }
+
+    pub fn handle_publisher_for_response(
+        &mut self,
+        message: PublisherEnvelope,
+        now: Timestamp,
+    ) -> Result<PublisherHandling, ActorError> {
+        match self.handle_publisher(message, now) {
+            Ok(()) => Ok(PublisherHandling::Accepted),
+            Err(ActorError::StaleSource) => Ok(PublisherHandling::StaleSource),
+            Err(error) => Err(error),
+        }
     }
 
     fn handle_publisher(

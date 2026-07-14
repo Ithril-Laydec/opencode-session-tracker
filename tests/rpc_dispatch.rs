@@ -114,7 +114,7 @@ async fn wait_for_socket(socket: &Path) {
     .unwrap();
 }
 
-fn transact(socket: &Path, value: serde_json::Value) -> ReplyEnvelope {
+fn transact_blocking(socket: &Path, value: serde_json::Value) -> ReplyEnvelope {
     let mut stream = UnixStream::connect(socket).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(3)))
@@ -126,6 +126,13 @@ fn transact(socket: &Path, value: serde_json::Value) -> ReplyEnvelope {
     let mut reply = String::new();
     stream.read_to_string(&mut reply).unwrap();
     serde_json::from_str(&reply).unwrap()
+}
+
+async fn transact(socket: &Path, value: serde_json::Value) -> ReplyEnvelope {
+    let socket = socket.to_path_buf();
+    tokio::task::spawn_blocking(move || transact_blocking(&socket, value))
+        .await
+        .expect("socket transaction task must not panic")
 }
 
 fn publisher(kind: PublisherKind, sequence: u64, payload: serde_json::Value) -> PublisherEnvelope {
@@ -155,7 +162,7 @@ fn publisher(kind: PublisherKind, sequence: u64, payload: serde_json::Value) -> 
     }
 }
 
-fn rpc(socket: &Path, operation: &str, args: serde_json::Value) -> ReplyEnvelope {
+async fn rpc(socket: &Path, operation: &str, args: serde_json::Value) -> ReplyEnvelope {
     transact(
         socket,
         serde_json::json!({
@@ -166,6 +173,26 @@ fn rpc(socket: &Path, operation: &str, args: serde_json::Value) -> ReplyEnvelope
             "args": args,
         }),
     )
+    .await
+}
+
+async fn wait_for_session_detail(socket: &Path) -> ReplyEnvelope {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let detail = rpc(
+                socket,
+                "session_detail",
+                serde_json::json!({"session_id": "ses-root"}),
+            )
+            .await;
+            if detail.ok {
+                return detail;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("actor must validate the hello association")
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -187,9 +214,9 @@ async fn managed_daemon_dispatches_every_rpc_dto_through_the_actor_and_socket() 
     let hello = transact(
         &socket,
         serde_json::to_value(publisher(PublisherKind::Hello, 1, serde_json::json!({}))).unwrap(),
-    );
-    tokio::time::sleep(Duration::from_millis(1_100)).await;
-    let inventory = transact(
+    )
+    .await;
+    let early_inventory = transact(
         &socket,
         serde_json::to_value(publisher(
             PublisherKind::Inventory,
@@ -201,13 +228,37 @@ async fn managed_daemon_dispatches_every_rpc_dto_through_the_actor_and_socket() 
             }),
         ))
         .unwrap(),
+    )
+    .await;
+    assert!(!early_inventory.ok);
+    assert_eq!(
+        early_inventory
+            .error
+            .as_ref()
+            .map(|error| error.code.as_str()),
+        Some("STALE_SOURCE")
     );
-    tokio::time::sleep(Duration::from_millis(25)).await;
+    let status_after_stale = rpc(&socket, "status", serde_json::json!({})).await;
+    let detail_after_validation = wait_for_session_detail(&socket).await;
+    let inventory = transact(
+        &socket,
+        serde_json::to_value(publisher(
+            PublisherKind::Inventory,
+            3,
+            serde_json::json!({
+                "sessions": [{"id": "ses-root", "parent_id": null, "status": "idle", "title": "Root", "project": "/project", "cwd": "/project"}],
+                "pending_permissions": [],
+                "pending_questions": [],
+            }),
+        ))
+        .unwrap(),
+    )
+    .await;
 
     let replies = vec![
         (
             "list",
-            rpc(&socket, "list", serde_json::json!({"project": "/project"})),
+            rpc(&socket, "list", serde_json::json!({"project": "/project"})).await,
         ),
         (
             "match_prefix",
@@ -215,7 +266,8 @@ async fn managed_daemon_dispatches_every_rpc_dto_through_the_actor_and_socket() 
                 &socket,
                 "match_prefix",
                 serde_json::json!({"prefix": "ses-root"}),
-            ),
+            )
+            .await,
         ),
         (
             "session_detail",
@@ -223,7 +275,8 @@ async fn managed_daemon_dispatches_every_rpc_dto_through_the_actor_and_socket() 
                 &socket,
                 "session_detail",
                 serde_json::json!({"session_id": "ses-root"}),
-            ),
+            )
+            .await,
         ),
         (
             "set_status",
@@ -231,7 +284,8 @@ async fn managed_daemon_dispatches_every_rpc_dto_through_the_actor_and_socket() 
                 &socket,
                 "set_status",
                 serde_json::json!({"session_id": "ses-root", "status": "reopen"}),
-            ),
+            )
+            .await,
         ),
         (
             "list_priority",
@@ -239,7 +293,8 @@ async fn managed_daemon_dispatches_every_rpc_dto_through_the_actor_and_socket() 
                 &socket,
                 "list_priority",
                 serde_json::json!({"project": null, "cwd": null}),
-            ),
+            )
+            .await,
         ),
         (
             "set_priority",
@@ -247,7 +302,8 @@ async fn managed_daemon_dispatches_every_rpc_dto_through_the_actor_and_socket() 
                 &socket,
                 "set_priority",
                 serde_json::json!({"session_id": "ses-root", "priority": 5}),
-            ),
+            )
+            .await,
         ),
         (
             "swap_priority",
@@ -255,7 +311,8 @@ async fn managed_daemon_dispatches_every_rpc_dto_through_the_actor_and_socket() 
                 &socket,
                 "swap_priority",
                 serde_json::json!({"first": {"session_id": "ses-root", "expected_priority": 5}, "second": {"session_id": "ses-restore", "expected_priority": 1}}),
-            ),
+            )
+            .await,
         ),
         (
             "prepare_launch",
@@ -263,7 +320,8 @@ async fn managed_daemon_dispatches_every_rpc_dto_through_the_actor_and_socket() 
                 &socket,
                 "prepare_launch",
                 serde_json::json!({"session_id": "ses-root", "cwd": "/prepared"}),
-            ),
+            )
+            .await,
         ),
         (
             "continue_for_cwd",
@@ -271,11 +329,12 @@ async fn managed_daemon_dispatches_every_rpc_dto_through_the_actor_and_socket() 
                 &socket,
                 "continue_for_cwd",
                 serde_json::json!({"cwd": "/prepared"}),
-            ),
+            )
+            .await,
         ),
         (
             "restore_candidates",
-            rpc(&socket, "restore_candidates", serde_json::json!({})),
+            rpc(&socket, "restore_candidates", serde_json::json!({})).await,
         ),
         (
             "jump_candidate",
@@ -283,19 +342,25 @@ async fn managed_daemon_dispatches_every_rpc_dto_through_the_actor_and_socket() 
                 &socket,
                 "jump_candidate",
                 serde_json::json!({"focused_mark": null}),
-            ),
+            )
+            .await,
         ),
         (
             "active_kitty_targets",
-            rpc(&socket, "active_kitty_targets", serde_json::json!({})),
+            rpc(&socket, "active_kitty_targets", serde_json::json!({})).await,
         ),
-        ("status", rpc(&socket, "status", serde_json::json!({}))),
+        ("status", rpc(&socket, "status", serde_json::json!({})).await),
     ];
 
     shutdown.send(()).unwrap();
-    daemon.await.unwrap().unwrap();
+    let daemon_result = daemon.await.expect("daemon task must join");
+    if let Err(error) = daemon_result {
+        panic!("daemon shutdown failed: {error:?}");
+    }
 
     assert!(hello.ok);
+    assert!(status_after_stale.ok);
+    assert_eq!(detail_after_validation.data["session_id"], "ses-root");
     assert!(inventory.ok);
     for (operation, reply) in &replies {
         assert!(reply.ok, "{operation}: {reply:?}");

@@ -12,7 +12,7 @@ use std::{
 };
 
 use session_reconciler::{
-    actor::{Actor, Command, InventoryRequest, RuntimeMetrics, Timestamp},
+    actor::{Actor, ActorError, Command, InventoryRequest, RuntimeMetrics, Timestamp},
     collectors::CollectorOutcome,
     config::{Config, Schedule},
     domain::{BindingId, Location, ProcessIdentity},
@@ -127,7 +127,7 @@ fn binding() -> BindingId {
     )
 }
 
-fn transact_publisher(socket_path: &Path, message: PublisherEnvelope) -> ReplyEnvelope {
+fn transact_publisher_blocking(socket_path: &Path, message: PublisherEnvelope) -> ReplyEnvelope {
     let mut stream = UnixStream::connect(socket_path).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(1)))
@@ -141,7 +141,14 @@ fn transact_publisher(socket_path: &Path, message: PublisherEnvelope) -> ReplyEn
     serde_json::from_str(&reply).unwrap()
 }
 
-fn transact_request(socket_path: &Path, request: &str) -> ReplyEnvelope {
+async fn transact_publisher(socket_path: &Path, message: PublisherEnvelope) -> ReplyEnvelope {
+    let socket_path = socket_path.to_path_buf();
+    tokio::task::spawn_blocking(move || transact_publisher_blocking(&socket_path, message))
+        .await
+        .expect("publisher transaction task must not panic")
+}
+
+fn transact_request_blocking(socket_path: &Path, request: &str) -> ReplyEnvelope {
     let mut stream = UnixStream::connect(socket_path).unwrap();
     stream
         .set_read_timeout(Some(Duration::from_secs(1)))
@@ -151,6 +158,14 @@ fn transact_request(socket_path: &Path, request: &str) -> ReplyEnvelope {
     let mut reply = String::new();
     stream.read_to_string(&mut reply).unwrap();
     serde_json::from_str(&reply).unwrap()
+}
+
+async fn transact_request(socket_path: &Path, request: &str) -> ReplyEnvelope {
+    let socket_path = socket_path.to_path_buf();
+    let request = request.to_owned();
+    tokio::task::spawn_blocking(move || transact_request_blocking(&socket_path, &request))
+        .await
+        .expect("request transaction task must not panic")
 }
 
 fn inventory_requested(reply: &ReplyEnvelope) -> bool {
@@ -323,6 +338,76 @@ async fn service_flushes_the_latest_complete_snapshot_when_all_command_senders_c
 }
 
 #[tokio::test]
+async fn service_ignores_a_stale_publisher_observation_without_stopping() {
+    let runtime = TempDir::new();
+    let snapshot_path = runtime.path().join("polybar-snapshot.json");
+    let actor = Actor::new(Store::in_memory(0).unwrap(), "generation-stale-publisher");
+    let (sender, receiver) = command_channel();
+    assert_eq!(
+        sender.submit_publisher(Command::Publisher(publisher(
+            PublisherKind::Inventory,
+            1,
+            serde_json::json!({
+                "sessions": [{"id": "ses-root", "parent_id": null, "status": "idle"}],
+                "pending_permissions": [],
+                "pending_questions": [],
+            }),
+        ))),
+        QueueResult::Accepted
+    );
+    drop(sender);
+    let clock = FakeClock(Timestamp {
+        monotonic_seconds: 3,
+        unix_ms: 3_000,
+    });
+
+    run_until_shutdown(
+        actor,
+        receiver,
+        &clock,
+        &snapshot_path,
+        std::future::pending(),
+    )
+    .await
+    .unwrap();
+
+    assert!(snapshot_path.is_file());
+}
+
+#[tokio::test]
+async fn service_still_reports_unexpected_publisher_actor_failures() {
+    let runtime = TempDir::new();
+    let snapshot_path = runtime.path().join("polybar-snapshot.json");
+    let actor = Actor::new(Store::in_memory(0).unwrap(), "generation-invalid-publisher");
+    let (sender, receiver) = command_channel();
+    let mut invalid = publisher(PublisherKind::Hello, 1, serde_json::json!({}));
+    invalid.kitty = None;
+    assert_eq!(
+        sender.submit_publisher(Command::Publisher(invalid)),
+        QueueResult::Accepted
+    );
+    drop(sender);
+    let clock = FakeClock(Timestamp {
+        monotonic_seconds: 3,
+        unix_ms: 3_000,
+    });
+
+    let result = run_until_shutdown(
+        actor,
+        receiver,
+        &clock,
+        &snapshot_path,
+        std::future::pending(),
+    )
+    .await;
+
+    assert!(matches!(
+        result,
+        Err(ServiceError::Actor(ActorError::InvalidMessage(_)))
+    ));
+}
+
+#[tokio::test]
 async fn daemon_owns_the_runtime_socket_and_removes_it_after_a_graceful_shutdown() {
     let runtime = TempDir::new();
     let config = Config {
@@ -362,6 +447,7 @@ async fn managed_daemon_delivers_due_inventory_after_reconnect_without_stalling_
             &socket_path,
             publisher(PublisherKind::Hello, 1, serde_json::json!({}))
         )
+        .await
         .ok
     );
 
@@ -373,7 +459,8 @@ async fn managed_daemon_delivers_due_inventory_after_reconnect_without_stalling_
     let request = transact_publisher(
         &socket_path,
         publisher(PublisherKind::Hello, 2, serde_json::json!({})),
-    );
+    )
+    .await;
     assert!(request.ok);
     assert!(inventory_requested(&request));
 
@@ -388,7 +475,8 @@ async fn managed_daemon_delivers_due_inventory_after_reconnect_without_stalling_
                 "pending_questions": [],
             }),
         ),
-    );
+    )
+    .await;
     assert!(inventory.ok);
     tokio::time::sleep(Duration::from_millis(50)).await;
 
@@ -399,7 +487,8 @@ async fn managed_daemon_delivers_due_inventory_after_reconnect_without_stalling_
             4,
             serde_json::json!({"name": "session.status", "session_id": "ses-root"}),
         ),
-    );
+    )
+    .await;
     assert!(after_inventory.ok);
     assert!(!inventory_requested(&after_inventory));
 
@@ -421,6 +510,7 @@ async fn managed_daemon_coalesces_a_due_inventory_request_until_the_actor_accept
             &socket_path,
             publisher(PublisherKind::Hello, 1, serde_json::json!({}))
         )
+        .await
         .ok
     );
 
@@ -428,7 +518,8 @@ async fn managed_daemon_coalesces_a_due_inventory_request_until_the_actor_accept
     let reconnect = transact_publisher(
         &socket_path,
         publisher(PublisherKind::Hello, 2, serde_json::json!({})),
-    );
+    )
+    .await;
     assert!(reconnect.ok);
     assert!(inventory_requested(&reconnect));
     let repeated_delivery = transact_publisher(
@@ -438,7 +529,8 @@ async fn managed_daemon_coalesces_a_due_inventory_request_until_the_actor_accept
             3,
             serde_json::json!({"name": "session.status", "session_id": "ses-root"}),
         ),
-    );
+    )
+    .await;
     assert!(repeated_delivery.ok);
     assert!(inventory_requested(&repeated_delivery));
 
@@ -455,6 +547,7 @@ async fn managed_daemon_coalesces_a_due_inventory_request_until_the_actor_accept
                 }),
             ),
         )
+        .await
         .ok
     );
     tokio::time::sleep(Duration::from_millis(50)).await;
@@ -466,7 +559,8 @@ async fn managed_daemon_coalesces_a_due_inventory_request_until_the_actor_accept
             5,
             serde_json::json!({"name": "session.status", "session_id": "ses-root"}),
         ),
-    );
+    )
+    .await;
     assert!(cleared.ok);
     assert!(!inventory_requested(&cleared));
 
@@ -493,16 +587,13 @@ async fn managed_daemon_keeps_serving_after_a_client_disconnects_during_its_repl
     let later = transact_publisher(
         &socket_path,
         publisher(PublisherKind::Hello, 2, serde_json::json!({})),
-    );
-    let status_path = socket_path.clone();
-    let status = tokio::task::spawn_blocking(move || {
-        transact_request(
-            &status_path,
-            "{\"v\":1,\"kind\":\"request\",\"request_id\":\"550e8400-e29b-41d4-a716-446655440000\",\"op\":\"status\",\"args\":{}}\n",
-        )
-    })
-    .await
-    .unwrap();
+    )
+    .await;
+    let status = transact_request(
+        &socket_path,
+        "{\"v\":1,\"kind\":\"request\",\"request_id\":\"550e8400-e29b-41d4-a716-446655440000\",\"op\":\"status\",\"args\":{}}\n",
+    )
+    .await;
 
     assert!(later.ok);
     assert!(status.ok);
