@@ -566,19 +566,42 @@ impl IpcServer {
     }
 }
 
+const SAFE_ERROR_REQUEST_ID: &str = "";
+
 fn bounded_reply(reply: ReplyEnvelope) -> ReplyEnvelope {
-    let fits = serde_json::to_vec(&reply)
-        .map(|encoded| encoded.len() < MAX_REPLY_BYTES)
-        .unwrap_or(false);
-    if fits {
-        reply
-    } else {
-        ReplyEnvelope::rejected(
-            reply.request_id,
-            "response-too-large",
-            "reply exceeds the configured limit",
-        )
+    if reply_fits(&reply) {
+        return reply;
     }
+
+    let fallback = ReplyEnvelope::rejected(
+        SAFE_ERROR_REQUEST_ID,
+        "response-too-large",
+        "reply exceeds the configured limit",
+    );
+    if reply_fits(&fallback) {
+        return fallback;
+    }
+
+    let tiny = tiny_reply();
+    debug_assert!(reply_fits(&tiny));
+    tiny
+}
+
+fn tiny_reply() -> ReplyEnvelope {
+    ReplyEnvelope {
+        version: PROTOCOL_VERSION,
+        kind: "reply".into(),
+        request_id: SAFE_ERROR_REQUEST_ID.into(),
+        ok: false,
+        data: json!({}),
+        error: None,
+    }
+}
+
+fn reply_fits(reply: &ReplyEnvelope) -> bool {
+    serde_json::to_vec(reply)
+        .map(|encoded| encoded.len() < MAX_REPLY_BYTES)
+        .unwrap_or(false)
 }
 
 fn write_reply(stream: &mut UnixStream, reply: &ReplyEnvelope) -> io::Result<()> {
@@ -675,5 +698,50 @@ impl PublisherGate {
             self.greeted.insert(source, ());
         }
         GateResult::Accepted
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::{bounded_reply, tiny_reply};
+    use crate::rpc::{ReplyEnvelope, MAX_REPLY_BYTES};
+
+    fn encoded_len(reply: &ReplyEnvelope) -> usize {
+        serde_json::to_vec(reply).unwrap().len() + 1
+    }
+
+    #[test]
+    fn bounded_reply_preserves_an_exact_frame_boundary() {
+        let base = ReplyEnvelope::accepted("safe-request", json!({"payload": ""}));
+        let exact = ReplyEnvelope::accepted(
+            "safe-request",
+            json!({"payload": "x".repeat(MAX_REPLY_BYTES - encoded_len(&base))}),
+        );
+
+        assert_eq!(encoded_len(&exact), MAX_REPLY_BYTES);
+        assert_eq!(bounded_reply(exact.clone()), exact);
+    }
+
+    #[test]
+    fn bounded_reply_replaces_a_malicious_request_id_with_a_rechecked_safe_error() {
+        let reply = ReplyEnvelope::accepted("x".repeat(MAX_REPLY_BYTES * 2), json!({}));
+
+        let bounded = bounded_reply(reply);
+
+        assert_eq!(bounded.request_id, "");
+        assert_eq!(bounded.error.as_ref().unwrap().code, "response-too-large");
+        assert!(encoded_len(&bounded) <= MAX_REPLY_BYTES);
+    }
+
+    #[test]
+    fn deterministic_tiny_reply_is_always_frame_safe() {
+        let tiny = tiny_reply();
+
+        assert_eq!(tiny.request_id, "");
+        assert!(!tiny.ok);
+        assert!(tiny.error.is_none());
+        assert!(encoded_len(&tiny) <= MAX_REPLY_BYTES);
     }
 }
