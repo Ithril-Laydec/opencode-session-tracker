@@ -344,7 +344,12 @@ fn liveness_boundary_polls_each_second_refreshes_validated_bindings_and_expires_
     assert!(is_liveness_due(Some(0), 1));
     assert_eq!(
         LivenessCollector::new(&proc, &desktop).collect(&binding),
-        CollectorOutcome::Live(session_reconciler::domain::Location::new(13, "DP-1"))
+        CollectorOutcome::Live(session_reconciler::domain::Location::with_target(
+            13,
+            "DP-1",
+            7_340_123,
+            "oc_ses-live",
+        ))
     );
     apply_liveness(
         &mut reducer,

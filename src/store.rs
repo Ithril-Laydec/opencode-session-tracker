@@ -1,11 +1,14 @@
 use std::path::Path;
 
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, OptionalExtension, Row, TransactionBehavior};
 
 use crate::{
     domain::{BindingId, BindingState, Location, PublisherSource},
     migration::migrate,
-    rpc::{EffectiveState, IntentStatus, RestoreCandidate, SessionRow},
+    rpc::{
+        ActiveKittyTarget, EffectiveState, IntentStatus, JumpCandidate, PrepareLaunchData,
+        PriorityExpectation, RestoreCandidate, SessionRow,
+    },
 };
 
 pub type StoreResult<T> = Result<T, StoreError>;
@@ -15,6 +18,8 @@ pub enum StoreError {
     Sql(rusqlite::Error),
     InvalidDisplayCost,
     SessionNotFound,
+    PriorityConflict,
+    InvalidArgument,
 }
 
 impl From<rusqlite::Error> for StoreError {
@@ -174,7 +179,7 @@ impl Store {
                 location.and_then(|(workspace, monitor)| {
                     workspace
                         .zip(monitor)
-                        .map(|(workspace, monitor)| Location { workspace, monitor })
+                        .map(|(workspace, monitor)| Location::new(workspace, monitor))
                 })
             })
             .map_err(Into::into)
@@ -446,12 +451,17 @@ impl Store {
         location: &Location,
     ) -> StoreResult<()> {
         self.connection.execute(
-            "UPDATE binding SET workspace = ?1, monitor = ?2 WHERE state = 'active'
-             AND session_id = ?3 AND op_boot_id = ?4 AND op_pid = ?5 AND op_starttime_ticks = ?6
-             AND kitty_boot_id = ?7 AND kitty_pid = ?8 AND kitty_starttime_ticks = ?9",
+            "UPDATE binding SET workspace = ?1, monitor = ?2,
+                x11_window = COALESCE(?3, x11_window),
+                i3_mark = COALESCE(?4, i3_mark)
+             WHERE state = 'active' AND session_id = ?5 AND op_boot_id = ?6 AND op_pid = ?7
+               AND op_starttime_ticks = ?8 AND kitty_boot_id = ?9 AND kitty_pid = ?10
+               AND kitty_starttime_ticks = ?11",
             params![
                 location.workspace,
                 location.monitor,
+                location.x11_window,
+                location.i3_mark,
                 binding.session_id,
                 binding.opencode.boot_id,
                 binding.opencode.pid,
@@ -644,6 +654,245 @@ impl Store {
         rows
     }
 
+    pub fn list(&self, project: Option<&str>) -> StoreResult<Vec<SessionRow>> {
+        let mut statement = self.connection.prepare(
+            "SELECT intent.session_id, intent.project, COALESCE(intent.cwd, ''), intent.title,
+                    intent.branch, intent.cost, intent.status, intent.priority, intent.profile,
+                    intent.created_unix_ms, intent.updated_unix_ms, binding.workspace,
+                    semantic.status, semantic.pending_permission, semantic.pending_question
+             FROM intent_session AS intent
+             LEFT JOIN binding ON binding.session_id = intent.session_id AND binding.state = 'active'
+             LEFT JOIN semantic_item AS semantic ON semantic.publisher_id = binding.publisher_id
+                 AND semantic.publisher_generation = binding.publisher_generation
+                 AND semantic.session_id = intent.session_id
+                 AND semantic.inventory_seq = binding.inventory_seq
+             WHERE intent.parent_session_id IS NULL
+               AND (?1 IS NULL OR intent.project = ?1)
+             ORDER BY intent.updated_unix_ms DESC, intent.session_id ASC",
+        )?;
+        let rows = statement
+            .query_map(params![project], session_row_from)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(Into::into);
+        rows
+    }
+
+    pub fn match_prefix(&self, prefix: &str) -> StoreResult<Vec<SessionRow>> {
+        let mut statement = self.connection.prepare(
+            "SELECT intent.session_id, intent.project, COALESCE(intent.cwd, ''), intent.title,
+                    intent.branch, intent.cost, intent.status, intent.priority, intent.profile,
+                    intent.created_unix_ms, intent.updated_unix_ms, binding.workspace,
+                    semantic.status, semantic.pending_permission, semantic.pending_question
+             FROM intent_session AS intent
+             LEFT JOIN binding ON binding.session_id = intent.session_id AND binding.state = 'active'
+             LEFT JOIN semantic_item AS semantic ON semantic.publisher_id = binding.publisher_id
+                 AND semantic.publisher_generation = binding.publisher_generation
+                 AND semantic.session_id = intent.session_id
+                 AND semantic.inventory_seq = binding.inventory_seq
+             WHERE intent.parent_session_id IS NULL AND intent.session_id LIKE ?1
+             ORDER BY intent.updated_unix_ms DESC, intent.session_id ASC",
+        )?;
+        let rows = statement
+            .query_map([format!("{prefix}%")], session_row_from)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(Into::into);
+        rows
+    }
+
+    pub fn session_detail(&self, session_id: &str) -> StoreResult<SessionRow> {
+        self.session_row(session_id)
+    }
+
+    pub fn set_status(
+        &mut self,
+        session_id: &str,
+        status: &IntentStatus,
+        now_unix_ms: i64,
+    ) -> StoreResult<SessionRow> {
+        let changed = self.connection.execute(
+            "UPDATE intent_session SET status = ?1, updated_unix_ms = ?2 WHERE session_id = ?3",
+            params![intent_status_name(status), now_unix_ms, session_id],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::SessionNotFound);
+        }
+        self.session_row(session_id)
+    }
+
+    pub fn set_priority(
+        &mut self,
+        session_id: &str,
+        priority: u64,
+        now_unix_ms: i64,
+    ) -> StoreResult<SessionRow> {
+        let priority = i64::try_from(priority).map_err(|_| StoreError::InvalidArgument)?;
+        let changed = self.connection.execute(
+            "UPDATE intent_session SET priority = ?1, updated_unix_ms = ?2 WHERE session_id = ?3",
+            params![priority, now_unix_ms, session_id],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::SessionNotFound);
+        }
+        self.session_row(session_id)
+    }
+
+    pub fn swap_priority(
+        &mut self,
+        first: &PriorityExpectation,
+        second: &PriorityExpectation,
+        now_unix_ms: i64,
+    ) -> StoreResult<Vec<SessionRow>> {
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let actual_priority = |session_id: &str| {
+            transaction
+                .query_row(
+                    "SELECT priority FROM intent_session WHERE session_id = ?1",
+                    [session_id],
+                    |row| row.get::<_, u64>(0),
+                )
+                .optional()
+        };
+        let first_actual =
+            actual_priority(&first.session_id)?.ok_or(StoreError::SessionNotFound)?;
+        let second_actual =
+            actual_priority(&second.session_id)?.ok_or(StoreError::SessionNotFound)?;
+        if first_actual != first.expected_priority || second_actual != second.expected_priority {
+            return Err(StoreError::PriorityConflict);
+        }
+        transaction.execute(
+            "UPDATE intent_session SET priority = ?1, updated_unix_ms = ?2 WHERE session_id = ?3",
+            params![second_actual, now_unix_ms, first.session_id],
+        )?;
+        transaction.execute(
+            "UPDATE intent_session SET priority = ?1, updated_unix_ms = ?2 WHERE session_id = ?3",
+            params![first_actual, now_unix_ms, second.session_id],
+        )?;
+        transaction.commit()?;
+        Ok(vec![
+            self.session_row(&first.session_id)?,
+            self.session_row(&second.session_id)?,
+        ])
+    }
+
+    pub fn prepare_launch(
+        &mut self,
+        session_id: &str,
+        cwd: &str,
+        now_unix_ms: i64,
+    ) -> StoreResult<PrepareLaunchData> {
+        self.ensure_session(session_id, now_unix_ms)?;
+        self.connection.execute(
+            "UPDATE intent_session SET cwd = ?1, project = ?1, branch = NULL,
+                updated_unix_ms = ?2 WHERE session_id = ?3",
+            params![cwd, now_unix_ms, session_id],
+        )?;
+        self.connection
+            .query_row(
+                "SELECT session_id, COALESCE(cwd, ''), profile FROM intent_session WHERE session_id = ?1",
+                [session_id],
+                |row| {
+                    Ok(PrepareLaunchData {
+                        session_id: row.get(0)?,
+                        cwd: row.get(1)?,
+                        profile: row.get(2)?,
+                    })
+                },
+            )
+            .map_err(Into::into)
+    }
+
+    pub fn continue_for_cwd(&self, cwd: &str) -> StoreResult<String> {
+        self.connection
+            .query_row(
+                "SELECT session_id FROM intent_session
+                 WHERE cwd = ?1 AND status IN ('open', 'reopen')
+                 ORDER BY updated_unix_ms DESC, session_id ASC LIMIT 1",
+                [cwd],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or(StoreError::SessionNotFound)
+    }
+
+    pub fn jump_candidate(&self, focused_mark: Option<&str>) -> StoreResult<JumpCandidate> {
+        self.connection
+            .query_row(
+                "SELECT binding.workspace, binding.monitor, binding.x11_window, binding.i3_mark
+                 FROM intent_session AS intent
+                 JOIN binding ON binding.session_id = intent.session_id AND binding.state = 'active'
+                 JOIN semantic_item AS semantic ON semantic.publisher_id = binding.publisher_id
+                   AND semantic.publisher_generation = binding.publisher_generation
+                   AND semantic.session_id = intent.session_id
+                   AND semantic.inventory_seq = binding.inventory_seq
+                 WHERE semantic.parent_session_id IS NULL
+                   AND binding.workspace IS NOT NULL AND binding.monitor IS NOT NULL
+                   AND binding.x11_window IS NOT NULL AND binding.i3_mark IS NOT NULL
+                   AND (?1 IS NULL OR binding.i3_mark != ?1)
+                 ORDER BY CASE
+                   WHEN semantic.pending_permission = 1 OR semantic.pending_question = 1 THEN 3
+                   WHEN semantic.status = 'idle' THEN 2
+                   WHEN semantic.status IN ('busy', 'retry') THEN 1
+                   ELSE 0 END DESC,
+                   intent.priority DESC,
+                   CASE WHEN semantic.status = 'idle' THEN intent.updated_unix_ms END ASC,
+                   intent.session_id ASC
+                 LIMIT 1",
+                params![focused_mark],
+                |row| {
+                    Ok(JumpCandidate {
+                        workspace: row.get(0)?,
+                        monitor: row.get(1)?,
+                        x11_window: row.get(2)?,
+                        i3_mark: row.get(3)?,
+                    })
+                },
+            )
+            .optional()?
+            .ok_or(StoreError::SessionNotFound)
+    }
+
+    pub fn active_kitty_targets(&self) -> StoreResult<Vec<ActiveKittyTarget>> {
+        let mut statement = self.connection.prepare(
+            "SELECT DISTINCT kitty_boot_id, kitty_pid, kitty_starttime_ticks
+             FROM binding WHERE state = 'active'
+             ORDER BY kitty_boot_id, kitty_pid, kitty_starttime_ticks",
+        )?;
+        let targets = statement
+            .query_map([], |row| {
+                Ok(ActiveKittyTarget {
+                    boot_id: row.get(0)?,
+                    pid: row.get(1)?,
+                    starttime_ticks: row.get(2)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(Into::into);
+        targets
+    }
+
+    fn session_row(&self, session_id: &str) -> StoreResult<SessionRow> {
+        self.connection
+            .query_row(
+                "SELECT intent.session_id, intent.project, COALESCE(intent.cwd, ''), intent.title,
+                        intent.branch, intent.cost, intent.status, intent.priority, intent.profile,
+                        intent.created_unix_ms, intent.updated_unix_ms, binding.workspace,
+                        semantic.status, semantic.pending_permission, semantic.pending_question
+                 FROM intent_session AS intent
+                 LEFT JOIN binding ON binding.session_id = intent.session_id AND binding.state = 'active'
+                 LEFT JOIN semantic_item AS semantic ON semantic.publisher_id = binding.publisher_id
+                     AND semantic.publisher_generation = binding.publisher_generation
+                     AND semantic.session_id = intent.session_id
+                     AND semantic.inventory_seq = binding.inventory_seq
+                 WHERE intent.session_id = ?1",
+                [session_id],
+                session_row_from,
+            )
+            .optional()?
+            .ok_or(StoreError::SessionNotFound)
+    }
+
     pub(crate) fn import_marker_exists(&self, name: &str) -> StoreResult<bool> {
         self.connection
             .query_row(
@@ -663,6 +912,60 @@ impl Store {
     #[cfg(test)]
     pub(crate) fn test_connection(&self) -> &Connection {
         &self.connection
+    }
+}
+
+fn session_row_from(row: &Row<'_>) -> rusqlite::Result<SessionRow> {
+    let status = intent_status_from_database(&row.get::<_, String>(6)?)?;
+    let semantic_status = row.get::<_, Option<String>>(12)?;
+    let pending_permission = row.get::<_, Option<bool>>(13)?.unwrap_or(false);
+    let pending_question = row.get::<_, Option<bool>>(14)?.unwrap_or(false);
+    let effective_state = semantic_status.map(|semantic_status| {
+        if pending_permission {
+            EffectiveState::Permission
+        } else if pending_question {
+            EffectiveState::Question
+        } else {
+            match semantic_status.as_str() {
+                "idle" => EffectiveState::Idle,
+                "busy" | "retry" => EffectiveState::Busy,
+                _ => EffectiveState::Unknown,
+            }
+        }
+    });
+    Ok(SessionRow {
+        session_id: row.get(0)?,
+        project: row.get(1)?,
+        cwd: row.get(2)?,
+        title: row.get(3)?,
+        branch: row.get(4)?,
+        cost: row.get(5)?,
+        status,
+        priority: row.get(7)?,
+        profile: row.get(8)?,
+        created_at_unix_ms: row.get(9)?,
+        updated_at_unix_ms: row.get(10)?,
+        effective_state,
+        workspace: row.get(11)?,
+    })
+}
+
+fn intent_status_from_database(status: &str) -> rusqlite::Result<IntentStatus> {
+    match status {
+        "open" => Ok(IntentStatus::Open),
+        "closed" => Ok(IntentStatus::Closed),
+        "reopen" => Ok(IntentStatus::Reopen),
+        "stash" => Ok(IntentStatus::Stash),
+        _ => Err(rusqlite::Error::InvalidQuery),
+    }
+}
+
+fn intent_status_name(status: &IntentStatus) -> &'static str {
+    match status {
+        IntentStatus::Open => "open",
+        IntentStatus::Closed => "closed",
+        IntentStatus::Reopen => "reopen",
+        IntentStatus::Stash => "stash",
     }
 }
 

@@ -26,13 +26,14 @@ use crate::{
     },
     config::{fresh_generation, Config},
     ipc::{IpcConfig, IpcServer, PublisherGate},
-    rpc::ReplyEnvelope,
+    rpc::{ReplyEnvelope, RpcRequest},
     snapshot::write_atomic,
     store::{Store, StoreError},
 };
 
 pub const ACTOR_QUEUE_CAPACITY: usize = 1_024;
 const INVENTORY_BRIDGE_CAPACITY: usize = 128;
+const RPC_RESPONSE_DEADLINE: Duration = Duration::from_secs(2);
 
 #[derive(Clone)]
 pub struct CommandSender {
@@ -500,7 +501,7 @@ fn spawn_publisher_bridge(
     thread::spawn(move || {
         let mut publishers = PublisherGate::default();
         while running.load(Ordering::Acquire) {
-            match ipc.serve_message_with(
+            match ipc.serve_message_with_requests(
                 &mut publishers,
                 |message| {
                     let request_id = message.request_id.clone();
@@ -517,7 +518,7 @@ fn spawn_publisher_bridge(
                         ),
                     }
                 },
-                |request_id| ReplyEnvelope::accepted(request_id, json!({"status": "ok"})),
+                |request| dispatch_rpc(&sender, request),
             ) {
                 Ok(()) => {}
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
@@ -528,6 +529,30 @@ fn spawn_publisher_bridge(
         }
         Ok(ipc)
     })
+}
+
+fn dispatch_rpc(sender: &CommandSender, request: RpcRequest) -> ReplyEnvelope {
+    let request_id = request.request_id.clone();
+    let (reply_sender, reply_receiver) = std_mpsc::channel();
+    match sender.submit_request(Command::Rpc {
+        request_id: request_id.clone(),
+        operation: request.operation,
+        reply: reply_sender,
+    }) {
+        QueueResult::Accepted => match reply_receiver.recv_timeout(RPC_RESPONSE_DEADLINE) {
+            Ok(reply) => reply,
+            Err(std_mpsc::RecvTimeoutError::Timeout | std_mpsc::RecvTimeoutError::Disconnected) => {
+                ReplyEnvelope::rejected(
+                    request_id,
+                    "DAEMON_UNAVAILABLE",
+                    "reconciler daemon did not complete the request",
+                )
+            }
+        },
+        QueueResult::QueueFull | QueueResult::Dropped => {
+            ReplyEnvelope::rejected(request_id, "QUEUE_FULL", "request command queue is full")
+        }
+    }
 }
 
 fn finish_bridge(

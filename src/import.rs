@@ -502,7 +502,12 @@ impl ImportError {
             | Self::OpenCode(OpenCodeSourceError::Io(_))
             | Self::OpenCode(OpenCodeSourceError::IncompatibleSchema { .. })
             | Self::OpenCode(OpenCodeSourceError::InvalidField { .. })
-            | Self::Store(StoreError::InvalidDisplayCost | StoreError::SessionNotFound)
+            | Self::Store(
+                StoreError::InvalidDisplayCost
+                | StoreError::SessionNotFound
+                | StoreError::PriorityConflict
+                | StoreError::InvalidArgument,
+            )
             | Self::InvalidStatus(_) => false,
         }
     }

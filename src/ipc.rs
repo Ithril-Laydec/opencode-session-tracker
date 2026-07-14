@@ -445,10 +445,31 @@ impl IpcServer {
     pub fn serve_message_with(
         &self,
         publishers: &mut PublisherGate,
-        mut accept_publisher: impl FnMut(PublisherEnvelope) -> ReplyEnvelope,
+        accept_publisher: impl FnMut(PublisherEnvelope) -> ReplyEnvelope,
         mut accept_status: impl FnMut(String) -> ReplyEnvelope,
     ) -> io::Result<()> {
+        self.serve_message_with_requests(publishers, accept_publisher, move |request| {
+            let request_id = request.request_id.clone();
+            if matches!(request.operation, RpcOperation::Status {}) {
+                accept_status(request_id)
+            } else {
+                ReplyEnvelope::rejected(
+                    request_id,
+                    "INVALID_MESSAGE",
+                    "only status RPC is available on this listener",
+                )
+            }
+        })
+    }
+
+    pub fn serve_message_with_requests(
+        &self,
+        publishers: &mut PublisherGate,
+        mut accept_publisher: impl FnMut(PublisherEnvelope) -> ReplyEnvelope,
+        mut accept_request: impl FnMut(RpcRequest) -> ReplyEnvelope,
+    ) -> io::Result<()> {
         let (mut stream, _) = self.listener.accept()?;
+        stream.set_nonblocking(false)?;
         stream.set_read_timeout(Some(self.config.publisher_deadlines.read))?;
         stream.set_write_timeout(Some(self.config.publisher_deadlines.write))?;
         let reply = match read_line(&mut stream, self.config.max_line_bytes) {
@@ -458,14 +479,7 @@ impl IpcServer {
                         Ok(request) => {
                             let request_id = request.request_id.clone();
                             match request.validate() {
-                                Ok(()) if matches!(&request.operation, RpcOperation::Status {}) => {
-                                    accept_status(request_id)
-                                }
-                                Ok(()) => ReplyEnvelope::rejected(
-                                    request_id,
-                                    "INVALID_MESSAGE",
-                                    "only status RPC is available on this listener",
-                                ),
+                                Ok(()) => accept_request(request),
                                 Err(error) => {
                                     ReplyEnvelope::rejected(request_id, error.code, error.message)
                                 }

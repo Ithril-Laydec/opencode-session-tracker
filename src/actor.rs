@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::mpsc::Sender};
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -10,6 +10,7 @@ use crate::{
         ObservationResult, ProcessIdentity, PublisherSource, SemanticItem, SemanticStatus,
     },
     ipc::{GoodbyePayload, InventoryPayload, InventoryStatus, PublisherEnvelope, PublisherKind},
+    rpc::{ReplyEnvelope, RpcOperation, StatusData},
     snapshot::{Slot, Snapshot},
     store::{DisplayMetadata, SemanticRecord, Store, StoreError},
 };
@@ -28,6 +29,11 @@ pub enum Command {
     },
     InventoryDue,
     Tick,
+    Rpc {
+        request_id: String,
+        operation: RpcOperation,
+        reply: Sender<ReplyEnvelope>,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -160,6 +166,18 @@ impl Actor {
                 });
                 Ok(())
             }
+            Command::Rpc {
+                request_id,
+                operation,
+                reply,
+            } => {
+                let envelope = match self.execute_rpc(operation, now) {
+                    Ok(data) => ReplyEnvelope::accepted(request_id, data),
+                    Err(error) => rpc_error_reply(request_id, error),
+                };
+                let _ = reply.send(envelope);
+                Ok(())
+            }
         }
     }
 
@@ -213,6 +231,56 @@ impl Actor {
 
     pub fn restore_candidates(&self) -> Result<Vec<crate::rpc::RestoreCandidate>, ActorError> {
         self.store.restore_candidates().map_err(Into::into)
+    }
+
+    fn execute_rpc(
+        &mut self,
+        operation: RpcOperation,
+        now: Timestamp,
+    ) -> Result<Value, StoreError> {
+        match operation {
+            RpcOperation::List { project } => to_json(self.store.list(project.as_deref())?),
+            RpcOperation::MatchPrefix { prefix } => to_json(self.store.match_prefix(&prefix)?),
+            RpcOperation::SessionDetail { session_id } => {
+                to_json(self.store.session_detail(&session_id)?)
+            }
+            RpcOperation::SetStatus { session_id, status } => {
+                to_json(self.store.set_status(&session_id, &status, now.unix_ms)?)
+            }
+            RpcOperation::ListPriority { project, cwd } => to_json(
+                self.store
+                    .list_priority(project.as_deref(), cwd.as_deref())?,
+            ),
+            RpcOperation::SetPriority {
+                session_id,
+                priority,
+            } => to_json(
+                self.store
+                    .set_priority(&session_id, priority, now.unix_ms)?,
+            ),
+            RpcOperation::SwapPriority { first, second } => {
+                to_json(self.store.swap_priority(&first, &second, now.unix_ms)?)
+            }
+            RpcOperation::PrepareLaunch { session_id, cwd } => {
+                to_json(self.store.prepare_launch(&session_id, &cwd, now.unix_ms)?)
+            }
+            RpcOperation::ContinueForCwd { cwd } => to_json(self.store.continue_for_cwd(&cwd)?),
+            RpcOperation::RestoreCandidates {} => to_json(self.store.restore_candidates()?),
+            RpcOperation::JumpCandidate { focused_mark } => {
+                to_json(self.store.jump_candidate(focused_mark.as_deref())?)
+            }
+            RpcOperation::ActiveKittyTargets {} => to_json(self.store.active_kitty_targets()?),
+            RpcOperation::Status {} => to_json(StatusData {
+                generation: self.daemon_generation.clone(),
+                revision: self.store.projection_state()?.revision,
+                accepted_messages: 0,
+                dropped_messages: 0,
+                rejected_messages: 0,
+                inventory_failures: 0,
+                collector_failures: 0,
+                snapshot_failures: 0,
+            }),
+        }
     }
 
     pub fn persisted_revision(&self) -> Result<u64, ActorError> {
@@ -430,6 +498,33 @@ impl Actor {
                 Ok(())
             }
         }
+    }
+}
+
+fn to_json<T: serde::Serialize>(value: T) -> Result<Value, StoreError> {
+    serde_json::to_value(value).map_err(|_| StoreError::InvalidArgument)
+}
+
+fn rpc_error_reply(request_id: String, error: StoreError) -> ReplyEnvelope {
+    match error {
+        StoreError::SessionNotFound => ReplyEnvelope::rejected(
+            request_id,
+            "NOT_FOUND",
+            "session or candidate was not found",
+        ),
+        StoreError::PriorityConflict => ReplyEnvelope::rejected(
+            request_id,
+            "CONFLICT",
+            "priority changed before the requested swap",
+        ),
+        StoreError::InvalidArgument | StoreError::InvalidDisplayCost => {
+            ReplyEnvelope::rejected(request_id, "INVALID_ARGUMENT", "invalid request argument")
+        }
+        StoreError::Sql(_) => ReplyEnvelope::rejected(
+            request_id,
+            "CONFLICT",
+            "durable state could not complete the request",
+        ),
     }
 }
 

@@ -47,7 +47,17 @@ where
             CollectorOutcome::TransientError => return CollectorOutcome::TransientError,
         }
         match kitty::resolve_x11_window(self.commands, binding.kitty.pid) {
-            CollectorOutcome::Live(window) => i3::resolve_window_location(self.commands, window),
+            CollectorOutcome::Live(window) => {
+                match i3::resolve_window_location(self.commands, window) {
+                    CollectorOutcome::Live(mut location) => {
+                        location.x11_window = Some(window);
+                        location.i3_mark = Some(format!("oc_{}", binding.session_id));
+                        CollectorOutcome::Live(location)
+                    }
+                    CollectorOutcome::Absent => CollectorOutcome::Absent,
+                    CollectorOutcome::TransientError => CollectorOutcome::TransientError,
+                }
+            }
             CollectorOutcome::Absent => CollectorOutcome::Absent,
             CollectorOutcome::TransientError => CollectorOutcome::TransientError,
         }

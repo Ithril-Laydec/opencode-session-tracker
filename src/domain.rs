@@ -108,6 +108,8 @@ pub enum BindingState {
 pub struct Location {
     pub workspace: u32,
     pub monitor: String,
+    pub x11_window: Option<u64>,
+    pub i3_mark: Option<String>,
 }
 
 impl Location {
@@ -115,6 +117,22 @@ impl Location {
         Self {
             workspace,
             monitor: monitor.into(),
+            x11_window: None,
+            i3_mark: None,
+        }
+    }
+
+    pub fn with_target(
+        workspace: u32,
+        monitor: impl Into<String>,
+        x11_window: u64,
+        i3_mark: impl Into<String>,
+    ) -> Self {
+        Self {
+            workspace,
+            monitor: monitor.into(),
+            x11_window: Some(x11_window),
+            i3_mark: Some(i3_mark.into()),
         }
     }
 }
