@@ -1854,7 +1854,8 @@ behavior. No C6/C7, installed artifact, daemon, or OpenCode action was taken.
 ## C6: Safe Corrected-Artifact Preparation
 
 **Status:** C6 is complete. The parent installer now has one explicit
-`--prepare-only` mode that builds and atomically installs corrected artifacts,
+`--prepare-only` mode that builds and atomically publishes/installs corrected
+artifacts,
 proves the installed release is the expected CLI/paging build, and performs only
 the user-manager daemon reload. It does not perform C7 restart/readiness work or
 any OpenCode action.
@@ -1865,8 +1866,9 @@ any OpenCode action.
   reports the package version, exact command set, and the canonical
   `paging_v1` operations/limits; it neither loads configuration nor creates a
   runtime path, socket, database, or daemon.
-- `scripts/install.sh --prepare-only` retains destination-local staging,
-  mode-controlled atomic publication, and pre-manager rollback. It verifies the
+- `scripts/install.sh --prepare-only` is a publishing/install mode, not a
+  stage-only mode. It uses destination-local staging, mode-controlled atomic
+  publication, and pre-manager rollback. It verifies the
   source and installed binaries both emit the exact corrected artifact metadata,
   compares their SHA-256 digests, then invokes only
   `systemctl --user daemon-reload` and prints a checksum-bearing
@@ -2267,6 +2269,93 @@ new event projection path.
 
 - E4 consumer verification, E5 legacy removal/migration, E6 expanded hermetic
   suite, E7 live cutover, C7, Cutover, and Rollback remain untouched.
+
+## E7a: Authorized Daemon-Only Cutover
+
+**Status:** **PASS** for the final read-only audit after #7300. This is a
+daemon-only evidence PASS; E7/C7 remain unchecked because OpenCode/publisher
+and parent-UI recovery were not authorized or verified.
+
+### Safety Boundary
+
+- Preflight confirmed the existing `session-reconciler.service` was
+  `active/running`, and its RPC status was healthy. The completed
+  `cutover-backfill-v2` marker was present, so no quiescent import was needed.
+- `system/session-reconciler/tests/install.bats` passed **14/14** before the
+  live action.
+- The installer was invoked only as
+  `system/session-reconciler/scripts/install.sh --prepare-only`; it is an
+  installation/publishing mode, not merely staging. It built the locked
+  release, atomically installed the binary plus
+  `session-reconciler.service` and the inactive `oc-restore.service` unit file,
+  verified the corrected artifact metadata/checksum, and performed only
+  `systemctl --user daemon-reload`. It did not import, enable, start, or run
+  `oc-restore`.
+- User clarification #7300 retrospectively accepts publication of the inactive
+  `oc-restore.service` unit file as an installation artifact in this E7a stage.
+  Starting, restarting, or signalling `oc-restore.service` remains
+  unauthorized.
+- The only lifecycle mutation after preparation was exactly
+  `systemctl --user restart session-reconciler.service`.
+- No OpenCode, Polybar, i3, Kitty, restore, workspace, or other desktop process
+  was stopped, restarted, reloaded, or signalled.
+
+### Preflight and Artifact Evidence
+
+- Before restart, the daemon was `active/running`, PID `3028995`, with
+  generation `98d3c8f5-63d0-46b7-8c0c-0705e5ad3902`, revision `14`, and
+  snapshot age `338 ms`.
+- The completed import marker was `cutover-backfill-v2`.
+- The audited artifact, installed binary, and running process image had the
+  same SHA-256, and the prepared release checksum was
+  `cabea35aa6ca5348933583c58d968fb558fc830139cf4dc6963bfc0dfb9c57ac`; the
+  installed binary and release binary matched exactly.
+- `artifact-info` reported the exact `daemon,import,help,artifact-info` CLI and
+  paging contract: five operations, default `100`, maximum `250`, reply limit
+  `65536`.
+
+### Post-Restart Readiness and Paging Evidence
+
+- Bounded RPC readiness succeeded after the restart. The audited new daemon was
+  `active/running`, PID `1853754`, `ExecMainStatus=0`, `NRestarts=0`, generation
+  `014196d8-616b-4a61-ba65-b6970fa58bbe`, revision `1`, and zero snapshot
+  failures.
+- The fresh schema-v1 snapshot matched the new generation, had zero projected
+  slots, and
+  was `11 ms` old at validation. This empty projection is expected because no
+  OpenCode publisher was restarted.
+- The read-only audit also confirmed healthy schema-v3 database metadata; the
+  snapshot's schema-v1 format and the database schema-v3 metadata are distinct
+  contracts.
+- Production `status` returned the exact expected `paging_v1` capability
+  object. All five page operations succeeded over the production Unix socket:
+  `list_page`, `match_prefix_page`, `list_priority_page`,
+  `restore_candidates_page`, and `active_kitty_targets_page`.
+- `list_page` cursor continuation succeeded. `oc-restore.service` remained
+  `inactive/dead` with no journal entries in the audited bounded window,
+  proving the approved restart did not start the restore unit; no restore or
+  desktop action ran.
+
+### Remaining Work
+
+- [ ] E7/C7 full live cutover remains pending; the E7 and C7 task checkboxes
+  remain unchecked.
+- [ ] Obtain separate explicit approval before restarting/reloading OpenCode,
+  then verify publisher recovery and the parent priority-manager/UI.
+- [ ] Manual Cutover and Rollback remain unchecked.
+
+### Corrective Evidence Rerun Boundary
+
+- This documentation-only correction incorporates audit #7298 and the
+  retrospective scope clarification in #7300. It corrects the claim that
+  `--prepare-only` merely staged artifacts: it published/installed the binary,
+  `session-reconciler.service`, and inactive `oc-restore.service` unit file.
+- The only nested E7a file changed by this rerun is
+  `openspec/changes/rust-session-reconciler/apply-progress.md`. `tasks.md`
+  remains unchanged; E7, C7, Cutover, and Rollback remain unchecked.
+- No tests, live reads, rebuilds, installs, restarts, signals, service actions,
+  or delegation were performed for this corrective rerun; only
+  `git diff --check` was required before the evidence commit.
 
 ## E3 Corrective Rerun: Contract and Evidence Gate
 
