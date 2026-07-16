@@ -81,7 +81,10 @@ permitted.
 ### EventV2 validation and observation safety
 
 `PublisherEnvelope::validate` is the shared production boundary and runs before
-enqueue/actor mutation. It validates the exact source-backed EventV2 shape,
+enqueue/actor mutation. Every self-contained event and binding-bearing goodbye
+requires a complete Kitty incarnation; a missing or malformed Kitty identity
+is an external-invalid lossy drop. It validates the exact source-backed EventV2
+shape,
 requires every event session ID to match the envelope, checks nested session
 info/status/request/reply fields, and validates branded `ses`, `per`, and `que`
 IDs. A rejected envelope cannot advance gate high-water, reserve a sequence,

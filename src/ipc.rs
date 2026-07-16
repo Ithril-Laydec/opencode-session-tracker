@@ -75,6 +75,9 @@ pub struct GoodbyePayload {
 
 impl PublisherEnvelope {
     pub fn validate(&self) -> Result<(), ProtocolError> {
+        if matches!(self.kind, PublisherKind::Hello) {
+            return Err(ProtocolError::invalid("obsolete publisher hello"));
+        }
         if self.version != PROTOCOL_VERSION {
             return Err(ProtocolError::version());
         }
@@ -93,6 +96,13 @@ impl PublisherEnvelope {
         validate_process(&self.opencode)?;
         if let Some(kitty) = &self.kitty {
             validate_process(kitty)?;
+        }
+        if matches!(self.kind, PublisherKind::Event | PublisherKind::Goodbye)
+            && self.kitty.is_none()
+        {
+            return Err(ProtocolError::invalid(
+                "event and goodbye require a Kitty incarnation",
+            ));
         }
         match self.kind {
             PublisherKind::Hello => serde_json::from_value::<EmptyPayload>(self.payload.clone())
@@ -403,6 +413,7 @@ pub struct IpcServer {
     listener: UnixListener,
     config: IpcConfig,
     recoverable_reply_failures: AtomicU64,
+    invalid_publisher_messages: AtomicU64,
 }
 
 pub trait SocketConnector {
@@ -537,6 +548,7 @@ impl IpcServer {
             listener,
             config,
             recoverable_reply_failures: AtomicU64::new(0),
+            invalid_publisher_messages: AtomicU64::new(0),
         })
     }
 
@@ -558,6 +570,10 @@ impl IpcServer {
 
     pub fn take_recoverable_reply_failures(&self) -> u64 {
         self.recoverable_reply_failures.swap(0, Ordering::Relaxed)
+    }
+
+    pub fn take_invalid_publisher_messages(&self) -> u64 {
+        self.invalid_publisher_messages.swap(0, Ordering::Relaxed)
     }
 
     pub fn serve_publisher(&self, state: &mut ()) -> io::Result<()> {
@@ -645,19 +661,27 @@ impl IpcServer {
                                     accept_publisher(message)
                                 }
                                 Err(error) => {
+                                    self.invalid_publisher_messages
+                                        .fetch_add(1, Ordering::Relaxed);
                                     ReplyEnvelope::rejected(request_id, error.code, error.message)
                                 }
                             }
                         }
-                        Err(_) => ReplyEnvelope::rejected(
-                            "",
-                            "INVALID_MESSAGE",
-                            "message must be one JSON object",
-                        ),
+                        Err(_) => {
+                            self.invalid_publisher_messages
+                                .fetch_add(1, Ordering::Relaxed);
+                            ReplyEnvelope::rejected(
+                                "",
+                                "INVALID_MESSAGE",
+                                "message must be one JSON object",
+                            )
+                        }
                     }
                 }
                 Err(_) => {
                     publisher_message = true;
+                    self.invalid_publisher_messages
+                        .fetch_add(1, Ordering::Relaxed);
                     ReplyEnvelope::rejected(
                         "",
                         "INVALID_MESSAGE",
@@ -667,6 +691,8 @@ impl IpcServer {
             },
             Err(ReadLineError::TooLarge) => {
                 publisher_message = true;
+                self.invalid_publisher_messages
+                    .fetch_add(1, Ordering::Relaxed);
                 ReplyEnvelope::rejected(
                     "",
                     "MESSAGE_TOO_LARGE",
@@ -675,13 +701,15 @@ impl IpcServer {
             }
             Err(ReadLineError::Unterminated) => {
                 publisher_message = true;
+                self.invalid_publisher_messages
+                    .fetch_add(1, Ordering::Relaxed);
                 ReplyEnvelope::rejected(
                     "",
                     "INVALID_MESSAGE",
                     "NDJSON line must end with a newline",
                 )
             }
-            Err(ReadLineError::Io(error)) => return Err(error),
+            Err(ReadLineError::Io(_)) => return Ok(()),
         };
         if publisher_message {
             return Ok(());

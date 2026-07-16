@@ -8,6 +8,8 @@ use std::{
     time::Duration,
 };
 
+use rusqlite::{Connection, OpenFlags};
+
 use session_reconciler::{
     actor::{Actor, ActorError, Command, RuntimeMetrics, Timestamp},
     collectors::CollectorOutcome,
@@ -138,6 +140,151 @@ async fn transact_publisher(socket_path: &Path, message: PublisherEnvelope) -> R
         .expect("publisher transaction task must not panic")
 }
 
+fn send_raw_oneway(socket_path: &Path, bytes: &[u8]) {
+    let mut stream = UnixStream::connect(socket_path).unwrap();
+    stream.write_all(bytes).unwrap();
+    stream.shutdown(Shutdown::Write).unwrap();
+}
+
+fn send_raw_without_reply(socket_path: &Path, bytes: &[u8]) {
+    let mut stream = UnixStream::connect(socket_path).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(1)))
+        .unwrap();
+    stream.write_all(bytes).unwrap();
+    stream.shutdown(Shutdown::Write).unwrap();
+    let mut reply = Vec::new();
+    stream.read_to_end(&mut reply).unwrap();
+    assert!(reply.is_empty(), "publisher received an unexpected reply");
+}
+
+fn read_snapshot(path: &Path) -> serde_json::Value {
+    serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+}
+
+#[derive(Debug, Eq, PartialEq)]
+struct StateFingerprint {
+    table_counts: [u64; 6],
+    max_sequence: u64,
+    projection_revision: u64,
+    restore_eligible: u64,
+    location_fields: u64,
+}
+
+fn materialized_counts(path: &Path) -> StateFingerprint {
+    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let count = |table: &str| {
+        db.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+            row.get(0)
+        })
+        .unwrap()
+    };
+    let max_sequence = db
+        .query_row(
+            "SELECT COALESCE(MAX(max_accepted_seq), 0) FROM publisher_source",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let projection_revision = db
+        .query_row(
+            "SELECT revision FROM projection_meta WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let (restore_eligible, location_fields) = db
+        .query_row(
+            "SELECT COALESCE(SUM(restore_eligible), 0),\
+                    COUNT(x11_window) + COUNT(i3_mark) + COUNT(workspace) + COUNT(monitor)\
+               FROM binding",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    StateFingerprint {
+        table_counts: [
+            count("intent_session"),
+            count("publisher_source"),
+            count("binding"),
+            count("event_source"),
+            count("materialized_session"),
+            count("semantic_request"),
+        ],
+        max_sequence,
+        projection_revision,
+        restore_eligible,
+        location_fields,
+    }
+}
+
+fn self_contained_event(name: &str) -> serde_json::Value {
+    let session_id = "ses-root";
+    let payload = match name {
+        "session.created" | "session.updated" | "session.deleted" => {
+            serde_json::json!({"info": {"id": session_id}})
+        }
+        "session.status" => {
+            serde_json::json!({"sessionID": session_id, "status": {"type": "busy"}})
+        }
+        "session.idle" => serde_json::json!({"sessionID": session_id}),
+        "permission.asked" => serde_json::json!({
+            "sessionID": session_id,
+            "id": "per-request",
+            "permission": "read",
+            "patterns": [],
+            "metadata": {},
+            "always": []
+        }),
+        "permission.replied" => serde_json::json!({
+            "sessionID": session_id,
+            "requestID": "per-request",
+            "reply": "once"
+        }),
+        "question.asked" => serde_json::json!({
+            "sessionID": session_id,
+            "id": "que-request",
+            "questions": [{"question": "Choose", "header": "Choice", "options": []}]
+        }),
+        "question.replied" => serde_json::json!({
+            "sessionID": session_id,
+            "requestID": "que-request",
+            "answers": []
+        }),
+        "question.rejected" => serde_json::json!({
+            "sessionID": session_id,
+            "requestID": "que-request"
+        }),
+        _ => panic!("unsupported test event"),
+    };
+    serde_json::json!({
+        "name": name,
+        "session_id": session_id,
+        "payload": payload
+    })
+}
+
+async fn wait_for_status<F>(socket_path: &Path, predicate: F) -> ReplyEnvelope
+where
+    F: Fn(&ReplyEnvelope) -> bool,
+{
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let status = transact_request(
+                socket_path,
+                "{\"v\":1,\"kind\":\"request\",\"request_id\":\"550e8400-e29b-41d4-a716-446655440000\",\"op\":\"status\",\"args\":{}}\n",
+            )
+            .await;
+            if predicate(&status) {
+                return status;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("status predicate must complete within the bounded poll")
+}
+
 fn transact_request_blocking(socket_path: &Path, request: &str) -> ReplyEnvelope {
     let mut stream = UnixStream::connect(socket_path).unwrap();
     stream
@@ -150,12 +297,45 @@ fn transact_request_blocking(socket_path: &Path, request: &str) -> ReplyEnvelope
     serde_json::from_str(&reply).unwrap()
 }
 
+fn try_transact_request_blocking(socket_path: &Path, request: &str) -> Option<ReplyEnvelope> {
+    let mut stream = UnixStream::connect(socket_path).ok()?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(1)))
+        .unwrap();
+    stream.write_all(request.as_bytes()).unwrap();
+    stream.shutdown(Shutdown::Write).unwrap();
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply).unwrap();
+    Some(serde_json::from_str(&reply).unwrap())
+}
+
 async fn transact_request(socket_path: &Path, request: &str) -> ReplyEnvelope {
     let socket_path = socket_path.to_path_buf();
     let request = request.to_owned();
     tokio::task::spawn_blocking(move || transact_request_blocking(&socket_path, &request))
         .await
         .expect("request transaction task must not panic")
+}
+
+async fn wait_for_daemon_status(socket_path: &Path, request: &str) -> ReplyEnvelope {
+    let socket_path = socket_path.to_path_buf();
+    let request = request.to_owned();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let path = socket_path.clone();
+            let request = request.clone();
+            if let Some(status) =
+                tokio::task::spawn_blocking(move || try_transact_request_blocking(&path, &request))
+                    .await
+                    .expect("status transaction task must not panic")
+            {
+                return status;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("daemon status must become available within the bounded poll")
 }
 
 fn managed_config(runtime: &TempDir) -> Config {
@@ -315,6 +495,215 @@ async fn service_flushes_the_latest_complete_snapshot_when_all_command_senders_c
 }
 
 #[tokio::test]
+async fn managed_daemon_drops_invalid_publishers_and_keeps_valid_events_fatal_separate() {
+    let runtime = TempDir::new();
+    let config = managed_config(&runtime);
+    let socket_path = config.runtime_dir.join("reconciler.sock");
+    let snapshot_path = config.snapshot_path.clone();
+    let data_path = config.data_path.clone();
+    let (shutdown, daemon) = start_managed_daemon(config);
+
+    wait_for_socket(&socket_path).await;
+    let initial = wait_for_daemon_status(
+        &socket_path,
+        "{\"v\":1,\"kind\":\"request\",\"request_id\":\"550e8400-e29b-41d4-a716-446655440000\",\"op\":\"status\",\"args\":{}}\n",
+    )
+    .await;
+    assert!(initial.ok);
+    assert_eq!(initial.data["dropped_invalid_publisher"], 0);
+    let initial_snapshot = read_snapshot(&snapshot_path);
+    let initial_state = materialized_counts(&data_path);
+
+    let event_names = [
+        "session.created",
+        "session.updated",
+        "session.deleted",
+        "session.status",
+        "session.idle",
+        "permission.asked",
+        "permission.replied",
+        "question.asked",
+        "question.replied",
+        "question.rejected",
+    ];
+    for (index, name) in event_names.into_iter().enumerate() {
+        let mut invalid = serde_json::to_value(publisher(
+            PublisherKind::Event,
+            index as u64 + 1,
+            self_contained_event(name),
+        ))
+        .unwrap();
+        match index % 5 {
+            0 => invalid["kitty"] = serde_json::Value::Null,
+            1 => invalid["kitty"]["pid"] = serde_json::json!(0),
+            2 => invalid["kitty"]["starttime_ticks"] = serde_json::json!(0),
+            3 => invalid["kitty"]["boot_id"] = serde_json::json!(""),
+            4 => {
+                invalid["kitty"] = serde_json::json!({
+                    "boot_id": "550e8400-e29b-41d4-a716-446655440003",
+                    "pid": 20
+                })
+            }
+            _ => unreachable!(),
+        }
+        let mut encoded = serde_json::to_vec(&invalid).unwrap();
+        encoded.push(b'\n');
+        send_raw_without_reply(&socket_path, &encoded);
+    }
+
+    let invalid_status = wait_for_status(&socket_path, |status| {
+        status.ok && status.data["dropped_invalid_publisher"] == 10
+    })
+    .await;
+    assert_eq!(invalid_status.data["accepted_messages"], 0);
+    assert_eq!(materialized_counts(&data_path), initial_state);
+    let invalid_snapshot = read_snapshot(&snapshot_path);
+    assert_eq!(
+        invalid_snapshot["daemon_generation"],
+        initial_snapshot["daemon_generation"]
+    );
+    assert_eq!(invalid_snapshot["revision"], initial_snapshot["revision"]);
+    assert_eq!(invalid_snapshot["slots"], initial_snapshot["slots"]);
+    assert!(
+        invalid_snapshot["generated_at_unix_ms"].as_i64().unwrap()
+            >= initial_snapshot["generated_at_unix_ms"].as_i64().unwrap()
+    );
+
+    let mut unknown_goodbye = serde_json::to_value(publisher(
+        PublisherKind::Goodbye,
+        1,
+        serde_json::json!({"disable_restore": true}),
+    ))
+    .unwrap();
+    unknown_goodbye["publisher"]["id"] = serde_json::json!("550e8400-e29b-41d4-a716-446655440010");
+    unknown_goodbye["publisher"]["generation"] =
+        serde_json::json!("550e8400-e29b-41d4-a716-446655440011");
+    send_raw_oneway(
+        &socket_path,
+        &(serde_json::to_vec(&unknown_goodbye)
+            .unwrap()
+            .into_iter()
+            .chain([b'\n'])
+            .collect::<Vec<_>>()),
+    );
+    let stale_status = wait_for_status(&socket_path, |status| {
+        status.ok
+            && status.data["rejected_messages"]
+                .as_u64()
+                .is_some_and(|count| count >= 1)
+    })
+    .await;
+    assert_eq!(stale_status.data["dropped_invalid_publisher"], 10);
+    assert_eq!(materialized_counts(&data_path), initial_state);
+
+    let valid = publisher(
+        PublisherKind::Event,
+        1,
+        serde_json::json!({
+            "name": "session.status",
+            "session_id": "ses-root",
+            "payload": {"sessionID": "ses-root", "status": {"type": "busy"}}
+        }),
+    );
+    send_raw_oneway(
+        &socket_path,
+        &(serde_json::to_vec(&valid)
+            .unwrap()
+            .into_iter()
+            .chain([b'\n'])
+            .collect::<Vec<_>>()),
+    );
+
+    let live_status = wait_for_status(&socket_path, |status| {
+        status.ok && status.data["accepted_messages"] == 1 && status.data["pending_publishers"] == 0
+    })
+    .await;
+    assert_eq!(live_status.data["dropped_invalid_publisher"], 10);
+    let snapshot = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let snapshot = read_snapshot(&snapshot_path);
+            if !snapshot["slots"].as_object().unwrap().is_empty() {
+                break snapshot;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("valid event projection must appear within the bounded poll");
+    assert!(!snapshot["slots"].as_object().unwrap().is_empty());
+    let counts = materialized_counts(&data_path);
+    assert_eq!(counts.table_counts[0], 1);
+    assert_eq!(counts.table_counts[1], 1);
+    assert_eq!(counts.table_counts[2], 1);
+    assert_eq!(counts.table_counts[3], 1);
+    assert_eq!(counts.table_counts[4], 1);
+    assert_eq!(counts.table_counts[5], 0);
+    assert_eq!(counts.max_sequence, 1);
+    assert_eq!(counts.restore_eligible, 1);
+    assert!(counts.location_fields > 0);
+
+    for (operation, args) in [
+        (
+            "list_page",
+            "{\"project\":null,\"cursor\":null,\"limit\":1}",
+        ),
+        (
+            "match_prefix_page",
+            "{\"prefix\":\"ses\",\"cursor\":null,\"limit\":1}",
+        ),
+        (
+            "list_priority_page",
+            "{\"project\":null,\"cwd\":null,\"cursor\":null,\"limit\":1}",
+        ),
+        ("restore_candidates_page", "{\"cursor\":null,\"limit\":1}"),
+        ("active_kitty_targets_page", "{\"cursor\":null,\"limit\":1}"),
+    ] {
+        let request = format!(
+            "{{\"v\":1,\"kind\":\"request\",\"request_id\":\"550e8400-e29b-41d4-a716-446655440000\",\"op\":\"{operation}\",\"args\":{args}}}\n"
+        );
+        assert!(
+            transact_request(&socket_path, &request).await.ok,
+            "{operation}"
+        );
+    }
+
+    let goodbye = publisher(
+        PublisherKind::Goodbye,
+        2,
+        serde_json::json!({"disable_restore": true}),
+    );
+    send_raw_oneway(
+        &socket_path,
+        &(serde_json::to_vec(&goodbye)
+            .unwrap()
+            .into_iter()
+            .chain([b'\n'])
+            .collect::<Vec<_>>()),
+    );
+    wait_for_status(&socket_path, |status| {
+        status.ok && status.data["accepted_messages"] == 2
+    })
+    .await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if read_snapshot(&snapshot_path)["slots"]
+                .as_object()
+                .unwrap()
+                .is_empty()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("valid goodbye must remove the projected slot within the bounded poll");
+
+    shutdown.send(()).unwrap();
+    daemon.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn service_ignores_a_stale_publisher_observation_without_stopping() {
     let runtime = TempDir::new();
     let snapshot_path = runtime.path().join("polybar-snapshot.json");
@@ -351,12 +740,19 @@ async fn service_ignores_a_stale_publisher_observation_without_stopping() {
 async fn service_still_reports_unexpected_publisher_actor_failures() {
     let runtime = TempDir::new();
     let snapshot_path = runtime.path().join("polybar-snapshot.json");
-    let actor = Actor::new(Store::in_memory(0).unwrap(), "generation-invalid-publisher");
+    let mut actor = Actor::new(Store::in_memory(0).unwrap(), "generation-invalid-publisher");
     let (sender, receiver) = command_channel();
-    let mut invalid = publisher(PublisherKind::Hello, 1, serde_json::json!({}));
-    invalid.kitty = None;
+    actor.fail_next_event_reduction();
     assert_eq!(
-        sender.submit_publisher(Command::Publisher(invalid)),
+        sender.submit_publisher(Command::Publisher(publisher(
+            PublisherKind::Event,
+            1,
+            serde_json::json!({
+                "name": "session.status",
+                "session_id": "ses-root",
+                "payload": {"sessionID": "ses-root", "status": {"type": "busy"}}
+            }),
+        ))),
         QueueResult::Accepted
     );
     drop(sender);
@@ -376,7 +772,7 @@ async fn service_still_reports_unexpected_publisher_actor_failures() {
 
     assert!(matches!(
         result,
-        Err(ServiceError::Actor(ActorError::InvalidMessage(_)))
+        Err(ServiceError::Actor(ActorError::Store(_)))
     ));
 }
 

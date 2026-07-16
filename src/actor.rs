@@ -41,6 +41,7 @@ pub struct RuntimeMetrics {
 struct RuntimeMetricsInner {
     publisher_accepted: AtomicU64,
     publisher_rejected: AtomicU64,
+    dropped_invalid_publisher: AtomicU64,
     ipc_reply_failures: AtomicU64,
     snapshot_failures: AtomicU64,
     snapshot_retry_pending: AtomicBool,
@@ -59,12 +60,22 @@ impl RuntimeMetrics {
             .fetch_add(1, Ordering::Relaxed);
     }
 
+    pub fn record_invalid_publisher(&self, count: u64) {
+        self.inner
+            .dropped_invalid_publisher
+            .fetch_add(count, Ordering::Relaxed);
+    }
+
     pub fn publisher_accepted(&self) -> u64 {
         self.inner.publisher_accepted.load(Ordering::Relaxed)
     }
 
     pub fn publisher_rejected(&self) -> u64 {
         self.inner.publisher_rejected.load(Ordering::Relaxed)
+    }
+
+    pub fn dropped_invalid_publisher(&self) -> u64 {
+        self.inner.dropped_invalid_publisher.load(Ordering::Relaxed)
     }
 
     pub fn record_ipc_reply_failures(&self, failures: u64) {
@@ -478,6 +489,7 @@ impl Actor {
                 accepted_messages: self.metrics.publisher_accepted(),
                 dropped_messages: 0,
                 rejected_messages: self.metrics.publisher_rejected(),
+                dropped_invalid_publisher: self.metrics.dropped_invalid_publisher(),
                 pending_publishers: self.pending.len() as u64,
                 collector_failures: 0,
                 ipc_reply_failures: self.metrics.ipc_reply_failures(),
@@ -628,6 +640,9 @@ impl Actor {
         message: PublisherEnvelope,
         now: Timestamp,
     ) -> Result<(), ActorError> {
+        if matches!(message.kind, PublisherKind::Hello) {
+            return Ok(());
+        }
         let binding = binding_from(&message)?;
         let source = source_from(&message);
         match message.kind {

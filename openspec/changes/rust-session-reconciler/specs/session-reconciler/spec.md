@@ -62,7 +62,8 @@ The daemon MUST be the sole semantic authority and MUST reduce each accepted raw
 
 Before enqueueing or invoking actor/store reduction, the reconciler MUST
 validate the exact source-backed EventV2 shape. Every relevant
-event MUST contain a branded session ID matching the envelope; session
+event MUST contain complete valid OpenCode and Kitty process incarnations, a
+branded session ID matching the envelope; session
 created/updated/deleted MUST use nested `info.id`; status/idle and
 permission/question events MUST use nested `sessionID`. Permission IDs MUST use
 the source-branded `per` prefix and question IDs the source-branded `que`
@@ -85,7 +86,7 @@ projection, or semantic state. New publishers MUST never emit it.
 #### Scenario: Reject malformed event before mutation
 - GIVEN a valid source has reserved no sequence for event N
 - WHEN event N has a mismatched nested session/request ID or malformed status,
-  permission, question, or session-info shape
+  permission, question, session-info, or Kitty incarnation shape
 - THEN the boundary rejects it before reservation or actor/store work, all
   durable/in-memory/root/snapshot state remains unchanged, and corrected event N
   is accepted

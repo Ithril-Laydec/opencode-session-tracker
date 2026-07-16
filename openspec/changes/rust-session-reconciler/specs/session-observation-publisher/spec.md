@@ -45,18 +45,30 @@ message, permission, or question queries, cost refreshes, or reconciliation.
 ### Requirement: Self-Contained First Event
 
 The first event MUST be a self-contained `event` message with schema version,
-publisher ID and generation, sequence `1`, OpenCode and available Kitty
+publisher ID and generation, sequence `1`, complete OpenCode and Kitty
 incarnation identities, session identity, profile, cwd, raw event name, and raw
-properties. No `hello` or other prerequisite message exists. A publisher
-restart uses a new publisher ID and generation. `/proc` discovery alone MUST
-NOT guess a session or create semantic state.
+properties. The Kitty identity is part of event self-sufficiency: `kitty:null`,
+missing Kitty fields, invalid boot ID, non-positive PID, or non-positive process
+start ticks makes the external event invalid. If a complete Kitty identity is
+unavailable, the event is a lossy drop; it is not retried or replaced by a
+discovery/hello step. No `hello` or other prerequisite message exists. A
+publisher restart uses a new publisher ID and generation. `/proc` discovery
+alone MUST NOT guess a session or create semantic state.
 
 #### Scenario: Start with the first event
 
 - GIVEN the publisher has just started and receives a valid supported event
 - WHEN it sends that event
-- THEN the event is self-contained and sequence `1`; the daemon may materialize
-  it before liveness validation, but it does not project it as live yet
+- THEN the event is self-contained with complete OpenCode and Kitty identities
+  and sequence `1`; the daemon may materialize it before liveness validation,
+  but it does not project it as live yet
+
+#### Scenario: Drop an event without a complete Kitty identity
+
+- GIVEN a supported event has a missing or malformed Kitty incarnation
+- WHEN the publisher attempts its one bounded send
+- THEN the event is dropped as external-invalid without a reply, retry,
+  reservation, actor handoff, or semantic/state side effect
 
 #### Scenario: No hello prerequisite
 

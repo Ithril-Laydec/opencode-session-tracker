@@ -14,10 +14,13 @@ E7b corrections below; those sections are historical/non-normative.
   for transport. The background sender performs at most one bounded
   connect/write attempt per message and drops failures; later events continue.
 - The first event is an `event` message, not a hello. It carries
-  envelope identity, raw name/properties, session identity, and sequence one.
-  Queue-full gaps are valid. Stop drops queued events and makes at most one
-  best-effort goodbye attempt; queued events may be dropped immediately and no
-  later event is accepted. Shutdown does not drain or wait for queued work.
+  envelope identity, complete OpenCode and Kitty process identities, raw
+  name/properties, session identity, and sequence one. If complete Kitty
+  identity is unavailable, the event is an external-invalid lossy drop; no
+  discovery or retry path replaces it. Queue-full gaps are valid. Stop drops
+  queued events and makes at most one best-effort goodbye attempt; queued events
+  may be dropped immediately and no later event is accepted. Shutdown does not
+  drain or wait for queued work.
 - Publisher acknowledgements, reply reads, response/error taxonomy, retries,
   backoff, held events, rehello, `SOURCE_NOT_READY`, `STALE_SOURCE` recovery,
   reservations, and the temporary runtime observer were removed from active
@@ -54,6 +57,207 @@ E7b corrections below; those sections are historical/non-normative.
   fresh-final-gate chronology**, despite green code checks.
 - Documentation correction #7621: **in progress, awaiting independent review**;
   no final PASS is claimed here.
+
+## Install/Restart Evidence — Reviewed f33796cc (#7337/#7621)
+
+**Status:** The authorized prepare/restart attempt was rolled back after the
+post-restart malformed/legacy publisher-traffic check exposed a daemon crash.
+The reviewed source commit remains unchanged; this evidence is intentionally
+uncommitted and the independent artifact review remains separate from runtime
+E7b semantic validation.
+
+### Prestate
+
+- Nested repository was clean at
+  `f33796cc37c3b308599ac7ffea56b33e29580c8c`; parent gitlink was
+  `dbaafb1865bc914b72e725bd6a4ac5b61e9397ac`. Unrelated parent changes were
+  preserved.
+- `session-reconciler.service` was active with PID `1853754`, `NRestarts=0`,
+  generation `014196d8-616b-4a61-ba65-b6970fa58bbe`, revision `1`, and a
+  private empty schema-v1 snapshot. `oc-restore.service` was inactive/dead.
+- Previously installed binary SHA-256 was recorded as
+  `cabea35aa6ca5348933583c58d968fb558fc830139cf4dc6963bfc0dfb9c57ac`.
+
+### Prepare-only proof
+
+- Committed release gates passed before installation: full locked Rust tests
+  (48 library plus all integration targets), `cargo fmt --check`, and locked
+  all-target Clippy.
+- `bash system/session-reconciler/scripts/install.sh --prepare-only` built the
+  committed release, atomically published the binary and both unit files,
+  verified artifact metadata/checksum, ran only `systemctl --user daemon-reload`,
+  and returned:
+  `PREPARE_ONLY_COMPLETE artifact_sha256=7e6782439cb8f75c47f399183fdaa0c61f42992b73c45183fc09f50ad149beaf`.
+- The inactive `oc-restore.service` unit file was published as authorized; it
+  was never enabled, started, or executed.
+
+### Restart failure and rollback
+
+- Only `systemctl --user restart session-reconciler.service` was executed.
+  The new binary matched the release hash and initially became active with PID
+  `371541`, generation `0f77e463-bca3-42bc-9612-536578315607`, revision `1`,
+  and an empty slot projection.
+- The validation sent one legacy-shaped `hello` and one malformed publisher
+  frame. The daemon exited with
+  `Actor(InvalidMessage("publisher has no Kitty incarnation"))`; systemd
+  auto-restarted it once (`NRestarts=1`). This failed the required malformed or
+  legacy traffic non-crash postcondition.
+- Rollback stopped only the daemon, rebuilt the prior committed parent
+  `6a225a463a67f2252c1cdfe7a3e4106dec66b5a2` release in a disposable path, and
+  atomically restored its binary (SHA-256
+  `b89a57b9a9c2adb09ce714de387cb3757bc2c28f4708a208a155477a22deab74`). It
+  restarted only `session-reconciler.service`; no database or unit-file rollback
+  was needed because the units were unchanged and hash-identical to their
+  committed sources.
+- Rollback poststate: PID `397537`, active/running, `ExecMainStatus=0`,
+  `NRestarts=0`, generation `55210c54-327b-4fcc-8a02-96b82381a5e9`, revision
+  `1`, fresh mode-`0600` schema-v1 snapshot with zero slots. `oc-restore.service`
+  remains inactive/dead with `MainPID=0`.
+
+### Read-only poststate checks
+
+- SQLite `PRAGMA integrity_check` returned `ok`; schema migration maximum/count
+  is `3/3`. Counts were plausible without dumping rows: `intent_session=8623`,
+  `binding=9`, `publisher_source=26`, `opencode_incarnation=26`,
+  `kitty_incarnation=14`, `materialized_session=0`, `semantic_request=0`.
+- RPC `status` and all five `paging_v1` page operations returned successfully;
+  capability metadata matched the required operation list and 100/250/65536
+  limits. Snapshot schema, mode, generation, revision, and freshness were
+  valid.
+- Current OpenCode was not restarted or signaled, so no E7b semantic PASS is
+  expected. Polybar, i3, Kitty, restore/workspace scripts, and other services
+  were untouched. E7/C7/Cutover/Rollback remain unchecked.
+
+## Post-Incident Correction — Finding #7647
+
+**Status:** Implemented offline with strict TDD; not installed, restarted,
+signaled, committed, or live-validated. The prior f33796cc install failure and
+rollback above remain factual audit history. E7/C7/Cutover/Rollback remain
+unchecked.
+
+### Error taxonomy and boundary
+
+- External publisher compatibility failures are dropped at the Unix publisher
+  boundary, counted as `dropped_invalid_publisher`, and never reach the actor:
+  malformed JSON/envelopes, unsupported event names, obsolete `hello`, invalid
+  event/goodbye shapes, and malformed identities.
+- Publisher traffic remains one-way with no reply, acknowledgement, retry, or
+  backoff. Accepted valid events continue through materialization before
+  liveness; valid active goodbye still deactivates its source.
+- `StaleSource` remains a nonfatal external-source outcome. Genuine internal
+  actor/store/channel/snapshot failures remain fatal and are still surfaced by
+  the service loop.
+
+### Strict-TDD evidence
+
+- RED: IPC boundary regression failed to compile before the invalid-publisher
+  counter/obsolete-hello boundary existed.
+- GREEN: real Unix-socket managed-daemon coverage now proves legacy hello with
+  `kitty:null`, malformed/unsupported publishers, and malformed goodbye are
+  dropped without mutation; a valid event then materializes, passes collector
+  validation, projects, and all status/paging operations remain healthy.
+- Fatal-internal proof: the service test injects a genuine store reduction
+  failure and still returns `ServiceError::Actor(ActorError::Store(_))`.
+
+### Correction files and checks
+
+- `src/ipc.rs`: obsolete hello rejection before identity/binding logic,
+  invalid publisher counter, malformed publisher read-drop handling, and
+  malformed goodbye boundary.
+- `src/actor.rs`, `src/rpc.rs`, `src/service.rs`: explicit dropped-invalid
+  status metric and inert direct hello guard; internal errors remain fatal.
+- `tests/ipc.rs`, `tests/service.rs`: boundary and managed-daemon regression
+  coverage, mutation/high-water evidence, valid event/liveness/projection path,
+  active goodbye, paging, and fatal internal failure.
+- Full Rust/all-targets/fmt/clippy/no-skips and Bun/typecheck/contracts remain
+  required after the correction; no live paths are used. The correction is
+  currently uncommitted pending independent review.
+
+### Verification after #7647
+
+- `cargo test --locked`: all library and integration targets passed, including
+  the managed-daemon invalid-publisher regression and fatal internal-error test.
+- `cargo fmt --check` and `cargo clippy --all-targets --locked -- -D warnings`:
+  passed.
+- `bun test`: **145 passed**; `bun run typecheck`: passed; `bun run test:contract`:
+  **6 passed**.
+- No `only`/`skip` test controls were introduced; the only `.skip` source match
+  is `std::env::args().skip(1)` in CLI argument parsing.
+- `git diff --check`: passed. No install, restart, signal, or live path was
+  used for this correction; independent review and reinstall prerequisites
+  remain pending.
+
+## Automatic Corrective Rerun — Finding #7652 under #7647
+
+**Status:** Implemented offline with strict TDD. The critical missing-Kitty
+external identity path is corrected and all offline checks pass; this is not an
+independent artifact PASS and has not been installed, restarted, signaled,
+committed, or live-validated. E7/C7/Cutover/Rollback remain unchecked.
+
+### Required classification and boundary behavior
+
+- `PublisherEnvelope::validate` now requires a complete Kitty incarnation for
+  every self-contained `event` and binding-bearing `goodbye`; `kitty:null`,
+  missing fields, invalid UUID/boot ID, PID `0`, or start ticks `0` is
+  external-invalid before actor handoff.
+- Such messages increment `dropped_invalid_publisher`, receive zero reply
+  bytes, and cannot advance publisher/source high-water or create event-source,
+  binding, materialized/session, semantic-request, restore, location,
+  projection-revision, or snapshot slot state.
+- Obsolete `hello` remains an inert external drop before identity/binding
+  validation, regardless of nullable Kitty. Defensive actor handling remains
+  inert; missing-Kitty external inputs never enter ActorError fatal paths.
+- Valid complete-Kitty events still materialize before collector liveness and
+  project after validation. Valid active-source goodbye remains accepted and
+  deactivates the source. Genuine injected `ActorError::Store` remains fatal.
+
+### Strict-TDD and managed trace
+
+- RED: the new managed socket regression failed under the pre-correction
+  behavior when the first syntactically valid `event` with `kitty:null` reached
+  actor binding logic and the daemon became unavailable; IPC fixtures also
+  exposed that complete-Kitty valid events were required by the new contract.
+- GREEN: the real Unix socket → service → actor/store regression sends all ten
+  supported event names with null/malformed Kitty variants, asserts exactly ten
+  invalid drops and zero publisher reply bytes, then proves queryability,
+  unchanged database fingerprint/snapshot semantic fields, successful complete-
+  Kitty materialization, collector projection, paging/RPC health, and fatal
+  injected Store failure.
+- REFACTOR: shared complete-event fixture, bounded connection-readiness/status
+  polling, state fingerprinting for publisher/event/materialized/request/
+  binding/intent/projection/restore/location state, and active spec wording were
+  kept hermetic; no retry/discovery complexity was added.
+
+### Correction artifacts
+
+- `src/ipc.rs`: complete Kitty requirement for event/goodbye at the external
+  validation boundary.
+- `tests/service.rs`: mandatory ten-event malformed-Kitty managed regression,
+  no-reply and no-mutation evidence, valid event/projection/paging path, and
+  internal Store fatal proof.
+- `tests/ipc.rs`: valid event fixtures now include complete Kitty identity while
+  malformed Kitty/obsolete Hello cases remain explicit.
+- `openspec/.../specs/session-observation-publisher/spec.md`: event
+  self-sufficiency and lossy missing-Kitty contract.
+- `openspec/.../specs/session-reconciler/spec.md` and `design.md`: complete
+  process/Kitty boundary validation before actor/store mutation.
+
+### Verification after #7652
+
+- Focused RED/GREEN managed regression: passed; focused IPC suite: **5 passed**.
+- `cargo test --locked --all-targets --no-fail-fast`: **48 library + all
+  integration targets passed**, 0 failures.
+- `cargo fmt --check`, locked all-target Clippy with `-D warnings`, and
+  `git diff --check`: passed.
+- `bun test`: **145 passed**; `bun run typecheck`: passed; contract suite:
+  **6 passed**.
+- No test-only controls were introduced; the only `.skip` match remains
+  `std::env::args().skip(1)`.
+- Engram observations #7067, #7647, and #7652 are updated with this rerun;
+  no independent PASS is preclaimed. Later install prerequisites are a fresh
+  artifact review, explicit authorization, commit of the reviewed correction,
+  prepare/install/restart only the reconciler, read-only health checks, and a
+  separately approved OpenCode/publisher validation. No live action was taken.
 
 ## E7b Automatic Corrective Rerun — Finding #7376
 

@@ -8,7 +8,7 @@ use std::{
 };
 
 use session_reconciler::{
-    ipc::{IpcConfig, IpcServer},
+    ipc::{IpcConfig, IpcServer, ProcessDto, PublisherEnvelope, PublisherIdentity, PublisherKind},
     rpc::ReplyEnvelope,
 };
 
@@ -63,7 +63,7 @@ fn event(name: &str, session: &str, sequence: u64) -> serde_json::Value {
         "v":1,"kind":"event","request_id":"550e8400-e29b-41d4-a716-446655440000",
         "publisher":{"id":"550e8400-e29b-41d4-a716-446655440001","generation":"550e8400-e29b-41d4-a716-446655440002","seq":sequence},
         "opencode":{"boot_id":"550e8400-e29b-41d4-a716-446655440003","pid":10,"starttime_ticks":100},
-        "kitty":null,"session_id":session,"profile":"personal","cwd":"/project",
+        "kitty":{"boot_id":"550e8400-e29b-41d4-a716-446655440003","pid":20,"starttime_ticks":200},"session_id":session,"profile":"personal","cwd":"/project",
         "payload":{"name":name,"session_id":session,"payload":payload}
     })
 }
@@ -148,6 +148,56 @@ fn malformed_event_drops_once_without_reserving_and_corrected_sequence_proceeds(
     send_oneway(&socket, malformed);
     send_oneway(&socket, event("session.status", "ses_oneway", 1));
     assert_eq!(thread.join().unwrap(), vec![1]);
+}
+
+#[test]
+fn obsolete_hello_and_invalid_publisher_shapes_are_dropped_before_handoff() {
+    let temporary = TempSocket::new();
+    let socket = temporary.socket();
+    let server = IpcServer::bind(IpcConfig::for_runtime(&temporary.0)).unwrap();
+    let thread = thread::spawn(move || {
+        let mut handed_off = 0;
+        for _ in 0..3 {
+            server
+                .serve_publisher_with(&mut (), |_| {
+                    handed_off += 1;
+                    ReplyEnvelope::accepted("unused", serde_json::json!({}))
+                })
+                .unwrap();
+        }
+        (handed_off, server.take_invalid_publisher_messages())
+    });
+
+    let mut hello = event("session.status", "ses_invalid", 1);
+    hello["kind"] = serde_json::json!("hello");
+    hello["kitty"] = serde_json::Value::Null;
+    hello["payload"] = serde_json::json!({});
+    send_oneway(&socket, hello);
+    send_oneway(&socket, event("unsupported.event", "ses_invalid", 2));
+    let goodbye = serde_json::to_value(PublisherEnvelope {
+        version: 1,
+        kind: PublisherKind::Goodbye,
+        request_id: "550e8400-e29b-41d4-a716-446655440000".into(),
+        publisher: PublisherIdentity {
+            id: "550e8400-e29b-41d4-a716-446655440001".into(),
+            generation: "550e8400-e29b-41d4-a716-446655440002".into(),
+            seq: 3,
+        },
+        opencode: ProcessDto {
+            boot_id: "550e8400-e29b-41d4-a716-446655440003".into(),
+            pid: 10,
+            starttime_ticks: 100,
+        },
+        kitty: None,
+        session_id: "ses_invalid".into(),
+        profile: "personal".into(),
+        cwd: "/project".into(),
+        payload: serde_json::json!({"disable_restore": true}),
+    })
+    .unwrap();
+    send_oneway(&socket, goodbye);
+
+    assert_eq!(thread.join().unwrap(), (0, 3));
 }
 
 #[test]

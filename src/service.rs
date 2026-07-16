@@ -503,6 +503,7 @@ fn spawn_publisher_bridge(
             ) {
                 Ok(()) => {
                     metrics.record_ipc_reply_failures(ipc.take_recoverable_reply_failures());
+                    metrics.record_invalid_publisher(ipc.take_invalid_publisher_messages());
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     thread::sleep(Duration::from_millis(5));
