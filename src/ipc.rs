@@ -1,5 +1,4 @@
 use std::{
-    collections::HashMap,
     fs,
     io::{self, Read, Write},
     os::unix::{
@@ -102,9 +101,10 @@ impl PublisherEnvelope {
             PublisherKind::Event => serde_json::from_value::<EventPayload>(self.payload.clone())
                 .map_err(|_| ProtocolError::invalid("invalid event payload"))
                 .and_then(|event| {
-                    (is_relevant_event_name(&event.name) && !event.session_id.is_empty())
-                        .then_some(())
-                        .ok_or_else(|| ProtocolError::invalid("invalid relevant event"))
+                    if !is_relevant_event_name(&event.name) {
+                        return Err(ProtocolError::invalid("invalid relevant event"));
+                    }
+                    validate_event_shape(&event, &self.session_id)
                 }),
             PublisherKind::Goodbye => {
                 serde_json::from_value::<GoodbyePayload>(self.payload.clone())
@@ -120,6 +120,193 @@ impl PublisherEnvelope {
     }
 }
 
+/// Validates the source-backed EventV2 shapes before the publisher gate can
+/// reserve a sequence. IDs mirror the compatible OpenCode 1.18 schemas:
+/// SessionID, PermissionID, and QuestionID brand strings beginning with
+/// `ses`, `per`, and `que`; their default generators emit `ses_...`, `per_...`,
+/// and `que_...` respectively.
+pub fn validate_event_shape(
+    event: &EventPayload,
+    envelope_session_id: &str,
+) -> Result<(), ProtocolError> {
+    if !is_session_id(envelope_session_id) || event.session_id != envelope_session_id {
+        return Err(ProtocolError::invalid(
+            "event session ID does not match envelope",
+        ));
+    }
+    let object = event
+        .payload
+        .as_object()
+        .ok_or_else(|| ProtocolError::invalid("event properties must be an object"))?;
+    let session_id =
+        |value: Option<&Value>| value.and_then(Value::as_str) == Some(envelope_session_id);
+    match event.name.as_str() {
+        "session.created" | "session.updated" | "session.deleted" => {
+            let info = object
+                .get("info")
+                .and_then(Value::as_object)
+                .ok_or_else(|| ProtocolError::invalid("session event info is required"))?;
+            if !info
+                .get("id")
+                .and_then(Value::as_str)
+                .is_some_and(is_session_id)
+                || info.get("id").and_then(Value::as_str) != Some(envelope_session_id)
+            {
+                return Err(ProtocolError::invalid(
+                    "session info ID does not match envelope",
+                ));
+            }
+        }
+        "session.status" => {
+            if !session_id(object.get("sessionID")) {
+                return Err(ProtocolError::invalid("invalid session status session ID"));
+            }
+            let status = object
+                .get("status")
+                .and_then(Value::as_object)
+                .ok_or_else(|| ProtocolError::invalid("invalid session status"))?;
+            match status.get("type").and_then(Value::as_str) {
+                Some("busy" | "idle") => {}
+                Some("retry")
+                    if status.get("attempt").and_then(Value::as_u64).is_some()
+                        && status.get("message").and_then(Value::as_str).is_some()
+                        && status.get("next").and_then(Value::as_u64).is_some() => {}
+                _ => return Err(ProtocolError::invalid("invalid session status")),
+            }
+        }
+        "session.idle" => {
+            if !session_id(object.get("sessionID")) {
+                return Err(ProtocolError::invalid("invalid session idle session ID"));
+            }
+        }
+        "permission.asked" => {
+            if !session_id(object.get("sessionID"))
+                || !object
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(is_permission_id)
+                || object.get("permission").and_then(Value::as_str).is_none()
+                || !array_of_strings(object.get("patterns"))
+                || !object.get("metadata").is_some_and(Value::is_object)
+                || !array_of_strings(object.get("always"))
+                || !optional_tool(object.get("tool"))
+            {
+                return Err(ProtocolError::invalid("invalid permission request"));
+            }
+        }
+        "permission.replied" => {
+            if !session_id(object.get("sessionID"))
+                || !object
+                    .get("requestID")
+                    .and_then(Value::as_str)
+                    .is_some_and(is_permission_id)
+                || !matches!(
+                    object.get("reply").and_then(Value::as_str),
+                    Some("once" | "always" | "reject")
+                )
+                || object
+                    .get("message")
+                    .is_some_and(|value| value.as_str().is_none())
+            {
+                return Err(ProtocolError::invalid("invalid permission reply"));
+            }
+        }
+        "question.asked" => {
+            if !session_id(object.get("sessionID"))
+                || !object
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(is_question_id)
+                || !object.get("questions").is_some_and(valid_questions)
+                || !optional_question_tool(object.get("tool"))
+            {
+                return Err(ProtocolError::invalid("invalid question request"));
+            }
+        }
+        "question.replied" => {
+            if !session_id(object.get("sessionID"))
+                || !object
+                    .get("requestID")
+                    .and_then(Value::as_str)
+                    .is_some_and(is_question_id)
+                || !object.get("answers").is_some_and(valid_answers)
+            {
+                return Err(ProtocolError::invalid("invalid question reply"));
+            }
+        }
+        "question.rejected" => {
+            if !session_id(object.get("sessionID"))
+                || !object
+                    .get("requestID")
+                    .and_then(Value::as_str)
+                    .is_some_and(is_question_id)
+            {
+                return Err(ProtocolError::invalid("invalid question rejection"));
+            }
+        }
+        _ => return Err(ProtocolError::invalid("invalid relevant event")),
+    }
+    Ok(())
+}
+
+fn is_session_id(value: &str) -> bool {
+    value.starts_with("ses") && value.len() > 3
+}
+fn is_permission_id(value: &str) -> bool {
+    value.starts_with("per") && value.len() > 3
+}
+fn is_question_id(value: &str) -> bool {
+    value.starts_with("que") && value.len() > 3
+}
+fn array_of_strings(value: Option<&Value>) -> bool {
+    value.is_some_and(|value| {
+        value
+            .as_array()
+            .is_some_and(|items| items.iter().all(Value::is_string))
+    })
+}
+fn optional_tool(value: Option<&Value>) -> bool {
+    value.is_none()
+        || value.is_some_and(|value| {
+            value.as_object().is_some_and(|tool| {
+                tool.get("messageID").and_then(Value::as_str).is_some()
+                    && tool.get("callID").and_then(Value::as_str).is_some()
+            })
+        })
+}
+fn optional_question_tool(value: Option<&Value>) -> bool {
+    optional_tool(value)
+}
+fn valid_questions(value: &Value) -> bool {
+    value.as_array().is_some_and(|questions| {
+        questions.iter().all(|question| {
+            let Some(question) = question.as_object() else {
+                return false;
+            };
+            question.get("question").and_then(Value::as_str).is_some()
+                && question.get("header").and_then(Value::as_str).is_some()
+                && question.get("options").is_some_and(|options| {
+                    options.as_array().is_some_and(|options| {
+                        options.iter().all(|option| {
+                            let Some(option) = option.as_object() else {
+                                return false;
+                            };
+                            option.get("label").and_then(Value::as_str).is_some()
+                                && option.get("description").and_then(Value::as_str).is_some()
+                        })
+                    })
+                })
+                && question.get("multiple").is_none_or(Value::is_boolean)
+                && question.get("custom").is_none_or(Value::is_boolean)
+        })
+    })
+}
+fn valid_answers(value: &Value) -> bool {
+    value
+        .as_array()
+        .is_some_and(|answers| answers.iter().all(|answer| array_of_strings(Some(answer))))
+}
+
 fn is_relevant_event_name(name: &str) -> bool {
     matches!(
         name,
@@ -130,14 +317,9 @@ fn is_relevant_event_name(name: &str) -> bool {
             | "session.idle"
             | "permission.asked"
             | "permission.replied"
-            | "permission.v2.asked"
-            | "permission.v2.replied"
             | "question.asked"
             | "question.replied"
             | "question.rejected"
-            | "question.v2.asked"
-            | "question.v2.replied"
-            | "question.v2.rejected"
     )
 }
 
@@ -378,18 +560,18 @@ impl IpcServer {
         self.recoverable_reply_failures.swap(0, Ordering::Relaxed)
     }
 
-    pub fn serve_publisher(&self, publishers: &mut PublisherGate) -> io::Result<()> {
-        self.serve_publisher_with(publishers, |message| {
+    pub fn serve_publisher(&self, state: &mut ()) -> io::Result<()> {
+        self.serve_publisher_with(state, |message| {
             ReplyEnvelope::accepted(message.request_id, json!({"deduplicated": false}))
         })
     }
 
     pub fn serve_publisher_with(
         &self,
-        publishers: &mut PublisherGate,
+        state: &mut (),
         accept: impl FnMut(PublisherEnvelope) -> ReplyEnvelope,
     ) -> io::Result<()> {
-        self.serve_message_with(publishers, accept, |request_id| {
+        self.serve_message_with(state, accept, |request_id| {
             ReplyEnvelope::rejected(
                 request_id,
                 "INVALID_MESSAGE",
@@ -400,11 +582,11 @@ impl IpcServer {
 
     pub fn serve_message_with(
         &self,
-        publishers: &mut PublisherGate,
+        state: &mut (),
         accept_publisher: impl FnMut(PublisherEnvelope) -> ReplyEnvelope,
         mut accept_status: impl FnMut(String) -> ReplyEnvelope,
     ) -> io::Result<()> {
-        self.serve_message_with_requests(publishers, accept_publisher, move |request| {
+        self.serve_message_with_requests(state, accept_publisher, move |request| {
             let request_id = request.request_id.clone();
             if matches!(request.operation, RpcOperation::Status {}) {
                 accept_status(request_id)
@@ -420,7 +602,7 @@ impl IpcServer {
 
     pub fn serve_message_with_requests(
         &self,
-        publishers: &mut PublisherGate,
+        _state: &mut (),
         mut accept_publisher: impl FnMut(PublisherEnvelope) -> ReplyEnvelope,
         mut accept_request: impl FnMut(RpcRequest) -> ReplyEnvelope,
     ) -> io::Result<()> {
@@ -428,6 +610,7 @@ impl IpcServer {
         stream.set_nonblocking(false)?;
         stream.set_read_timeout(Some(self.config.publisher_deadlines.read))?;
         stream.set_write_timeout(Some(self.config.publisher_deadlines.write))?;
+        let mut publisher_message = false;
         let reply = match read_line(&mut stream, self.config.max_line_bytes) {
             Ok(line) => match serde_json::from_slice::<Value>(&line) {
                 Ok(value) if value.get("kind").and_then(Value::as_str) == Some("request") => {
@@ -448,51 +631,61 @@ impl IpcServer {
                         ),
                     }
                 }
-                Ok(value) => match serde_json::from_value::<PublisherEnvelope>(value) {
-                    Ok(message) => {
-                        let request_id = message.request_id.clone();
-                        match message.validate() {
-                            Ok(()) => match publishers.accept(&message) {
-                                GateResult::Accepted => accept_publisher(message),
-                                GateResult::Duplicate => ReplyEnvelope::accepted(
-                                    request_id,
-                                    json!({"deduplicated": true}),
-                                ),
-                                GateResult::StaleSource => ReplyEnvelope::rejected(
-                                    request_id,
-                                    "STALE_SOURCE",
-                                    "publisher must send hello before observations",
-                                ),
-                            },
-                            Err(error) => {
-                                ReplyEnvelope::rejected(request_id, error.code, error.message)
+                Ok(value) => {
+                    publisher_message = true;
+                    match serde_json::from_value::<PublisherEnvelope>(value) {
+                        Ok(message) => {
+                            publisher_message = true;
+                            let request_id = message.request_id.clone();
+                            match message.validate() {
+                                Ok(()) => {
+                                    // Publisher traffic is one-way. The callback's
+                                    // result is retained only for compatibility with
+                                    // the RPC-shaped test seam and is never written.
+                                    accept_publisher(message)
+                                }
+                                Err(error) => {
+                                    ReplyEnvelope::rejected(request_id, error.code, error.message)
+                                }
                             }
                         }
+                        Err(_) => ReplyEnvelope::rejected(
+                            "",
+                            "INVALID_MESSAGE",
+                            "message must be one JSON object",
+                        ),
                     }
-                    Err(_) => ReplyEnvelope::rejected(
+                }
+                Err(_) => {
+                    publisher_message = true;
+                    ReplyEnvelope::rejected(
                         "",
                         "INVALID_MESSAGE",
                         "message must be one JSON object",
-                    ),
-                },
-                Err(_) => ReplyEnvelope::rejected(
+                    )
+                }
+            },
+            Err(ReadLineError::TooLarge) => {
+                publisher_message = true;
+                ReplyEnvelope::rejected(
+                    "",
+                    "MESSAGE_TOO_LARGE",
+                    "NDJSON line exceeds the configured maximum",
+                )
+            }
+            Err(ReadLineError::Unterminated) => {
+                publisher_message = true;
+                ReplyEnvelope::rejected(
                     "",
                     "INVALID_MESSAGE",
-                    "message must be one JSON object",
-                ),
-            },
-            Err(ReadLineError::TooLarge) => ReplyEnvelope::rejected(
-                "",
-                "MESSAGE_TOO_LARGE",
-                "NDJSON line exceeds the configured maximum",
-            ),
-            Err(ReadLineError::Unterminated) => ReplyEnvelope::rejected(
-                "",
-                "INVALID_MESSAGE",
-                "NDJSON line must end with a newline",
-            ),
+                    "NDJSON line must end with a newline",
+                )
+            }
             Err(ReadLineError::Io(error)) => return Err(error),
         };
+        if publisher_message {
+            return Ok(());
+        }
         let reply = bounded_reply(reply);
         match write_reply(&mut stream, &reply) {
             Ok(()) => Ok(()),
@@ -601,43 +794,6 @@ fn read_line(stream: &mut UnixStream, maximum: usize) -> Result<Vec<u8>, ReadLin
             }
             Err(error) => return Err(ReadLineError::Io(error)),
         }
-    }
-}
-
-enum GateResult {
-    Accepted,
-    Duplicate,
-    StaleSource,
-}
-
-#[derive(Default)]
-pub struct PublisherGate {
-    largest_sequence: HashMap<PublisherIdentity, u64>,
-    greeted: HashMap<PublisherIdentity, ()>,
-}
-
-impl PublisherGate {
-    fn accept(&mut self, message: &PublisherEnvelope) -> GateResult {
-        let source = PublisherIdentity {
-            id: message.publisher.id.clone(),
-            generation: message.publisher.generation.clone(),
-            seq: 0,
-        };
-        if message.kind != PublisherKind::Hello && !self.greeted.contains_key(&source) {
-            return GateResult::StaleSource;
-        }
-        let largest = self.largest_sequence.entry(source.clone()).or_default();
-        if message.publisher.seq < *largest {
-            return GateResult::StaleSource;
-        }
-        if message.publisher.seq == *largest {
-            return GateResult::Duplicate;
-        }
-        *largest = message.publisher.seq;
-        if message.kind == PublisherKind::Hello {
-            self.greeted.insert(source, ());
-        }
-        GateResult::Accepted
     }
 }
 

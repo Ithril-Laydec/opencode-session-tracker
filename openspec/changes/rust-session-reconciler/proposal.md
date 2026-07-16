@@ -7,7 +7,7 @@ Replace shared state with Rust ownership for reliable live status, location, and
 ## User-Visible Behavior
 
 - Polybar polls the already-materialized daemon snapshot once per second.
-- Raw events are the sole semantic input; duplicates and stale local deliveries are rejected by publisher sequence.
+- Raw events are the sole semantic input; the plugin uses lossy at-most-one-attempt fire-and-forget delivery with valid sequence gaps, including queue-full, outage, and process-shutdown loss, while daemon arrival order/high-water remains authoritative.
 - No event creates no newly live semantic state; missed or reordered OpenCode events are accepted limitations.
 - Track workspace/monitor movement; latest real location is preferred for restoration.
 - `st` and `sessions-track` preserve current behavior.
@@ -31,7 +31,7 @@ Replace shared state with Rust ownership for reliable live status, location, and
 
 ### New Capabilities
 - `session-reconciler`: durable intent, semantic/liveness reconciliation, and snapshot projection.
-- `session-observation-publisher`: versioned, deduplicated plugin observations with publisher/process incarnations.
+- `session-observation-publisher`: versioned, bounded one-way plugin observations with publisher/process incarnations.
 - `session-tracker-consumers`: daemon-backed `st`, `sessions-track`, restore, and Polybar interfaces.
 
 ### Modified Capabilities
@@ -39,7 +39,7 @@ None; `openspec/specs/` has no existing capability specs.
 
 ## Approach
 
-One Tokio reducer receives bounded NDJSON raw events, serializes materialized SQLite facts, recomputes only affected roots and descendants on event arrival, and atomically writes an XDG-runtime snapshot. The plugin never inventories or queries OpenCode SDK state. `/proc`/Kitty/i3 validation remains liveness-only and never confirms semantics. Historical backfill remains non-live. Use `session-reconciler.db`; retain the old DB for rollback/debugging.
+One Tokio reducer receives bounded NDJSON raw events, serializes materialized SQLite facts before liveness, recomputes only affected roots and descendants on event arrival, and atomically writes an XDG-runtime snapshot. The plugin validates, queues, and attempts each event once without reading publisher replies; failures are dropped. `/proc`/Kitty/i3 validation gates projection only and never confirms semantics. Historical backfill remains non-live. Use `session-reconciler.db`; retain the old DB for rollback/debugging.
 
 ## Affected Areas
 

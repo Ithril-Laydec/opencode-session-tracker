@@ -1,6 +1,90 @@
 # Apply Progress: Rust Session Reconciler
 
-## E1 Gate Correction — Single Coverage Repair
+## E7b Architecture Decision #7347 — True Fire-and-Forget
+
+**Status:** Code implementation checks pass, but independent gate #7396 was
+blocked by stale active artifacts. Documentation-only correction #7621 is
+awaiting independent review; no PASS is preclaimed. Offline and uncommitted;
+install/restart/live smoke remains explicitly out of scope.
+This section is the active contract and supersedes the acknowledgement-driven
+E7b corrections below; those sections are historical/non-normative.
+
+- The TypeScript hook validates/extracts the exact ten-event EventV2 matrix,
+  assigns a sequence once, enqueues non-blockingly, and returns without waiting
+  for transport. The background sender performs at most one bounded
+  connect/write attempt per message and drops failures; later events continue.
+- The first event is an `event` message, not a hello. It carries
+  envelope identity, raw name/properties, session identity, and sequence one.
+  Queue-full gaps are valid. Stop drops queued events and makes at most one
+  best-effort goodbye attempt; queued events may be dropped immediately and no
+  later event is accepted. Shutdown does not drain or wait for queued work.
+- Publisher acknowledgements, reply reads, response/error taxonomy, retries,
+  backoff, held events, rehello, `SOURCE_NOT_READY`, `STALE_SOURCE` recovery,
+  reservations, and the temporary runtime observer were removed from active
+  publisher behavior. RPC replies remain unchanged.
+- The daemon validates the same shape before actor mutation, materializes
+  semantics/high-water before liveness, retains facts in a non-projectable
+  pending source, and projects only after collector validation. Missed events
+  are an accepted lossy-transport limitation.
+
+### Strict-TDD evidence
+
+| Task | RED | GREEN | Refactor |
+|---|---|---|---|
+| One-way publisher | ✅ Replaced acknowledgement/retry tests with pending-hook, one-attempt/drop, gap, queue, stop, and ten-event matrix tests. | ✅ Focused Bun publisher suite passes; first event is seq 1 and no hello/ack is emitted. | ✅ Removed observer and retry state from `publisher.ts`; Unix transport closes after one write. |
+| Pre-liveness materialization | ✅ Changed actor integration to send event without hello/collector readiness. | ✅ Event persists before liveness, remains absent from projection, then projects after validation. | ✅ Store high-water and semantic transaction are independent of active binding; liveness remains projection-only. |
+| One-way IPC / RPC separation | ✅ Replaced publisher ack/disconnect tests with one-way socket and unchanged RPC reply tests. | ✅ One-way ten-event, malformed-drop, and RPC tests pass. | ✅ Publisher branch no longer writes replies; RPC branch retains bounded replies. |
+
+### Current verification
+
+- Focused Bun: **8 passed**; typecheck passed.
+- Focused Rust actor: **30 passed**; one-way IPC: **4 passed**; RPC dispatch:
+  **2 passed**; service: **14 passed**.
+- Full Bun: **145 passed**; typecheck passed. Full Rust: **48 library tests plus
+  all integration targets passed**, 0 failures/0 doctests. `cargo fmt --check`,
+  `cargo clippy --all-targets --locked -- -D warnings`, and `git diff --check`
+  passed. No active publisher retry/ack/observer symbols remain in source.
+- E7/C7/Cutover/Rollback remain unchecked.
+
+### Finding #7396 / correction #7621 chronology
+
+- Implementation checks: complete and green (Bun/Rust/typecheck/fmt/clippy/diff);
+  these are evidence only and are not the independent gate.
+- Independent gate #7396: **blocked on active OpenSpec contradictions and false
+  fresh-final-gate chronology**, despite green code checks.
+- Documentation correction #7621: **in progress, awaiting independent review**;
+  no final PASS is claimed here.
+
+## E7b Automatic Corrective Rerun — Finding #7376
+
+**Status:** Corrected offline; fresh read-only gate remains pending. Strict TDD;
+no install, restart, signal, live mutation, or commit.
+
+- Shutdown is explicitly lossy: `stop()` rejects future events, clears queued
+  messages immediately, allows only a naturally in-flight write to finish, and
+  schedules at most one goodbye attempt without waiting for it. Queued events
+  may be lost exactly like queue-full, outage, or write failure.
+- Legacy `hello` remains parseable only as an inert compatibility kind. It does
+  not create pending bindings, event sources, liveness, restore authority,
+  projection, or semantic state. The TypeScript publisher never emits hello.
+- Removed `publisher_retries` from runtime metrics and status DTOs. Publisher
+  messages—including malformed/unsupported/oversized input—receive no reply;
+  RPC requests retain replies. Active source audit found no retry, ack,
+  `SOURCE_NOT_READY`, `STALE_SOURCE`, held-event, observer, or gate symbols.
+- Added explicit pending-queue shutdown-drop, bounded stop, inert-hello, and
+  no-publisher-reply tests. The exact ten-event matrix and pre-liveness
+  materialization remain green.
+
+## Superseded Historical Evidence — Non-Normative
+
+The E1 and E2 evidence block below is retained as factual historical evidence
+only. It is not an active contract, implementation instruction, or gate result.
+The active authority is architecture decision **#7347** together with the
+current ten-event `session-observation-publisher` and `session-reconciler`
+specifications. No obsolete retry, acknowledgement, 15-event, legacy-v2, or
+hello-authority statement in this block may override those active artifacts.
+
+### Historical E1 Gate Correction — Single Coverage Repair
 
 **Status:** Complete. The fresh gate failure was a test-evidence defect, not a
 production defect: the prior Rust test only deserialized `EventPayload` and did
@@ -86,11 +170,250 @@ Cutover, and Rollback remain out of scope and unchecked.
 - Mode: no-PR local work-unit; intentionally uncommitted for fresh parent review.
 - Current work unit: E2 correction approved by Engram #7105; RED transport tests exposed missing active contracts, GREEN active tests `bounds raw delivery while the daemon is unavailable or backpressured`, `reconnects with hello and resumes raw events without semantic resync`, and `sends one clean goodbye and ignores events after shutdown` pass; obsolete inventory suite deleted (588 test-line deletions), active `bun test` is 145/145 with no skips, typecheck passes, and only the narrow post-shutdown event guard was corrected in production. E3+ remain untouched; no commit yet.
 
-## Superseding Architecture Status — Event-Only Correction
+## End of Superseded Historical Evidence
+
+## Active Authority Reminder — Event-Only Correction
 
 The implementation and test evidence below is preserved as historical fact. Its completed inventory-specific work (2-second publisher inventories, `InventoryDue` bridge, inventory-only semantic confirmation, five-second semantic degradation, message/cost SDK refresh, and complete-inventory replacement) is **obsolete and scheduled for removal**; it is not active architecture. The active replacement is raw-event transport only: the plugin forwards relevant original events after the first session-ID event binds its source, while the daemon reduces accepted events on arrival into materialized facts and atomically publishes snapshots. It performs no semantic inventory or SDK query. Liveness validation remains separate and cannot create semantic confirmation. C7/current live cutover is **not complete** and remains blocked by this event-only correction.
 
 Historical backfill evidence remains valid only for durable historical intent/metadata; it does not establish live bindings or semantic state.
+
+## Superseded Historical Record — E7b Acknowledgement/Retry/Observer Corrections
+
+The following E7b sections are retained only as historical evidence. They are
+superseded by architecture decision #7347 and are not active requirements.
+
+## E7b Correction — Permission Events and Publisher Error Taxonomy (Superseded)
+
+**Status:** In progress, strict TDD. This corrective slice addresses the
+authorization findings recorded in Engram #7327. It remains offline-only and
+uncommitted.
+
+### Findings and active correction
+
+- The first permission event was previously rejected as
+  `STALE_SOURCE` before collector/liveness validation and was dropped by the
+  publisher. `STALE_SOURCE` is now terminal; the temporary pre-validation
+  response is `SOURCE_NOT_READY`.
+- `permission.asked` is accepted as a raw relevant event. The reducer uses
+  the exact request ID (`properties.id`) and `permission.replied` uses
+  `properties.requestID` plus `reply`; malformed payloads are rejected atomically and
+  the same sequence remains retryable.
+- Internal EventV2 bridge evidence restores `question.asked`,
+  `question.replied`, and `question.rejected` even though the public SDK union
+  omits them. They use `id`/`requestID`, preserve a distinct question set, and
+  reject mismatched or malformed session/request IDs atomically.
+- `session.status` requires nested `properties.status.type`; only `busy`,
+  `retry`, and `idle` are accepted. Permission replies require matching
+  `sessionID`, `requestID`, and `reply` in `once|always|reject`.
+- The publisher holds the exact event envelope behind a temporary readiness
+  failure, retries with bounded backoff without re-hello, and preserves later
+  event ordering. Permanent stale-source failure clears held events and
+  prevents retry/resurrection. Stop clears held events and pending retry
+  state before sending one clean goodbye.
+
+### TDD Cycle Evidence
+
+| Task | Test File | RED | GREEN | Refactor |
+|---|---|---|---|---|
+| E7b permission event acceptance/reduction | `tests/ipc.rs`, `tests/actor.rs`, `src/store.rs` | ✅ Added whitelist, SDK-shaped reducer, malformed atomicity, and pending-readiness tests before implementation. | ✅ Focused IPC, actor, and store tests pass. | ✅ Raw event payload remains unchanged; reducer dispatch is narrow and sequence-aware. |
+| E7b publisher readiness/terminal state machine | `plugin.test.ts` | ✅ Added temporary retry, ordered repeated retry, permanent stale termination, and stop-during-backoff tests. | ✅ Three focused correction tests pass; temporary attempts preserve `publisher.seq`, raw payload, and ordering. | ✅ `SOURCE_NOT_READY` is retryable; `STALE_SOURCE` is terminal; stop clears timers, retry flags, and held events. |
+
+### Focused verification
+
+- `bun test plugin.test.ts --test-name-pattern='(retries temporary source readiness|stopping during source-readiness|terminates permanently stale)'` — **3 passed**.
+- `cargo test --locked --test actor pending_event_returns_temporary_source_not_ready_until_liveness_validation` — **1 passed**.
+- `cargo test --locked --test ipc publisher_socket_validates_and_hands_off_all_relevant_events_with_raw_payload` — **1 passed**.
+- `cargo test --locked --lib store::tests::permission_updated_reduces_the_authoritative_permission_id_and_reply_removes_it` — **1 passed**.
+- `bun test` — **154 passed**, 0 failed; `bun run typecheck` passed.
+- `bun run pack:check` passed; `bun run test:contract` — **6 passed**.
+- Disablement scan for `.(only|skip)()` — no matches.
+- `cargo test --locked --no-fail-fast` — **all tests passed** (49 library, 1 main-exit unit, 29 actor, 21 collectors, 3 config, 1 cutover, 20 IPC, 6 main-exit, 7 paging, 2 RPC, 2 RPC dispatch, 14 service, 2 snapshot, 0 doctests).
+- `cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings`, and `git diff --check` passed.
+
+### Files in this correction
+
+`publisher.ts`, `plugin.test.ts`, `src/ipc.rs`, `src/actor.rs`, `src/store.rs`,
+`src/service.rs`, `tests/ipc.rs`, `tests/actor.rs`, `tests/rpc_dispatch.rs`,
+`tests/service.rs`, `tests/fixtures/opencode-1.18-event-contract.json`, and
+the active `spec.md`, progress, and design contracts. No live process, socket,
+signal, installer, or commit was used.
+
+## E7b Runtime Authority Audit — OpenCode 1.18.1 (#7330)
+
+**Status:** In progress, strict TDD; offline and uncommitted. The earlier
+1.17.15 authority claim is superseded and must not be used for review.
+
+### Provenance
+
+- Read-only runtime inspection found PID 2088774, executable
+  `~/.opencode/bin/opencode`, launched by `~/.local/bin/op` with the personal
+  profile and cwd `~/.dotfiles`; `opencode --version` reports **1.18.1**.
+- The compiled binary has no source tree to import directly. The reproducible
+  source contract is the compatible OpenCode checkout at `~/projects/opencode`,
+  commit `3a938bb6d8b674f8ec8c879486abe0331687c5fd`, revision
+  `github-v1.2.25-1252-g3a938bb6d8`, plus companion `@opencode-ai/sdk` and
+  `@opencode-ai/plugin` **1.2.25**. The source checkout was dirty in unrelated
+  paths, so refresh requires a clean checkout. The repository's nested 1.17.15
+  SDK, gentle 1.17.11 package, and `.opencode` 1.4.7 package were excluded.
+- The hook signature is
+  `Hooks.event?: (input: { event: Event }) => Promise<void>`.
+
+### 1.18 event matrix and correction
+
+| Runtime event | Exact session/request paths | Status |
+|---|---|---|
+| `session.created`, `session.updated`, `session.deleted` | session ID `properties.info.id`; payload is `properties.info: Session` | Accepted; Rust now validates/reads nested `info`. |
+| `session.status` | `properties.sessionID`; `properties.status.type` is `idle`, `retry`, or `busy` | Accepted. |
+| `session.idle` | `properties.sessionID` | Accepted. |
+| `permission.asked` | `properties.sessionID`; pending ID `properties.id`; permission request fields | Accepted; exact pending semantics. |
+| `permission.replied` | `properties.sessionID`; resolved ID `properties.requestID`; reply `once|always|reject` | Accepted; exact removal semantics. |
+| `question.asked` | `properties.sessionID`, request ID `properties.id`, `questions[]` | Accepted from internal EventV2 bridge; adds only that question request. |
+| `question.replied` | `properties.sessionID`, `properties.requestID`, `answers[]` | Accepted from internal EventV2 bridge; removes only that request. |
+| `question.rejected` | `properties.sessionID`, `properties.requestID` | Accepted from internal EventV2 bridge; removes only that request. |
+| permission v2 and question v2 names | No compatible evidence | Rejected; not forwarded. |
+
+The fixture `tests/fixtures/opencode-1.18-event-contract.json` records the
+version, reproducible source commit/paths, hook signature, EventV2 bridge path,
+exact event matrix, refresh procedure, and unsupported names. Its Bun contract
+test compares the accepted names to the publisher export so future tests cannot
+silently use the old simplified 1.17 matrix.
+
+### Authority-audit TDD evidence
+
+| Task | RED | GREEN | Refactor |
+|---|---|---|---|
+| Restore internal question EventV2 lifecycle | ✅ Question bridge/source evidence and malformed/same-sequence tests exposed the over-narrow public-SDK matrix. | ✅ Bun/Rust accepted matrix is exactly ten events, including question asked/replied/rejected; unsupported v2 names are rejected. | ✅ Distinct question set and raw payload forwarding retained; no SDK query/reconstruction. |
+| Replace unsupported v2 event assumptions | ✅ Unsupported `question.v2.rejected` boundary test and fixture mismatch exposed the stale matrix. | ✅ Bun/Rust reject unsupported v2 names. | ✅ Removed compatibility aliases rather than forwarding guessed events. |
+| Align session lifecycle payloads | ✅ Existing simplified direct `parentID`/metadata fixtures failed once exact nested `properties.info` validation was applied. | ✅ Rust actor/store fixtures and runtime reducer now use `info: Session`; `rpc_dispatch` uses the exact shape. | ✅ No direct-field fallback remains for lifecycle events. |
+| Pin runtime provenance | ✅ Added fixture source/version/commit/refresh contract without binary hash authority. | ✅ Bun contract test passes and records source commit, paths, bridge, and SDK 1.2.25. | ✅ Uses home-relative provenance and explicitly requires a clean source refresh. |
+| Align nested status/strict permission lifecycle | ✅ Added nested status invalid-shape, same-sequence retry, permission session/reply/response, and unrelated-request tests. | ✅ Actor/store accept exact nested status and strict permission IDs/replies atomically. | ✅ Legacy guessed aliases removed from active reducers; retry protocol unchanged. |
+
+### Verification after authority alignment
+
+- `bun test` — **153 passed**, 0 failed; `bun run typecheck` passed.
+- Focused Rust actor — **29 passed**; IPC — **18 passed**; RPC dispatch — **1 passed**.
+- Full Rust/fmt/clippy/package/contract/disablement checks pass as recorded above.
+
+### Final offline review after protocol repair
+
+- Reviewed the complete uncommitted diff and confirmed the active implementation
+  contains the two-phase gate, exact ten-event matrix, and opt-in redacted
+  observer. Remaining `question.v2.rejected` and generic `response` matches are
+  historical/negative-test or unrelated RPC terminology, not active legacy
+  permission lifecycle handling.
+- Worktree is intentionally uncommitted. No live process, socket, installer,
+  restart, signal, or host mutation was used.
+- E7b implementation has a fresh corrective rerun pending gate/runtime
+  attestation; the next step is `sdd-verify`/review, with manual runtime
+  attestation only if explicitly authorized.
+
+## E7b Final Protocol Repair — Two-Phase Gate and Runtime Observer (#7337)
+
+**Status:** In progress, strict TDD; offline and uncommitted.
+
+### Two-phase gate state machine
+
+`PublisherGate` now has `reserve -> actor/store -> commit|release` semantics.
+Reservation tracks at most one in-flight sequence per `(publisher_id,
+generation)`. Same-source later sequences receive deterministic
+`SOURCE_NOT_READY` and cannot overtake. Successful actor/store replies commit
+the high-water sequence before the IPC reply is written; reply disconnects
+therefore leave the sequence committed. `SOURCE_NOT_READY`, queue failure,
+validation rejection, or actor failure releases the reservation. A permanent
+`STALE_SOURCE` reply still terminates the publisher-side retry path, and stop
+clears held/backoff state.
+
+### Integration proof
+
+- Added real managed-daemon IPC → `PublisherGate` → actor/store coverage:
+  hello accepted; first event receives `SOURCE_NOT_READY`; gate high-water is
+  not consumed; collector transitions live; identical sequence retries and is
+  materialized; later sequence then flows in order.
+- Added IPC gate proof that a pre-commit actor rejection releases the same
+  sequence for retry.
+- Added gate unit proof for one in-flight reservation, higher-sequence
+  blocking, release, commit, and duplicate classification.
+
+### Opt-in redacted observer
+
+The observer was redesigned in the corrective rerun below: it is disabled by
+default and uses only the boolean `SESSION_TRACKER_HOOK_OBSERVER=1`. Its fixed
+path is `$XDG_RUNTIME_DIR/opencode-session-reconciler/hook-shapes.jsonl` (or a
+platform fallback), with no arbitrary path input. The runtime directory must be
+current-user-owned mode `0700`; the file uses `O_NOFOLLOW`, mode `0600`, and
+regular-file/current-owner checks. Hook calls enqueue only bounded recursive
+key/type shapes; a deferred single writer drops on full, stops at 1,024 bytes or
+128 records, and never logs values, IDs, paths, prompts, answers, metadata
+values, raw payloads, or errors. Runtime attestation remains pending and is not
+source-contract authority.
+
+## E7b Automatic Corrective Rerun — Finding #7339
+
+**Status:** Corrected offline; fresh gate/runtime attestation remains pending.
+Strict TDD evidence is recorded below. C7, Cutover, and Rollback remain
+unchecked. No install, restart, signal, live mutation, or commit was performed.
+
+### Shared-boundary validation
+
+- `PublisherEnvelope::validate` now validates the complete source-backed event
+  shape before `PublisherGate::reserve`; malformed events cannot reserve a
+  sequence or reach actor/store/materialization.
+- Every event session ID is required and must match the envelope. Session
+  lifecycle uses nested `info.id`; status/idle and permission/question events
+  use nested `sessionID`. Retry status requires numeric `attempt` and `next`
+  plus string `message`.
+- Source evidence is pinned in `tests/fixtures/opencode-1.18-event-contract.json`
+  and the compatible checkout: `packages/schema/src/session-id.ts` brands
+  `ses...` and generates `ses_...`; `packages/schema/src/v1/permission.ts`
+  brands `per...` and generates `per_...`; `packages/schema/src/v1/question.ts`
+  brands `que...` and generates `que_...`. The validator follows those branded
+  prefixes and accepts source-backed optional tool/message/multiple/custom
+  fields without reconstructing semantics.
+- Session info ID mismatch/malformed info, status/idle shape errors,
+  permission request/reply errors, and question request/reply/rejection errors
+  are rejected atomically. The malformed boundary test proves a corrected
+  identical sequence succeeds, demonstrating no gate reservation/high-water
+  consumption.
+
+### Observer architecture and cleanup
+
+- Tests cover disabled/no file, fixed path, symlink refusal, nested arrays and
+  sensitive-value absence, queue dropping, size bound, nonfatal write failure,
+  and no synchronous file creation during `observe`. Cleanup: unset the
+  boolean, optionally flush only in a disposable test/attestation process,
+  then remove the fixed runtime file and directory.
+
+### Concurrent gate trace
+
+- `concurrent_socket_clients_are_serialized_without_gate_overtake_or_double_commit`
+  uses two real Unix-socket clients, a delayed first actor callback, channels,
+  and an `Arc<Mutex<PublisherGate>>`. Sequence 2 enters first and blocks; the
+  simultaneous sequence 3 cannot overtake; release commits sequence 2, then
+  sequence 3 is accepted. The trace is `[2, 3]`; joins have one-second
+  timeouts and no sleeps.
+- Existing real actor/store proof covers temporary `SOURCE_NOT_READY` release,
+  identical retry, later ordering, actor failure release, durable success before
+  reply disconnect, and terminal `STALE_SOURCE` behavior.
+
+### Strict-TDD evidence
+
+| Task | RED | GREEN | Refactor |
+|---|---|---|---|
+| Shared EventV2 boundary validation | ✅ Added malformed boundary cases and same-sequence correction proof; initial suite exposed legacy fixtures missing exact session fields. | ✅ Validation runs before reserve; corrected event succeeds; actor/store suites remain green. | ✅ Centralized validator in `src/ipc.rs`; actor keeps semantic validation for direct reducer tests while IPC is the production shared boundary. |
+| Safe observer redesign | ✅ Added no-file, symlink, queue, redaction, size, and asynchronous-write tests. | ✅ 19 focused Bun tests and typecheck pass. | ✅ Fixed boolean enablement, private runtime path, `O_NOFOLLOW`, bounded queue/file, and nonfatal single writer. |
+| Real socket concurrency proof | ✅ Added delayed callback and simultaneous later-sequence client test. | ✅ IPC suite passes 22/22 with trace `[2, 3]`. | ✅ Uses channels and serialized gate ownership; no timing sleeps. |
+
+### Corrective verification
+
+- `bun test plugin.test.ts` — **19 passed**, 0 failed; `bun run typecheck` passed.
+- Focused Rust actor — **29 passed**; IPC — **22 passed**; RPC dispatch — **2 passed**; service — **14 passed**.
+- Full Bun/Rust, package/contract, no-skips, fmt, all-target clippy, and diff
+  checks were refreshed: Bun **156 passed**, Rust **49 library + all integration
+  targets passed** with 0 failures/0 doctests, `bun run typecheck`, package dry
+  run, package contract, `cargo fmt --check`,
+  `cargo clippy --all-targets --locked -- -D warnings`, and `git diff --check`
+  all passed. No `only`/`skip` matches were found.
 
 ## Superseded Historical Record — Non-Normative (All Remaining Sections)
 
@@ -2828,3 +3151,184 @@ E6 is complete and remains uncommitted pending fresh review. No production
 files changed. E7, C7, Cutover, and Rollback remain incomplete. No daemon,
 publisher, OpenCode, Polybar, i3, Kitty, restore, installer, systemd, signal,
 restart, real database, push, PR, or live/session action was performed.
+
+## E7b: Current OpenCode Event-Only Validation
+
+**Status:** **BLOCKED** — bounded read-only validation did not observe an
+accepted raw event from the current OpenCode source, so no event transition or
+snapshot projection can be claimed. E7/C7 remain unchecked.
+
+### Scope and Provenance
+
+- The current candidate process was the resumed gentle-ai OpenCode instance
+  (`opencode -s …`, PID `2004756`, start ticks `14573223`, profile
+  `gentle-ai`, config directory `ai/opencode-gentle-ai`). Other OpenCode
+  instances were observed only for source isolation and were not touched.
+- The profile's `plugins/session-tracker.ts` is a symlink to the committed
+  `ai/opencode-plugins/session-tracker/plugin.ts`; its redacted source hash is
+  `45a813db8f6c…`, and the nested source HEAD is
+  `6a225a463a67f2252c1cdfe7a3e4106dec66b5a2`. The daemon has an active binding
+  for PID `2004756` with redacted publisher/source hash `ba53faa97a…`, proving
+  source provenance at the daemon boundary without exposing session IDs.
+- This provenance is not treated as event evidence: the current source's
+  accepted sequence remained `0`, with no `event_source` row and no
+  materialized event rows.
+
+### Bounded Read-Only Evidence
+
+- Daemon status remained queryable with generation
+  `014196d8-616b-4a61-ba65-b6970fa58bbe`, revision `1`, zero collector and
+  snapshot failures, and exact `paging_v1` capabilities. During the bounded
+  observation window accepted-message count moved `71 → 75`; rejected count
+  remained `1` and no restart/crash loop was observed.
+- Read-only schema-v3 aggregates showed 22 publisher sources, 5 active
+  bindings, 0 event sources, 0 materialized event sessions, 0 semantic
+  requests, and 8,623 durable intent rows. The current source had one active
+  binding, sequence `0`, zero materialized rows, and no semantic status.
+- The complete snapshot remained schema-v1, matched the daemon generation,
+  stayed at revision `1`, was fresh, and contained no projected slots.
+- The inspected read-only Polybar path returned `{}` from the snapshot reader.
+  Design-9 rendering produced only workspace/focus formatting and no session
+  color/overline, consistent with the empty snapshot; it did not start or
+  reload Polybar. The renderer's `i3-msg -t get_workspaces` call was read-only.
+- The bounded daemon journal query returned no entries. Existing other active
+  bindings (PIDs `1824057`, `2531258`, `2667153`, `2726671`) remained separate;
+  their traffic was not used as current-source evidence. The single rejected
+  message was nonfatal, but cannot be attributed to a source from aggregate
+  counters alone.
+
+### Missing Evidence and Boundary
+
+- Missing: an accepted raw lifecycle/metadata or status event from PID
+  `2004756`, monotonic sequence advance, `event_source` activation,
+  materialized state, a Busy/Idle transition, an atomic revision/slot change,
+  and a corresponding non-empty Polybar state.
+- No synthetic publisher envelope was sent. No DB/RPC mutation, process/service
+  action, installer, rebuild, restart, reload, signal, OpenCode-other-instance,
+  restore, i3, Kitty, Polybar, workspace, push, PR, source, or test change was
+  performed.
+- Only `apply-progress.md` is changed by this E7b evidence update;
+  `tasks.md` remains unchanged and E7, C7, Cutover, and Rollback remain
+  unchecked. Evidence remains uncommitted pending a fresh gate.
+
+## E7b Isolated Attempt After #7322
+
+**Status:** **BLOCKED** — isolation removed the old-instance noise, but the
+current source still produced no accepted raw event during the bounded natural
+conversation/subagent observation. No E7/C7 checkbox is changed.
+
+### Isolation and Runtime Provenance
+
+- Process enumeration found exactly one OpenCode process: the current resumed
+  gentle-ai instance, PID `2088774`, start ticks `14629972`, with the expected
+  profile/config. No other OpenCode process remained to contaminate evidence.
+- The profile source path resolved to the committed event-only plugin at nested
+  HEAD `6a225a463a67f2252c1cdfe7a3e4106dec66b5a2`. The daemon created a new
+  redacted source binding `a22c091e8b…` for PID `2088774`, proving the current
+  process reached the daemon boundary.
+- OpenCode startup logs for this run showed the profile configuration loading
+  successfully and no current-run `failed to load plugin` diagnostic. The
+  committed plugin symlink/source was inspected; no source or runtime file was
+  changed.
+
+### Isolated Read-Only Evidence
+
+- Before/during observation, daemon generation remained
+  `014196d8-616b-4a61-ba65-b6970fa58bbe`, revision `1`, with zero collector and
+  snapshot failures. Accepted messages moved `98 → 100`; rejected remained
+  `7`; the daemon stayed queryable and exact `paging_v1` remained intact.
+- Schema-v3 aggregates at the isolated baseline were 23 publisher sources, 6
+  bindings, 0 event sources, 0 materialized event sessions, 0 semantic
+  requests, and 8,623 intent rows. The current source remained active with
+  sequence `0`, no `event_source`, no materialized row, and no semantic state.
+- The complete snapshot remained fresh schema-v1, generation-matched,
+  revision `1`, and empty. No slot/color transition or unrelated-slot
+  retention evidence could be produced.
+- The prior read-only Polybar validation remains applicable: snapshot reader
+  returned `{}`, and design-9 rendered only workspace/focus formatting. No
+  Polybar or desktop action ran.
+- No daemon journal entries, panic, fatal error, restart loop, or service
+  instability appeared in the bounded observation. Historical/inactive source
+  rows were not counted as current evidence.
+
+### Missing Evidence and Root Cause Boundary
+
+- Still missing: accepted event envelope, sequence advance above zero,
+  `event_source` activation, materialized session/status, Busy/Idle transition,
+  revision/slot change, and non-empty matching Polybar state.
+- The current process reaches the daemon and has no logged plugin-load failure,
+  but its publisher emits no accepted event traffic. This is now a real
+  runtime-validation blocker requiring source/runtime diagnosis outside this
+  authorized read-only scope; do not repair or reinstall here.
+- No synthetic envelope, DB/RPC mutation, install/rebuild, restart/reload,
+  signal, service action, other-instance action, restore, i3, Kitty, Polybar,
+  workspace action, source/test change, or commit was performed.
+- Only `apply-progress.md` changed; `tasks.md` remains unchanged and E7, C7,
+  Cutover, and Rollback remain unchecked. Evidence remains uncommitted.
+
+## E7b Publisher Diagnosis and Offline TDD Correction — #7324
+
+**Status:** Offline correction complete and independently green; live E7b
+revalidation is still required after a later manual reload. E7/C7 remain
+unchecked and no install/restart/reload was performed.
+
+### Authoritative Runtime Contract
+
+- The locally available runtime package is `@opencode-ai/plugin`/SDK
+  **1.17.15** under `.config/opencode/node_modules`; this is retained only as
+  superseded historical evidence and is not runtime authority. The active
+  contract is the source-based 1.18/EventV2 evidence recorded above.
+- The SDK defines `session.created|updated|deleted` as
+  `properties.info: Session` with the session ID at `info.id`; `session.status`
+  as `properties.sessionID` plus `status: {type: busy|retry|idle, ...}`;
+  `session.idle` as `properties.sessionID`; `permission.asked` as a request
+  with `id` and `sessionID`; and `permission.replied` with `sessionID`,
+  `requestID`, and `reply`. Internal EventV2 source defines the question
+  lifecycle; v2 aliases remain unsupported.
+
+### Root Cause / Call Path
+
+`OpenCode event bus → Hooks.event({event}) → createSessionTrackerHooks.event
+→ publisher.publishEvent → activate() → enqueue hello + event → Unix transport
+→ daemon actor`. On the first natural event, the publisher sent `hello` and the
+raw event back-to-back. The daemon accepts hello as a pending association, but
+the event arrived before its collector validation, so actor
+`can_accept_event(...)` returned `STALE_SOURCE`. The publisher counted the
+rejection as generic recovery, dropped the rejected current event, scheduled a
+rehello, and never retried that event. This exactly explains hello/binding with
+sequence 0, no `event_source`, no materialized row, and no snapshot slot.
+
+### Correction
+
+- `STALE_SOURCE` event replies are now retained in the bounded held-event queue
+  and retried on validation backoff **without** an unnecessary rehello.
+  Transport/other rejection recovery remains unchanged and still rehellos.
+- Added the source-supported `permission.asked` event while preserving raw
+  event properties and removing unsupported aliases. No inventory, SDK
+  query, resync, periodic semantic confirmation, or semantic reconstruction was
+  added.
+
+### Strict-TDD Evidence
+
+| Slice | RED | GREEN | Refactor/coverage |
+|---|---|---|---|
+| First actual `session.status` rejected as `STALE_SOURCE` | New test failed because the rejected event was dropped; observed output ended at `hello,event,hello`. | Same test passes after retaining the event; output is `hello,event,event`, with raw status properties unchanged. | No rehello on validation retry; transport recovery test remains `hello,event,hello,event`. |
+| Source/EventV2 event shapes | Superseded historical matrix used `permission.updated` and omitted question events. | Active matrix covers permission asked/replied and question asked/replied/rejected with unchanged properties. | Source-based EventV2 bridge evidence is authoritative; no semantic reconstruction. |
+| Irrelevant/malformed events | New safety test covers message.updated, missing session IDs, incomplete session info, and incomplete permission payloads. | All are ignored without binding, SDK calls, or transport output. | Existing no-inventory/no-query coverage remains green. |
+
+### Verification and Boundary
+
+- Focused RED/GREEN tests passed.
+- Full `bun test`: **148 passed**, 0 failed.
+- `bun run typecheck`: passed.
+- `bun run test:contract`: **6 passed**, 0 failed.
+- `bun run pack:check`: passed; 17 package files.
+- Rust tests were not rerun because the daemon envelope contract was unchanged.
+- `git diff --check`: passed; no commit was created.
+- Changed implementation/test files: `publisher.ts`, `plugin.test.ts`; changed
+  evidence file: `openspec/changes/rust-session-reconciler/apply-progress.md`.
+  `tasks.md` remains unchanged; E7/C7/Cutover/Rollback remain unchecked.
+- Later required step: review the offline diff, then reinstall/reload only after
+  separate authorization, manually reload the current OpenCode instance, and
+  rerun isolated natural-event E7b validation. No independent final PASS is
+  claimed now.

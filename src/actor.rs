@@ -41,7 +41,6 @@ pub struct RuntimeMetrics {
 struct RuntimeMetricsInner {
     publisher_accepted: AtomicU64,
     publisher_rejected: AtomicU64,
-    publisher_retries: AtomicU64,
     ipc_reply_failures: AtomicU64,
     snapshot_failures: AtomicU64,
     snapshot_retry_pending: AtomicBool,
@@ -60,20 +59,12 @@ impl RuntimeMetrics {
             .fetch_add(1, Ordering::Relaxed);
     }
 
-    pub fn record_publisher_retry(&self) {
-        self.inner.publisher_retries.fetch_add(1, Ordering::Relaxed);
-    }
-
     pub fn publisher_accepted(&self) -> u64 {
         self.inner.publisher_accepted.load(Ordering::Relaxed)
     }
 
     pub fn publisher_rejected(&self) -> u64 {
         self.inner.publisher_rejected.load(Ordering::Relaxed)
-    }
-
-    pub fn publisher_retries(&self) -> u64 {
-        self.inner.publisher_retries.load(Ordering::Relaxed)
     }
 
     pub fn record_ipc_reply_failures(&self, failures: u64) {
@@ -110,10 +101,6 @@ impl RuntimeMetrics {
 
 pub enum Command {
     Publisher(PublisherEnvelope),
-    PublisherAwait {
-        message: PublisherEnvelope,
-        reply: Sender<PublisherHandling>,
-    },
     Liveness {
         binding: BindingId,
         outcome: CollectorOutcome<Location>,
@@ -124,12 +111,6 @@ pub enum Command {
         operation: RpcOperation,
         reply: Sender<ReplyEnvelope>,
     },
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum PublisherHandling {
-    Accepted,
-    StaleSource,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -235,11 +216,6 @@ impl Actor {
     pub fn handle(&mut self, command: Command, now: Timestamp) -> Result<(), ActorError> {
         match command {
             Command::Publisher(message) => self.handle_publisher(message, now),
-            Command::PublisherAwait { message, reply } => {
-                let outcome = self.handle_publisher_for_response(message, now)?;
-                let _ = reply.send(outcome);
-                Ok(())
-            }
             Command::Liveness { binding, outcome } => {
                 if let Some(index) = self
                     .pending
@@ -270,6 +246,10 @@ impl Actor {
                     CollectorOutcome::Live(_)
                     | CollectorOutcome::Absent
                     | CollectorOutcome::TransientError => {}
+                }
+                if self.reducer.state(&binding) == Some(BindingState::Dead) {
+                    self.active_sources
+                        .retain(|active| active.binding != binding);
                 }
                 self.dirty_roots.push(binding.session_id.clone());
                 Ok(())
@@ -499,7 +479,6 @@ impl Actor {
                 dropped_messages: 0,
                 rejected_messages: self.metrics.publisher_rejected(),
                 pending_publishers: self.pending.len() as u64,
-                publisher_retries: self.metrics.publisher_retries(),
                 collector_failures: 0,
                 ipc_reply_failures: self.metrics.ipc_reply_failures(),
                 snapshot_failures: self.metrics.snapshot_failures(),
@@ -630,18 +609,6 @@ impl Actor {
         candidates
     }
 
-    pub fn handle_publisher_for_response(
-        &mut self,
-        message: PublisherEnvelope,
-        now: Timestamp,
-    ) -> Result<PublisherHandling, ActorError> {
-        match self.handle_publisher(message, now) {
-            Ok(()) => Ok(PublisherHandling::Accepted),
-            Err(ActorError::StaleSource) => Ok(PublisherHandling::StaleSource),
-            Err(error) => Err(error),
-        }
-    }
-
     fn handle_publisher(
         &mut self,
         message: PublisherEnvelope,
@@ -661,30 +628,22 @@ impl Actor {
         message: PublisherEnvelope,
         now: Timestamp,
     ) -> Result<(), ActorError> {
-        message
-            .validate()
-            .map_err(|error| ActorError::InvalidMessage(error.message))?;
         let binding = binding_from(&message)?;
         let source = source_from(&message);
         match message.kind {
             PublisherKind::Hello => {
-                self.remember_pending(PendingAssociation {
-                    binding,
-                    source,
-                    profile: message.profile,
-                    cwd: message.cwd,
-                });
+                // Obsolete one-way publisher kind: never creates authority.
             }
             PublisherKind::Event => {
                 let event: crate::ipc::EventPayload =
                     decode_payload(&message.payload, "invalid event payload")?;
                 validate_event(&event)?;
-                if !self
-                    .reducer
-                    .can_accept_event(&binding, &source, message.publisher.seq)
-                {
-                    return Err(ActorError::StaleSource);
-                }
+                self.remember_pending(PendingAssociation {
+                    binding: binding.clone(),
+                    source: source.clone(),
+                    profile: message.profile.clone(),
+                    cwd: message.cwd.clone(),
+                });
                 let reduction =
                     self.store
                         .reduce_event(&source, &event, message.publisher.seq, now.unix_ms)?;
@@ -693,17 +652,10 @@ impl Actor {
                 }
                 debug_assert_eq!(
                     self.reducer
-                        .accept_event(&binding, source.clone(), message.publisher.seq),
+                        .record_event_sequence(source.clone(), message.publisher.seq),
                     ObservationResult::Accepted
                 );
                 self.dirty_roots.extend(reduction.affected_roots);
-                if !self
-                    .active_sources
-                    .iter()
-                    .any(|active| active.source == source)
-                {
-                    self.active_sources.push(ActiveSource { binding, source });
-                }
             }
             PublisherKind::Goodbye => {
                 let _: GoodbyePayload =
@@ -761,6 +713,9 @@ impl Actor {
                 let association = self.pending.remove(index);
                 self.store
                     .set_binding_state(&association.binding, BindingState::Dead)?;
+                self.active_sources
+                    .retain(|active| active.binding != association.binding);
+                self.dirty_roots.push(association.binding.session_id);
                 Ok(())
             }
             CollectorOutcome::Live(location) => {
@@ -891,67 +846,143 @@ fn validate_event(event: &crate::ipc::EventPayload) -> Result<(), ActorError> {
         .payload
         .as_object()
         .ok_or_else(|| ActorError::InvalidMessage("event properties must be an object".into()))?;
-    let string_if_present = |name: &str| {
-        object
-            .get(name)
-            .map(|value| value.as_str().filter(|value| !value.is_empty()).is_some())
-            .unwrap_or(true)
-    };
-    if matches!(event.name.as_str(), "session.created" | "session.updated")
-        && ["title", "project", "directory", "cwd", "branch"]
+    if matches!(
+        event.name.as_str(),
+        "session.created" | "session.updated" | "session.deleted"
+    ) {
+        let info = object
+            .get("info")
+            .and_then(serde_json::Value::as_object)
+            .ok_or_else(|| ActorError::InvalidMessage("session event info is required".into()))?;
+        if ["id", "projectID", "directory", "title", "version"]
             .iter()
-            .any(|name| !string_if_present(name))
-    {
-        return Err(ActorError::InvalidMessage(
-            "invalid session metadata in event".into(),
-        ));
+            .any(|name| info.get(*name).and_then(|value| value.as_str()).is_none())
+            || info.get("id").and_then(|value| value.as_str()) != Some(event.session_id.as_str())
+            || info
+                .get("time")
+                .and_then(|value| value.get("created"))
+                .and_then(serde_json::Value::as_i64)
+                .is_none()
+            || info
+                .get("time")
+                .and_then(|value| value.get("updated"))
+                .and_then(serde_json::Value::as_i64)
+                .is_none()
+            || info
+                .get("parentID")
+                .is_some_and(|value| !value.is_null() && value.as_str().is_none())
+        {
+            return Err(ActorError::InvalidMessage(
+                "invalid OpenCode 1.18 session info".into(),
+            ));
+        }
     }
-    if matches!(event.name.as_str(), "session.created" | "session.updated")
-        && ["parentID", "parentId", "parent_id"].iter().any(|name| {
+    if event.name == "session.status" {
+        let status = object.get("status").and_then(serde_json::Value::as_object);
+        let status_type = status
+            .and_then(|status| status.get("type"))
+            .and_then(|value| value.as_str());
+        let valid = match (status, status_type) {
+            (Some(_), Some("busy" | "idle")) => true,
+            (Some(status), Some("retry")) => {
+                status
+                    .get("attempt")
+                    .and_then(|value| value.as_u64())
+                    .is_some()
+                    && status
+                        .get("message")
+                        .and_then(|value| value.as_str())
+                        .is_some()
+                    && status
+                        .get("next")
+                        .and_then(|value| value.as_u64())
+                        .is_some()
+            }
+            _ => false,
+        };
+        if !valid {
+            return Err(ActorError::InvalidMessage(
+                "invalid session status in event".into(),
+            ));
+        }
+    }
+    if event.name == "permission.asked" {
+        let required_string_fields = ["id", "sessionID", "permission"];
+        if required_string_fields.iter().any(|name| {
             object
                 .get(*name)
-                .is_some_and(|value| !value.is_null() && value.as_str().is_none())
-        })
+                .and_then(|value| value.as_str())
+                .is_none_or(str::is_empty)
+        }) || object.get("sessionID").and_then(|value| value.as_str())
+            != Some(event.session_id.as_str())
+            || !object
+                .get("patterns")
+                .is_some_and(serde_json::Value::is_array)
+            || !object
+                .get("metadata")
+                .is_some_and(serde_json::Value::is_object)
+            || !object
+                .get("always")
+                .is_some_and(serde_json::Value::is_array)
+        {
+            return Err(ActorError::InvalidMessage(
+                "invalid permission ask in event".into(),
+            ));
+        }
+    }
+    if event.name == "permission.replied"
+        && (object.get("sessionID").and_then(|value| value.as_str())
+            != Some(event.session_id.as_str())
+            || object
+                .get("requestID")
+                .and_then(|value| value.as_str())
+                .is_none_or(str::is_empty)
+            || !matches!(
+                object.get("reply").and_then(|value| value.as_str()),
+                Some("once" | "always" | "reject")
+            ))
     {
         return Err(ActorError::InvalidMessage(
-            "invalid parent ID in event".into(),
+            "invalid permission reply in event".into(),
         ));
     }
-    if event.name == "session.status"
-        && !matches!(
-            object.get("status").and_then(|value| value.as_str()),
-            Some("busy" | "retry" | "idle")
-        )
-    {
-        return Err(ActorError::InvalidMessage(
-            "invalid session status in event".into(),
-        ));
-    }
-    let request_event = matches!(
+    if matches!(
         event.name.as_str(),
-        "permission.asked"
-            | "permission.replied"
-            | "permission.v2.asked"
-            | "permission.v2.replied"
-            | "question.asked"
-            | "question.replied"
-            | "question.rejected"
-            | "question.v2.asked"
-            | "question.v2.replied"
-            | "question.v2.rejected"
-    );
-    if request_event
-        && !["requestID", "requestId", "request_id", "id"]
-            .iter()
-            .any(|name| {
-                object
-                    .get(*name)
-                    .and_then(|value| value.as_str())
-                    .is_some_and(|value| !value.is_empty())
-            })
+        "question.asked" | "question.replied" | "question.rejected"
+    ) && object.get("sessionID").and_then(|value| value.as_str())
+        != Some(event.session_id.as_str())
     {
         return Err(ActorError::InvalidMessage(
-            "request event is missing request ID".into(),
+            "question session ID does not match envelope".into(),
+        ));
+    }
+    if event.name == "question.asked"
+        && (object
+            .get("id")
+            .and_then(|value| value.as_str())
+            .is_none_or(|value| !value.starts_with("que"))
+            || !object
+                .get("questions")
+                .is_some_and(serde_json::Value::is_array))
+    {
+        return Err(ActorError::InvalidMessage(
+            "invalid question request in event".into(),
+        ));
+    }
+    if matches!(
+        event.name.as_str(),
+        "question.replied" | "question.rejected"
+    ) && (object
+        .get("requestID")
+        .and_then(|value| value.as_str())
+        .is_none_or(|value| !value.starts_with("que"))
+        || (event.name == "question.replied"
+            && !object
+                .get("answers")
+                .is_some_and(serde_json::Value::is_array)))
+    {
+        return Err(ActorError::InvalidMessage(
+            "invalid question reply in event".into(),
         ));
     }
     Ok(())
@@ -1239,7 +1270,15 @@ mod tests {
 
         actor
             .handle(
-                Command::Publisher(publisher(PublisherKind::Hello, 1, json!({}))),
+                Command::Publisher(publisher(
+                    PublisherKind::Event,
+                    1,
+                    json!({
+                        "name": "session.status",
+                        "session_id": HISTORY_PARENT,
+                        "payload": {"status": {"type": "busy"}}
+                    }),
+                )),
                 time(10_000_000),
             )
             .unwrap();
@@ -1261,10 +1300,15 @@ mod tests {
                         "name": "session.created",
                         "session_id": HISTORY_PARENT,
                         "payload": {
-                            "parentID": null,
-                            "title": "Validated live parent",
-                            "project": "/live/project",
-                            "cwd": "/live/project"
+                            "info": {
+                                "id": HISTORY_PARENT,
+                                "projectID": "project-live",
+                                "directory": "/live/project",
+                                "parentID": null,
+                                "title": "Validated live parent",
+                                "version": "1.18.1",
+                                "time": {"created": 1, "updated": 1}
+                            }
                         }
                     }),
                 )),
@@ -1279,7 +1323,7 @@ mod tests {
                     json!({
                         "name": "session.status",
                         "session_id": HISTORY_PARENT,
-                        "payload": {"status": "idle"}
+                        "payload": {"status": {"type": "idle"}}
                     }),
                 )),
                 time(10_000_001),

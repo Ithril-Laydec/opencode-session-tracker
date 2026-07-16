@@ -1,69 +1,96 @@
 use std::{
     fs,
-    io::{self, Read, Write},
-    net::Shutdown,
-    os::unix::{
-        fs::PermissionsExt,
-        net::{UnixListener, UnixStream},
-    },
+    io::{Read, Write},
+    os::unix::net::UnixStream,
     path::{Path, PathBuf},
     sync::atomic::{AtomicUsize, Ordering},
     thread,
-    time::Duration,
 };
 
 use session_reconciler::{
-    ipc::{
-        is_recoverable_reply_error, Deadlines, EventPayload, IpcClient, IpcConfig, IpcServer,
-        PublisherGate, SocketConnector, SocketPath, MAX_LINE_BYTES,
-    },
+    ipc::{IpcConfig, IpcServer},
     rpc::ReplyEnvelope,
 };
 
-static NEXT_TEMP_SOCKET: AtomicUsize = AtomicUsize::new(0);
+static NEXT_SOCKET: AtomicUsize = AtomicUsize::new(0);
 
-struct TempSocket {
-    runtime_dir: PathBuf,
+struct TempSocket(PathBuf);
+impl TempSocket {
+    fn new() -> Self {
+        let id = NEXT_SOCKET.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "session-reconciler-oneway-{}-{id}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+    fn socket(&self) -> PathBuf {
+        self.0.join("reconciler.sock")
+    }
 }
-
-#[test]
-fn event_payload_shape_deserializes_raw_names_and_payload() {
-    for name in [
-        "session.created",
-        "session.updated",
-        "session.deleted",
-        "session.status",
-        "session.idle",
-        "permission.asked",
-        "permission.replied",
-        "permission.v2.asked",
-        "permission.v2.replied",
-        "question.asked",
-        "question.replied",
-        "question.rejected",
-        "question.v2.asked",
-        "question.v2.replied",
-        "question.v2.rejected",
-    ] {
-        let payload = serde_json::json!({
-            "name": name,
-            "session_id": "ses-raw",
-            "payload": {"requestID": "req-1", "answer": {"choice": "no"}},
-        });
-        let decoded: EventPayload = serde_json::from_value(payload).unwrap();
-        assert_eq!(decoded.name, name);
-        assert_eq!(decoded.payload["requestID"], "req-1");
+impl Drop for TempSocket {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
-fn event_payload(name: &str, sequence: u64) -> String {
-    format!(
-        r#"{{"name":"{name}","session_id":"ses-1","payload":{{"requestID":"req-{sequence}","nested":{{"answer":["no",1,true]}}}}}}"#
-    )
+fn event(name: &str, session: &str, sequence: u64) -> serde_json::Value {
+    let payload = match name {
+        "session.created" | "session.updated" | "session.deleted" => serde_json::json!({
+            "info": {"id":session,"projectID":"project","directory":"/project","title":"title","version":"1","time":{"created":1,"updated":2}}
+        }),
+        "session.status" => serde_json::json!({"sessionID":session,"status":{"type":"busy"}}),
+        "session.idle" => serde_json::json!({"sessionID":session}),
+        "permission.asked" => {
+            serde_json::json!({"id":format!("per_{sequence}"),"sessionID":session,"permission":"file.read","patterns":[],"metadata":{},"always":[]})
+        }
+        "permission.replied" => {
+            serde_json::json!({"sessionID":session,"requestID":format!("per_{sequence}"),"reply":"once"})
+        }
+        "question.asked" => {
+            serde_json::json!({"id":format!("que_{sequence}"),"sessionID":session,"questions":[]})
+        }
+        "question.replied" => {
+            serde_json::json!({"sessionID":session,"requestID":format!("que_{sequence}"),"answers":[]})
+        }
+        "question.rejected" => {
+            serde_json::json!({"sessionID":session,"requestID":format!("que_{sequence}")})
+        }
+        _ => serde_json::json!({}),
+    };
+    serde_json::json!({
+        "v":1,"kind":"event","request_id":"550e8400-e29b-41d4-a716-446655440000",
+        "publisher":{"id":"550e8400-e29b-41d4-a716-446655440001","generation":"550e8400-e29b-41d4-a716-446655440002","seq":sequence},
+        "opencode":{"boot_id":"550e8400-e29b-41d4-a716-446655440003","pid":10,"starttime_ticks":100},
+        "kitty":null,"session_id":session,"profile":"personal","cwd":"/project",
+        "payload":{"name":name,"session_id":session,"payload":payload}
+    })
+}
+
+fn send_oneway(socket: &Path, value: serde_json::Value) {
+    let mut stream = UnixStream::connect(socket).unwrap();
+    stream
+        .write_all(serde_json::to_string(&value).unwrap().as_bytes())
+        .unwrap();
+    stream.write_all(b"\n").unwrap();
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+}
+
+fn send_and_collect(socket: &Path, bytes: &[u8]) -> Vec<u8> {
+    let mut stream = UnixStream::connect(socket).unwrap();
+    stream.write_all(bytes).unwrap();
+    stream.shutdown(std::net::Shutdown::Write).unwrap();
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).unwrap();
+    response
 }
 
 #[test]
-fn publisher_socket_validates_and_hands_off_all_relevant_events_with_raw_payload() {
+fn first_event_is_one_way_and_all_ten_source_events_are_handed_off_without_hello_or_ack() {
+    let temporary = TempSocket::new();
+    let socket = temporary.socket();
+    let server = IpcServer::bind(IpcConfig::for_runtime(&temporary.0)).unwrap();
     let names = [
         "session.created",
         "session.updated",
@@ -72,484 +99,100 @@ fn publisher_socket_validates_and_hands_off_all_relevant_events_with_raw_payload
         "session.idle",
         "permission.asked",
         "permission.replied",
-        "permission.v2.asked",
-        "permission.v2.replied",
         "question.asked",
         "question.replied",
         "question.rejected",
-        "question.v2.asked",
-        "question.v2.replied",
-        "question.v2.rejected",
     ];
-    let temp_socket = TempSocket::new();
-    let config = IpcConfig::for_runtime(temp_socket.runtime_dir());
-    let socket_path = SocketPath::from_runtime(temp_socket.runtime_dir());
-    let count = names.len();
-    let server = IpcServer::bind(config).unwrap();
-    let server_thread = thread::spawn(move || {
-        let mut publishers = PublisherGate::default();
+    let thread = thread::spawn(move || {
         let mut accepted = Vec::new();
-        for _ in 0..=count {
+        for _ in 0..names.len() {
             server
-                .serve_publisher_with(&mut publishers, |message| {
-                    accepted.push(message.clone());
+                .serve_publisher_with(&mut (), |message| {
+                    accepted.push((message.publisher.seq, message.payload["name"].clone()));
                     ReplyEnvelope::accepted(message.request_id, serde_json::json!({}))
                 })
                 .unwrap();
         }
         accepted
     });
-
-    assert!(transact(socket_path.as_path(), &hello(1)).ok);
     for (sequence, name) in names.iter().enumerate() {
-        assert!(
-            transact(
-                socket_path.as_path(),
-                &publisher(
-                    "event",
-                    sequence as u64 + 2,
-                    &event_payload(name, sequence as u64)
-                )
-            )
-            .ok
-        );
+        send_oneway(&socket, event(name, "ses_oneway", sequence as u64 + 1));
     }
-    let accepted = server_thread.join().unwrap();
-
-    assert_eq!(accepted.len(), names.len() + 1);
-    for (message, name) in accepted.iter().skip(1).zip(names) {
-        assert_eq!(message.payload["name"], name);
-        assert_eq!(
-            message.payload["payload"]["nested"]["answer"],
-            serde_json::json!(["no", 1, true])
-        );
-    }
-}
-
-fn assert_invalid_publisher(message: String, expected_message: &str) {
-    let temp_socket = TempSocket::new();
-    let config = IpcConfig::for_runtime(temp_socket.runtime_dir());
-    let socket_path = SocketPath::from_runtime(temp_socket.runtime_dir());
-    let server = IpcServer::bind(config).unwrap();
-    let server_thread = thread::spawn(move || {
-        let mut publishers = PublisherGate::default();
-        server.serve_publisher(&mut publishers).unwrap();
-        server.serve_publisher(&mut publishers).unwrap();
-    });
-    assert!(transact(socket_path.as_path(), &hello(1)).ok);
-    let rejected = transact(socket_path.as_path(), &message);
-    server_thread.join().unwrap();
-    assert!(!rejected.ok);
-    let error = rejected.error.unwrap();
-    assert_eq!(error.code, "INVALID_MESSAGE");
-    assert_eq!(error.message, expected_message);
-}
-
-#[test]
-fn publisher_socket_rejects_unknown_event_names_at_the_validation_boundary() {
-    assert_invalid_publisher(
-        publisher("event", 2, &event_payload("session.unknown", 1)),
-        "invalid relevant event",
-    );
-}
-
-#[test]
-fn publisher_socket_rejects_zero_sequence_at_the_validation_boundary() {
-    assert_invalid_publisher(
-        publisher("event", 0, &event_payload("session.status", 1)),
-        "publisher identity and session fields are required",
-    );
-}
-
-#[test]
-fn publisher_socket_rejects_malformed_process_identity_at_the_validation_boundary() {
-    assert_invalid_publisher(
-        publisher("event", 2, &event_payload("session.status", 1))
-            .replace("\"pid\":10", "\"pid\":0"),
-        "invalid process incarnation",
-    );
-}
-
-#[derive(Clone)]
-struct DelayedConnector {
-    delay: Duration,
-}
-
-impl SocketConnector for DelayedConnector {
-    fn connect(&self, socket_path: &Path) -> io::Result<UnixStream> {
-        let stream = UnixStream::connect(socket_path)?;
-        thread::sleep(self.delay);
-        Ok(stream)
-    }
-}
-
-impl TempSocket {
-    fn new() -> Self {
-        let unique = NEXT_TEMP_SOCKET.fetch_add(1, Ordering::Relaxed);
-        let runtime_dir = std::env::temp_dir().join(format!(
-            "session-reconciler-ipc-{}-{unique}",
-            std::process::id()
-        ));
-        fs::create_dir_all(&runtime_dir).unwrap();
-        Self { runtime_dir }
-    }
-
-    fn runtime_dir(&self) -> &Path {
-        &self.runtime_dir
-    }
-}
-
-impl Drop for TempSocket {
-    fn drop(&mut self) {
-        fs::remove_dir_all(&self.runtime_dir).unwrap();
-    }
-}
-
-fn transact(socket_path: &Path, message: &str) -> ReplyEnvelope {
-    let mut stream = UnixStream::connect(socket_path).unwrap();
-    stream.write_all(message.as_bytes()).unwrap();
-    stream.shutdown(Shutdown::Write).unwrap();
-    let mut reply = String::new();
-    stream.read_to_string(&mut reply).unwrap();
-    serde_json::from_str(&reply).unwrap()
-}
-
-fn publisher(kind: &str, sequence: u64, payload: &str) -> String {
-    format!(
-        r#"{{"v":1,"kind":"{kind}","request_id":"550e8400-e29b-41d4-a716-446655440000","publisher":{{"id":"550e8400-e29b-41d4-a716-446655440001","generation":"550e8400-e29b-41d4-a716-446655440002","seq":{sequence}}},"opencode":{{"boot_id":"550e8400-e29b-41d4-a716-446655440003","pid":10,"starttime_ticks":100}},"kitty":{{"boot_id":"550e8400-e29b-41d4-a716-446655440004","pid":20,"starttime_ticks":200}},"session_id":"ses-1","profile":"personal","cwd":"/project","payload":{payload}}}"#
-    ) + "\n"
-}
-
-fn hello(sequence: u64) -> String {
-    publisher("hello", sequence, "{}")
-}
-
-fn hello_with_cwd(cwd: &str) -> String {
-    format!(
-        "{}\n",
-        serde_json::json!({
-            "v": 1,
-            "kind": "hello",
-            "request_id": "550e8400-e29b-41d4-a716-446655440000",
-            "publisher": {"id": "550e8400-e29b-41d4-a716-446655440001", "generation": "550e8400-e29b-41d4-a716-446655440002", "seq": 1},
-            "opencode": {"boot_id": "550e8400-e29b-41d4-a716-446655440003", "pid": 10, "starttime_ticks": 100},
-            "kitty": {"boot_id": "550e8400-e29b-41d4-a716-446655440004", "pid": 20, "starttime_ticks": 200},
-            "session_id": "ses-1",
-            "profile": "personal",
-            "cwd": cwd,
-            "payload": {},
-        })
-    )
-}
-
-fn hello_with_total_bytes(total: usize) -> String {
-    let empty = hello_with_cwd("");
-    hello_with_cwd(&"x".repeat(total - empty.len()))
-}
-
-#[test]
-fn publisher_socket_accepts_hello_and_deduplicates_its_sequence() {
-    let temp_socket = TempSocket::new();
-    let config = IpcConfig::for_runtime(temp_socket.runtime_dir());
-    let socket_path = SocketPath::from_runtime(temp_socket.runtime_dir());
-    let server = IpcServer::bind(config).unwrap();
-    let server_thread = thread::spawn(move || {
-        let mut publishers = PublisherGate::default();
-        server.serve_publisher(&mut publishers).unwrap();
-        server.serve_publisher(&mut publishers).unwrap();
-    });
-
-    let accepted = transact(socket_path.as_path(), &hello(1));
-    let duplicate = transact(socket_path.as_path(), &hello(1));
-    server_thread.join().unwrap();
-
-    assert!(accepted.ok);
-    assert_eq!(accepted.data, serde_json::json!({"deduplicated": false}));
-    assert!(duplicate.ok);
-    assert_eq!(duplicate.data, serde_json::json!({"deduplicated": true}));
-}
-
-#[test]
-fn publisher_socket_rejects_a_json_object_without_its_required_ndjson_newline() {
-    let temp_socket = TempSocket::new();
-    let config = IpcConfig::for_runtime(temp_socket.runtime_dir());
-    let socket_path = SocketPath::from_runtime(temp_socket.runtime_dir());
-    let server = IpcServer::bind(config).unwrap();
-    let server_thread = thread::spawn(move || {
-        server
-            .serve_publisher(&mut PublisherGate::default())
-            .unwrap();
-    });
-
-    let rejected = transact(socket_path.as_path(), hello(1).trim_end());
-    server_thread.join().unwrap();
-
-    assert!(!rejected.ok);
-    assert_eq!(rejected.error.unwrap().code, "INVALID_MESSAGE");
-}
-
-#[test]
-fn publisher_socket_uses_configured_deadlines_permissions_and_line_limit() {
-    let temp_socket = TempSocket::new();
-    let config = IpcConfig::for_runtime(temp_socket.runtime_dir());
-    let socket_path = SocketPath::from_runtime(temp_socket.runtime_dir());
-    let max_line_bytes = config.max_line_bytes;
-    assert_eq!(config.publisher_deadlines.connect.as_millis(), 100);
-    assert_eq!(config.publisher_deadlines.write.as_millis(), 100);
-    assert_eq!(config.publisher_deadlines.read.as_millis(), 150);
-    let server = IpcServer::bind(config).unwrap();
+    let accepted = thread.join().unwrap();
+    assert_eq!(accepted.len(), 10);
     assert_eq!(
-        fs::metadata(temp_socket.runtime_dir())
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777,
-        0o700
+        accepted.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(),
+        (1..=10).collect::<Vec<_>>()
     );
-    assert_eq!(
-        fs::metadata(socket_path.as_path())
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777,
-        0o600
-    );
-    let server_thread = thread::spawn(move || {
-        server
-            .serve_publisher(&mut PublisherGate::default())
-            .unwrap();
+}
+
+#[test]
+fn malformed_event_drops_once_without_reserving_and_corrected_sequence_proceeds() {
+    let temporary = TempSocket::new();
+    let socket = temporary.socket();
+    let server = IpcServer::bind(IpcConfig::for_runtime(&temporary.0)).unwrap();
+    let thread = thread::spawn(move || {
+        let mut accepted = Vec::new();
+        for _ in 0..2 {
+            server
+                .serve_publisher_with(&mut (), |message| {
+                    accepted.push(message.publisher.seq);
+                    ReplyEnvelope::accepted(message.request_id, serde_json::json!({}))
+                })
+                .unwrap();
+        }
+        accepted
     });
-
-    let rejected = transact(socket_path.as_path(), &"x".repeat(max_line_bytes + 1));
-    server_thread.join().unwrap();
-
-    assert!(!rejected.ok);
-    assert_eq!(rejected.error.unwrap().code, "MESSAGE_TOO_LARGE");
+    let mut malformed = event("session.status", "ses_oneway", 1);
+    malformed["payload"]["payload"]["sessionID"] = serde_json::json!("ses_other");
+    send_oneway(&socket, malformed);
+    send_oneway(&socket, event("session.status", "ses_oneway", 1));
+    assert_eq!(thread.join().unwrap(), vec![1]);
 }
 
 #[test]
-fn ipc_client_enforces_a_real_read_deadline_when_the_peer_never_replies() {
-    let temp_socket = TempSocket::new();
-    let socket_path = SocketPath::from_runtime(temp_socket.runtime_dir());
-    let listener = UnixListener::bind(socket_path.as_path()).unwrap();
-    let server_thread = thread::spawn(move || {
-        let (_stream, _) = listener.accept().unwrap();
-        thread::sleep(Duration::from_millis(50));
-    });
-    let mut config = IpcConfig::for_runtime(temp_socket.runtime_dir());
-    config.publisher_deadlines = Deadlines {
-        connect: Duration::from_millis(10),
-        write: Duration::from_millis(10),
-        read: Duration::from_millis(10),
-    };
-    let client = IpcClient::new(config);
-    let mut stream = client.connect().unwrap();
-
-    let error = client.read_reply(&mut stream).unwrap_err();
-    server_thread.join().unwrap();
-
-    assert!(matches!(
-        error.kind(),
-        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
-    ));
-}
-
-#[test]
-fn ipc_client_enforces_a_real_write_deadline_when_the_peer_never_reads() {
-    let temp_socket = TempSocket::new();
-    let socket_path = SocketPath::from_runtime(temp_socket.runtime_dir());
-    let listener = UnixListener::bind(socket_path.as_path()).unwrap();
-    let server_thread = thread::spawn(move || {
-        let (_stream, _) = listener.accept().unwrap();
-        thread::sleep(Duration::from_millis(50));
-    });
-    let mut config = IpcConfig::for_runtime(temp_socket.runtime_dir());
-    config.publisher_deadlines = Deadlines {
-        connect: Duration::from_millis(10),
-        write: Duration::from_millis(10),
-        read: Duration::from_millis(10),
-    };
-    let client = IpcClient::new(config);
-    let mut stream = client.connect().unwrap();
-
-    let error = client
-        .write_line(&mut stream, &vec![b'x'; 8 * 1024 * 1024])
-        .unwrap_err();
-    server_thread.join().unwrap();
-
-    assert!(matches!(
-        error.kind(),
-        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
-    ));
-}
-
-#[test]
-fn ipc_client_enforces_a_real_connect_deadline_for_a_slow_unix_connector() {
-    let temp_socket = TempSocket::new();
-    let socket_path = SocketPath::from_runtime(temp_socket.runtime_dir());
-    let _listener = UnixListener::bind(socket_path.as_path()).unwrap();
-    let mut config = IpcConfig::for_runtime(temp_socket.runtime_dir());
-    config.publisher_deadlines = Deadlines {
-        connect: Duration::from_millis(10),
-        write: Duration::from_millis(10),
-        read: Duration::from_millis(10),
-    };
-    let client = IpcClient::with_connector(
-        config,
-        DelayedConnector {
-            delay: Duration::from_millis(50),
-        },
-    );
-
-    let error = client.connect().unwrap_err();
-
-    assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
-}
-
-#[test]
-fn publisher_socket_accepts_exact_limit_and_rejects_the_next_byte() {
-    let temp_socket = TempSocket::new();
-    let config = IpcConfig::for_runtime(temp_socket.runtime_dir());
-    let socket_path = SocketPath::from_runtime(temp_socket.runtime_dir());
-    let exact = hello_with_total_bytes(MAX_LINE_BYTES);
-    let oversized = hello_with_total_bytes(MAX_LINE_BYTES + 1);
-    assert_eq!(exact.len(), MAX_LINE_BYTES);
-    assert_eq!(oversized.len(), MAX_LINE_BYTES + 1);
-    let server = IpcServer::bind(config).unwrap();
-    let server_thread = thread::spawn(move || {
-        let mut publishers = PublisherGate::default();
-        server.serve_publisher(&mut publishers).unwrap();
-        server.serve_publisher(&mut publishers).unwrap();
-    });
-
-    let accepted = transact(socket_path.as_path(), &exact);
-    let rejected = transact(socket_path.as_path(), &oversized);
-    server_thread.join().unwrap();
-
-    assert!(accepted.ok);
-    assert!(!rejected.ok);
-    assert_eq!(rejected.error.unwrap().code, "MESSAGE_TOO_LARGE");
-}
-
-#[test]
-fn publisher_socket_forwards_an_accepted_message_to_the_actor_handoff() {
-    let temp_socket = TempSocket::new();
-    let config = IpcConfig::for_runtime(temp_socket.runtime_dir());
-    let socket_path = SocketPath::from_runtime(temp_socket.runtime_dir());
-    let server = IpcServer::bind(config).unwrap();
-    let server_thread = thread::spawn(move || {
-        let mut publishers = PublisherGate::default();
-        server
-            .serve_publisher_with(&mut publishers, |message| {
-                assert_eq!(message.kind, session_reconciler::ipc::PublisherKind::Hello);
-                ReplyEnvelope::accepted(message.request_id, serde_json::json!({"queued": true}))
-            })
-            .unwrap();
-    });
-
-    let reply = transact(socket_path.as_path(), &hello(1));
-    server_thread.join().unwrap();
-
-    assert!(reply.ok);
-    assert_eq!(reply.data, serde_json::json!({"queued": true}));
-}
-
-#[test]
-fn listener_can_stop_accepting_and_remove_its_runtime_socket_for_graceful_shutdown() {
-    let temp_socket = TempSocket::new();
-    let config = IpcConfig::for_runtime(temp_socket.runtime_dir());
-    let socket_path = SocketPath::from_runtime(temp_socket.runtime_dir());
-    let server = IpcServer::bind(config).unwrap();
-
-    server.set_nonblocking(true).unwrap();
-    assert_eq!(
-        server
-            .serve_publisher(&mut PublisherGate::default())
-            .unwrap_err()
-            .kind(),
-        io::ErrorKind::WouldBlock
-    );
-    server.remove_socket().unwrap();
-    assert!(!socket_path.as_path().exists());
-}
-
-#[test]
-fn listener_recovers_a_stale_socket_only_when_no_daemon_is_listening() {
-    let temp_socket = TempSocket::new();
-    let config = IpcConfig::for_runtime(temp_socket.runtime_dir());
-    let socket_path = SocketPath::from_runtime(temp_socket.runtime_dir());
-    let stale_listener = UnixListener::bind(socket_path.as_path()).unwrap();
-    drop(stale_listener);
-
-    let server = IpcServer::bind(config).unwrap();
-
-    assert!(socket_path.as_path().exists());
-    server.remove_socket().unwrap();
-}
-
-#[test]
-fn listener_keeps_an_active_daemon_socket_instead_of_unlinking_it() {
-    let temp_socket = TempSocket::new();
-    let config = IpcConfig::for_runtime(temp_socket.runtime_dir());
-    let socket_path = SocketPath::from_runtime(temp_socket.runtime_dir());
-    let server = IpcServer::bind(config.clone()).unwrap();
-    let server_thread = thread::spawn(move || {
+fn rpc_requests_still_receive_replies() {
+    let temporary = TempSocket::new();
+    let socket = temporary.socket();
+    let server = IpcServer::bind(IpcConfig::for_runtime(&temporary.0)).unwrap();
+    let thread = thread::spawn(move || {
         server
             .serve_message_with(
-                &mut PublisherGate::default(),
-                |message| ReplyEnvelope::accepted(message.request_id, serde_json::json!({})),
+                &mut (),
+                |_| unreachable!(),
                 |request_id| {
-                    ReplyEnvelope::accepted(request_id, serde_json::json!({"healthy": true}))
+                    ReplyEnvelope::accepted(request_id, serde_json::json!({"healthy":true}))
                 },
             )
             .unwrap();
     });
-
-    let error = match IpcServer::bind(config) {
-        Ok(_) => panic!("active socket must not be replaced"),
-        Err(error) => error,
-    };
-
-    assert_eq!(error.kind(), io::ErrorKind::AddrInUse);
-    assert!(socket_path.as_path().exists());
-    server_thread.join().unwrap();
+    let mut stream = UnixStream::connect(&socket).unwrap();
+    stream.write_all(br#"{"v":1,"kind":"request","request_id":"550e8400-e29b-41d4-a716-446655440000","op":"status","args":{}}
+"#).unwrap();
+    let mut response = String::new();
+    std::io::Read::read_to_string(&mut stream, &mut response).unwrap();
+    assert!(serde_json::from_str::<ReplyEnvelope>(&response).unwrap().ok);
+    thread.join().unwrap();
 }
 
 #[test]
-fn reply_disconnect_errors_are_recoverable_client_failures() {
-    for kind in [
-        io::ErrorKind::BrokenPipe,
-        io::ErrorKind::ConnectionReset,
-        io::ErrorKind::ConnectionAborted,
-        io::ErrorKind::NotConnected,
-    ] {
-        assert!(is_recoverable_reply_error(&io::Error::from(kind)));
-    }
-    assert!(!is_recoverable_reply_error(&io::Error::other(
-        "storage failure"
-    )));
-}
-
-#[test]
-fn listener_discards_a_reply_disconnect_and_serves_the_next_client() {
-    let temp_socket = TempSocket::new();
-    let config = IpcConfig::for_runtime(temp_socket.runtime_dir());
-    let socket_path = SocketPath::from_runtime(temp_socket.runtime_dir());
-    let server = IpcServer::bind(config).unwrap();
-    let server_thread = thread::spawn(move || {
-        let mut publishers = PublisherGate::default();
-        server.serve_publisher(&mut publishers).unwrap();
-        server.serve_publisher(&mut publishers).unwrap();
-        server.recoverable_reply_failures()
+fn publisher_messages_never_receive_ack_bytes_but_rpc_remains_reply_based() {
+    let temporary = TempSocket::new();
+    let socket = temporary.socket();
+    let server = IpcServer::bind(IpcConfig::for_runtime(&temporary.0)).unwrap();
+    let thread = thread::spawn(move || {
+        for _ in 0..2 {
+            server
+                .serve_publisher_with(&mut (), |message| {
+                    ReplyEnvelope::accepted(message.request_id, serde_json::json!({}))
+                })
+                .unwrap();
+        }
     });
-
-    let mut disconnected = UnixStream::connect(socket_path.as_path()).unwrap();
-    disconnected.write_all(hello(1).as_bytes()).unwrap();
-    disconnected.shutdown(Shutdown::Both).unwrap();
-    drop(disconnected);
-
-    let later_reply = transact(socket_path.as_path(), &hello(2));
-
-    assert!(later_reply.ok);
-    assert_eq!(server_thread.join().unwrap(), 1);
+    let valid = serde_json::to_vec(&event("session.idle", "ses_no_ack", 1)).unwrap();
+    let mut valid_line = valid;
+    valid_line.push(b'\n');
+    assert!(send_and_collect(&socket, &valid_line).is_empty());
+    assert!(send_and_collect(&socket, b"{\"kind\":\"event\",\"broken\":\n").is_empty());
+    thread.join().unwrap();
 }

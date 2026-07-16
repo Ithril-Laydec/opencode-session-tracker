@@ -369,23 +369,15 @@ impl Store {
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        transaction.execute(
+            "INSERT OR IGNORE INTO publisher_source(publisher_id, publisher_generation) VALUES (?1,?2)",
+            params![source.id, source.generation],
+        )?;
         let greatest: u64 = transaction.query_row(
             "SELECT max_accepted_seq FROM publisher_source WHERE publisher_id = ?1 AND publisher_generation = ?2",
             params![source.id, source.generation],
             |row| row.get(0),
         )?;
-        let active: bool = transaction.query_row(
-            "SELECT EXISTS(SELECT 1 FROM binding WHERE state='active'
-             AND publisher_id=?1 AND publisher_generation=?2)",
-            params![source.id, source.generation],
-            |row| row.get(0),
-        )?;
-        if !active {
-            return Ok(EventReduction {
-                accepted: false,
-                affected_roots: Vec::new(),
-            });
-        }
         if sequence <= greatest {
             return Ok(EventReduction {
                 accepted: false,
@@ -405,14 +397,20 @@ impl Store {
              VALUES (?1, ?2, ?2) ON CONFLICT(session_id) DO UPDATE SET updated_unix_ms = ?2",
             params![session_id, now_unix_ms],
         )?;
-        let parent_value = ["parentID", "parentId", "parent_id"]
-            .iter()
-            .find_map(|name| payload.get(*name));
+        let session_info = if matches!(
+            event.name.as_str(),
+            "session.created" | "session.updated" | "session.deleted"
+        ) {
+            payload.get("info").unwrap_or(payload)
+        } else {
+            payload
+        };
+        let parent_value = ["parentID"].iter().find_map(|name| session_info.get(*name));
         let parent_present = parent_value.is_some();
         let parent = parent_value.and_then(|value| value.as_str().map(str::to_owned));
-        let title = string_field(payload, &["title"]);
-        let project = string_field(payload, &["project", "directory", "cwd"]);
-        let branch = string_field(payload, &["branch"]);
+        let title = string_field(session_info, &["title"]);
+        let project = string_field(session_info, &["directory"]);
+        let branch: Option<&str> = None;
         if matches!(event.name.as_str(), "session.created" | "session.updated") {
             transaction.execute(
                 "UPDATE intent_session SET parent_session_id = CASE WHEN ?1 THEN ?2 ELSE parent_session_id END,
@@ -484,7 +482,7 @@ impl Store {
             params![sequence, source.id, source.generation],
         )?;
         transaction.execute(
-            "UPDATE binding SET event_seq = ?1 WHERE state = 'active' AND publisher_id = ?2 AND publisher_generation = ?3",
+            "UPDATE binding SET event_seq = ?1 WHERE publisher_id = ?2 AND publisher_generation = ?3",
             params![sequence, source.id, source.generation],
         )?;
         if fail_after_mutation {
@@ -1212,7 +1210,12 @@ fn string_field(payload: &serde_json::Value, names: &[&str]) -> Option<String> {
 
 fn event_status(event: &EventPayload) -> Option<String> {
     match event.name.as_str() {
-        "session.status" => string_field(&event.payload, &["status", "type"]),
+        "session.status" => event
+            .payload
+            .get("status")
+            .and_then(|status| status.get("type"))
+            .and_then(|value| value.as_str())
+            .map(str::to_owned),
         "session.idle" => Some("idle".into()),
         _ => None,
     }
@@ -1220,19 +1223,19 @@ fn event_status(event: &EventPayload) -> Option<String> {
 
 fn request_change(event: &EventPayload) -> Option<((&'static str, bool), String)> {
     let (kind, adding) = match event.name.as_str() {
-        "permission.asked" | "permission.v2.asked" => ("permission", true),
-        "permission.replied" | "permission.v2.replied" => ("permission", false),
-        "question.asked" | "question.v2.asked" => ("question", true),
-        "question.replied"
-        | "question.v2.replied"
-        | "question.rejected"
-        | "question.v2.rejected" => ("question", false),
+        "permission.asked" => ("permission", true),
+        "permission.replied" => ("permission", false),
+        "question.asked" => ("question", true),
+        "question.replied" | "question.rejected" => ("question", false),
         _ => return None,
     };
-    let request_id = string_field(
-        &event.payload,
-        &["requestID", "requestId", "request_id", "id"],
-    )?;
+    let request_id = match event.name.as_str() {
+        "permission.asked" => string_field(&event.payload, &["id"]),
+        "permission.replied" => string_field(&event.payload, &["requestID"]),
+        "question.asked" => string_field(&event.payload, &["id"]),
+        "question.replied" | "question.rejected" => string_field(&event.payload, &["requestID"]),
+        _ => None,
+    }?;
     Some(((kind, adding), request_id))
 }
 
@@ -1280,9 +1283,13 @@ fn intent_status_name(status: &IntentStatus) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::{DisplayMetadata, Store, StoreError};
+    use crate::domain::PublisherSource;
+    use crate::ipc::EventPayload;
     use crate::rpc::{IntentStatus, RestoreCandidate, SessionRow};
     use rusqlite::params;
+    use serde_json::json;
 
+    #[allow(clippy::too_many_arguments)]
     fn add_binding(
         store: &Store,
         binding_id: i64,
@@ -1784,6 +1791,60 @@ mod tests {
                 restore_candidate("ses-dead-reopen"),
                 restore_candidate("ses-latest-eligible"),
             ]
+        );
+    }
+
+    #[test]
+    fn permission_updated_reduces_the_authoritative_permission_id_and_reply_removes_it() {
+        let mut store = Store::in_memory(0).unwrap();
+        store.ensure_session("ses-root", 0).unwrap();
+        add_binding(
+            &store, 1, "ses-root", "active", None, "idle", false, false, 3,
+        );
+        let source = PublisherSource::new("publisher", "generation");
+        let ask = EventPayload {
+            name: "permission.asked".into(),
+            session_id: "ses-root".into(),
+            payload: json!({
+                "id": "permission-actual",
+                "type": "file.write",
+                "sessionID": "ses-root",
+                "messageID": "message-1",
+                "title": "Write file",
+                "metadata": {"path": "/project/file"},
+                "time": {"created": 5}
+            }),
+        };
+        assert!(store.reduce_event(&source, &ask, 2, 2).unwrap().accepted);
+        assert_eq!(
+            store
+                .test_connection()
+                .query_row(
+                    "SELECT request_kind, request_id FROM semantic_request",
+                    [],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                )
+                .unwrap(),
+            ("permission".into(), "permission-actual".into())
+        );
+
+        let reply = EventPayload {
+            name: "permission.replied".into(),
+            session_id: "ses-root".into(),
+            payload: json!({
+                "sessionID": "ses-root",
+                "requestID": "permission-actual",
+                "reply": "once"
+            }),
+        };
+        assert!(store.reduce_event(&source, &reply, 3, 3).unwrap().accepted);
+        assert_eq!(
+            store
+                .test_connection()
+                .query_row("SELECT COUNT(*) FROM semantic_request", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            0
         );
     }
 }

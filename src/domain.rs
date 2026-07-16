@@ -250,6 +250,16 @@ impl DomainReducer {
             })
     }
 
+    /// Records arrival order before physical liveness is known. Projection
+    /// still requires a later `activate` call.
+    pub fn record_event_sequence(
+        &mut self,
+        source: PublisherSource,
+        sequence: u64,
+    ) -> ObservationResult {
+        self.accept_sequence(source, sequence)
+    }
+
     pub fn update_location(
         &mut self,
         id: &BindingId,

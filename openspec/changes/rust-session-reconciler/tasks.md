@@ -1,5 +1,27 @@
 # Tasks: Rust Session Reconciler
 
+## Active E7b Architecture Decision #7347 — Lossy One-Way Publisher
+
+- [x] Replace publisher acknowledgement/retry/observer flow with at most one
+  bounded connect/write attempt per raw event; drop failures and preserve gaps.
+- [x] Validate the exact ten-event EventV2 matrix before enqueue/actor mutation.
+- [x] Materialize event semantics/high-water before physical liveness; retain
+  facts non-projectably until collector activation.
+- [x] Keep RPC request/reply behavior while making publisher sockets one-way.
+- [x] Make shutdown explicitly lossy: drop queued work, finish only naturally
+  in-flight write, and send at most one goodbye attempt without waiting.
+- [ ] Independent final artifact gate for #7396/#7621; separately authorized
+  install/restart/live smoke remains out of scope.
+
+Implementation checks already completed (not an independent gate): full Bun and
+Rust suites, typecheck, formatting, clippy, and diff checks pass. The artifact
+correction and independent review remain pending; do not mark this gate complete
+before review.
+
+The earlier E7b acknowledgement/retry/observer correction tasks and evidence
+below are superseded historical records. E7/C7/Cutover/Rollback remain
+unchecked.
+
 ## Superseding Event-Only Correction — Next Session
 
 Completed N5/N6 inventory cadence, `InventoryDue`, confirmation/degradation, SDK inventory/cost refresh, and their tests remain factual historical evidence below, but are **superseded and scheduled for removal**. C7/live cutover is not complete and MUST remain unchecked: it is blocked by this correction.

@@ -41,7 +41,7 @@ The reconciler MUST validate OpenCode and Kitty using `(boot_id, pid, proc_start
 
 ### Requirement: Event-Arrival Semantic Reduction and Separate Liveness
 
-The daemon MUST be the sole semantic authority and MUST reduce each accepted raw event on arrival, persist materialized session metadata, parent edge, last status, distinct pending permission-ID and question-ID sets, source high-water sequence, and binding/liveness facts, then atomically update the snapshot. It MUST NOT persist an append-only event log, request or accept complete semantic inventories, use `InventoryDue`, or degrade/reconfirm semantic state by timeout. `session.created`/`updated` upsert metadata and parent without clearing facts; deletion removes/tombstones the node and known descendants. `busy`/`retry` are Busy; `idle` and deprecated `session.idle` are Idle. Legacy and v2 permission/question asks add their IDs; replies/rejections remove only their matching IDs. Waiting (either set) > Busy > Idle > Unknown, including across known descendants of a root. The daemon MUST reject duplicate/stale local publisher sequences; its arrival order is authoritative. Child-first, missed, and causally reordered events may remain incomplete. Physical process/window validation remains a separate liveness concern and MUST NOT confirm semantics or request inventory. After restart, persisted facts MUST NOT appear newly live until a new event/source activation; clean goodbye deactivates immediately.
+The daemon MUST be the sole semantic authority and MUST reduce each accepted raw event on arrival, persist materialized session metadata, parent edge, last status, distinct pending permission-ID and question-ID sets, source high-water sequence, and binding/liveness facts, then atomically update the snapshot. It MUST NOT persist an append-only event log, request or accept complete semantic inventories, use `InventoryDue`, or degrade/reconfirm semantic state by timeout. `session.created`/`updated` upsert metadata and parent without clearing facts; deletion removes/tombstones the node and known descendants. `session.status` accepts only nested `status.type` values `busy`, `retry`, or `idle`; `session.idle` is Idle. `permission.asked` adds `properties.id`; `permission.replied` removes only matching `properties.requestID` when `reply` is `once`, `always`, or `reject`. Internal EventV2 `question.asked` adds `properties.id`; `question.replied`/`question.rejected` remove only matching `properties.requestID`. Unsupported v2 names are rejected. Waiting (either set) > Busy > Idle > Unknown, including across known descendants of a root. The daemon MUST reject malformed, duplicate, and stale local publisher sequences without mutation; its arrival order is authoritative. Child-first, missed, and causally reordered events may remain incomplete. Physical process/window validation remains a separate liveness concern and MUST NOT confirm semantics or request inventory. After restart, persisted facts MUST NOT appear newly live until a new event/source activation; clean goodbye deactivates immediately.
 
 #### Scenario: Resolve one pending request
 - GIVEN a root has two pending permission IDs and one pending question ID
@@ -56,7 +56,51 @@ The daemon MUST be the sole semantic authority and MUST reduce each accepted raw
 #### Scenario: Surface descendant permission
 - GIVEN a live descendant has a pending permission or question
 - WHEN its root is projected from materialized events
-- THEN the root color is `permission`
+ - THEN the root color is `permission`
+
+### Requirement: EventV2 Boundary Validation and Lossy One-Way Transport
+
+Before enqueueing or invoking actor/store reduction, the reconciler MUST
+validate the exact source-backed EventV2 shape. Every relevant
+event MUST contain a branded session ID matching the envelope; session
+created/updated/deleted MUST use nested `info.id`; status/idle and
+permission/question events MUST use nested `sessionID`. Permission IDs MUST use
+the source-branded `per` prefix and question IDs the source-branded `que`
+prefix; generated IDs are `per_...` and `que_...`. Session IDs use the source
+brand `ses` and generated form `ses_...`. Retry status MUST contain numeric
+`attempt` and `next` plus string `message`; request/reply arrays and optional
+source-backed fields MUST retain their documented types. A malformed event MUST
+leave reservation, high-water, materialized state, root cache, revision, and
+snapshot unchanged, while a corrected identical sequence MUST succeed.
+
+The publisher MUST perform one bounded connect/write attempt per queued event,
+must not read or interpret a publisher reply, and MUST drop failures while
+continuing with later events. It MUST retain only a bounded queue/drop-on-full
+diagnostic; no acknowledgement, retry, backoff, held-event, rehello, or
+publisher observer flow is permitted. RPC request/reply remains unchanged.
+The legacy `hello` publisher kind, if parsed for compatibility, MUST be inert:
+it MUST NOT create pending bindings, event sources, liveness, restore authority,
+projection, or semantic state. New publishers MUST never emit it.
+
+#### Scenario: Reject malformed event before mutation
+- GIVEN a valid source has reserved no sequence for event N
+- WHEN event N has a mismatched nested session/request ID or malformed status,
+  permission, question, or session-info shape
+- THEN the boundary rejects it before reservation or actor/store work, all
+  durable/in-memory/root/snapshot state remains unchanged, and corrected event N
+  is accepted
+
+#### Scenario: Drop without blocking the hook
+- GIVEN the daemon is unavailable or a prior send is still pending
+- WHEN a hook receives one or more valid events
+- THEN the hook returns immediately, each event receives at most one send
+  attempt, failures are dropped, and later events continue with their original
+  one-time sequence assignments
+
+#### Scenario: Ignore legacy hello
+- GIVEN an obsolete legacy `hello` publisher message
+- WHEN the daemon parses it
+- THEN it drops the message without creating any authority or liveness state
 
 ### Requirement: Complete Atomic Snapshot
 

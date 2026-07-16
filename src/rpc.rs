@@ -312,7 +312,6 @@ pub struct StatusData {
     pub dropped_messages: u64,
     pub rejected_messages: u64,
     pub pending_publishers: u64,
-    pub publisher_retries: u64,
     pub collector_failures: u64,
     pub ipc_reply_failures: u64,
     pub snapshot_failures: u64,

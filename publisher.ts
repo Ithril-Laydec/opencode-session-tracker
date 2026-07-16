@@ -4,49 +4,21 @@ import { join } from "node:path"
 import type { Plugin } from "@opencode-ai/plugin"
 
 export const MAX_PUBLISHER_MESSAGE_BYTES = 65_536
-export const PUBLISHER_DEADLINES = {
-  connectMs: 100,
-  writeMs: 100,
-  replyMs: 150,
-} as const
+export const PUBLISHER_DEADLINES = { connectMs: 100, writeMs: 100 } as const
 
-export type ProcessIncarnation = {
-  boot_id: string
-  pid: number
-  starttime_ticks: number
-}
-
-export type PublisherReply = {
-  ok: boolean
-  data?: Record<string, unknown>
-  error?: { code?: string }
-}
+export type ProcessIncarnation = { boot_id: string; pid: number; starttime_ticks: number }
 
 export interface PublisherTransport {
-  send(line: string, deadlines: typeof PUBLISHER_DEADLINES): Promise<PublisherReply>
+  send(line: string, deadlines: typeof PUBLISHER_DEADLINES): Promise<unknown>
 }
 
-export interface PublisherTimer {
-  [key: string]: unknown
-  setTimeout?(callback: () => void, milliseconds: number): unknown
-  clearTimeout?(handle: unknown): void
-}
-
-export type PublisherController = {
-  start(): void
-  publishEvent(event: unknown): void
-  stop(): void
-}
+export type PublisherController = { start(): void; publishEvent(event: unknown): void; stop(): void }
 
 export function createSessionTrackerHooks(publisher: PublisherController) {
   publisher.start()
   return {
-    event: async ({ event }: { event: unknown }) => {
-      publisher.publishEvent(event)
-    },
-    dispose: async () => {
-      publisher.stop()
-    },
+    event: async ({ event }: { event: unknown }) => { publisher.publishEvent(event) },
+    dispose: async () => { publisher.stop() },
   }
 }
 
@@ -60,12 +32,8 @@ export type SessionTrackerPluginDependencies = {
   createPublisher?: (options: SessionObservationPublisherOptions) => PublisherController
 }
 
-export type SessionTrackerPluginModule = {
-  id: "session-tracker"
-  server: Plugin
-}
+export type SessionTrackerPluginModule = { id: "session-tracker"; server: Plugin }
 
-/** Builds the default-only V1 entry module without exposing test seams from plugin.ts. */
 export function createSessionTrackerPlugin(
   dependencies: SessionTrackerPluginDependencies = {},
 ): SessionTrackerPluginModule {
@@ -75,16 +43,12 @@ export function createSessionTrackerPlugin(
   const resolveSocket = dependencies.resolveSocket ?? resolvePublisherSocket
   const createTransport = dependencies.createTransport ?? ((socketPath) => new UnixPublisherTransport(socketPath))
   const createPublisher = dependencies.createPublisher ?? createSessionObservationPublisher
-
   const server: Plugin = async ({ directory }) => {
     const opencode = readProcess(processId)
     const kittyPid = Number(environment.KITTY_PID)
-    const kitty = Number.isSafeInteger(kittyPid) && kittyPid > 0
-      ? readProcess(kittyPid)
-      : undefined
+    const kitty = Number.isSafeInteger(kittyPid) && kittyPid > 0 ? readProcess(kittyPid) : undefined
     const socket = resolveSocket(environment)
     if (!opencode || !socket) return {}
-
     return createSessionTrackerHooks(createPublisher({
       cwd: directory,
       profile: environment.OC_PROFILE || "personal",
@@ -92,12 +56,10 @@ export function createSessionTrackerPlugin(
       transport: createTransport(socket),
     }))
   }
-
   return { id: "session-tracker", server }
 }
 
-type PublisherKind = "hello" | "event" | "goodbye"
-
+type PublisherKind = "event" | "goodbye"
 type PublisherMessage = {
   v: 1
   kind: PublisherKind
@@ -111,15 +73,7 @@ type PublisherMessage = {
   payload: Record<string, unknown>
 }
 
-export type PublisherStats = {
-  accepted: number
-  dropped: number
-  rejected: number
-  pending: number
-  retries: number
-  transportFailures: number
-}
-
+export type PublisherStats = { attempted: number; dropped: number; transportFailures: number }
 export type SessionObservationPublisherOptions = {
   client?: unknown
   sessionId?: string
@@ -127,41 +81,67 @@ export type SessionObservationPublisherOptions = {
   profile?: string
   identity: { opencode: ProcessIncarnation; kitty: ProcessIncarnation | null }
   transport: PublisherTransport
-  timer?: PublisherTimer
   randomUuid?: () => string
   queueCapacity?: number
 }
 
-const realTimer: PublisherTimer = {
-  setTimeout: (callback, milliseconds) => setTimeout(callback, milliseconds),
-  clearTimeout: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
+export const OPENCODE_1_18_EVENT_NAMES = [
+  "session.created", "session.updated", "session.deleted", "session.status", "session.idle",
+  "permission.asked", "permission.replied", "question.asked", "question.replied", "question.rejected",
+] as const
+
+function eventHint(event: any): { name: string; sessionId: string; payload: Record<string, unknown> } | undefined {
+  if (!OPENCODE_1_18_EVENT_NAMES.includes(event?.type)) return
+  const properties = event?.properties
+  const sessionId = stringField(properties?.sessionID ?? properties?.info?.id)
+  if (!sessionId || !validEvent(event.type, properties, sessionId)) return
+  const payload = properties
+  return sessionId && payload && typeof payload === "object" && !Array.isArray(payload)
+    ? { name: event.type, sessionId, payload }
+    : undefined
 }
 
-function eventHint(event: any): { name: string; sessionId: string; payload: unknown } | undefined {
-  const eventNames: Record<string, string> = {
-    "session.status": "session.status",
-    "session.idle": "session.idle",
-    "session.created": "session.created",
-    "session.updated": "session.updated",
-    "session.deleted": "session.deleted",
-    "permission.asked": "permission.asked",
-    "permission.replied": "permission.replied",
-    "permission.v2.asked": "permission.v2.asked",
-    "permission.v2.replied": "permission.v2.replied",
-    "question.asked": "question.asked",
-    "question.replied": "question.replied",
-    "question.rejected": "question.rejected",
-    "question.v2.asked": "question.v2.asked",
-    "question.v2.replied": "question.v2.replied",
-    "question.v2.rejected": "question.v2.rejected",
+function branded(value: unknown, prefix: string): value is string {
+  return typeof value === "string" && value.startsWith(prefix) && value.length > prefix.length
+}
+
+function stringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((item) => typeof item === "string")
+}
+
+function validEvent(type: string, properties: any, sessionId: string): boolean {
+  if (!properties || typeof properties !== "object" || Array.isArray(properties)) return false
+  if (type.startsWith("session.")) {
+    if (type === "session.created" || type === "session.updated" || type === "session.deleted") {
+      return properties.info?.id === sessionId && branded(sessionId, "ses")
+    }
+    if (properties.sessionID !== sessionId) return false
+    if (type === "session.idle") return true
+    const status = properties.status
+    if (!status || typeof status !== "object") return false
+    if (status.type === "busy" || status.type === "idle") return true
+    return status.type === "retry"
+      && Number.isSafeInteger(status.attempt)
+      && typeof status.message === "string"
+      && Number.isSafeInteger(status.next)
   }
-  const name = eventNames[event?.type]
-  const sessionId = stringField(
-    event?.properties?.sessionID
-      ?? event?.properties?.info?.sessionID
-      ?? event?.properties?.info?.id,
-  )
-  return name && sessionId ? { name, sessionId, payload: event?.properties ?? {} } : undefined
+  if (properties.sessionID !== sessionId) return false
+  if (type === "permission.asked") {
+    return branded(properties.id, "per") && typeof properties.permission === "string"
+      && stringArray(properties.patterns) && properties.metadata && typeof properties.metadata === "object"
+      && stringArray(properties.always)
+  }
+  if (type === "permission.replied") {
+    return branded(properties.requestID, "per") && ["once", "always", "reject"].includes(properties.reply)
+  }
+  if (type === "question.asked") {
+    return branded(properties.id, "que") && Array.isArray(properties.questions)
+      && properties.questions.every((question: any) => typeof question?.question === "string"
+        && typeof question?.header === "string" && Array.isArray(question?.options)
+        && question.options.every((option: any) => typeof option?.label === "string" && typeof option?.description === "string"))
+  }
+  return branded(properties.requestID, "que")
+    && (type === "question.rejected" || (Array.isArray(properties.answers) && properties.answers.every(stringArray)))
 }
 
 function encode(message: PublisherMessage): string | undefined {
@@ -169,125 +149,77 @@ function encode(message: PublisherMessage): string | undefined {
   return new TextEncoder().encode(line).byteLength <= MAX_PUBLISHER_MESSAGE_BYTES ? line : undefined
 }
 
-const RETRY_BACKOFF_MILLISECONDS = [1_000, 2_000, 5_000, 60_000] as const
-type RetryKind = "validation" | "recovery"
-
-/**
- * Keeps OpenCode hooks outside the transport path. Raw events are bounded
- * best-effort observations; the daemon owns all semantic interpretation.
- */
 export class SessionObservationPublisher {
   private readonly publisherId: string
   private readonly generation: string
-  private readonly timer: PublisherTimer
   private readonly queueCapacity: number
-  private hello: PublisherMessage | undefined
-  private sessionId: string | undefined
   private readonly queue: PublisherMessage[] = []
-  private readonly statsValue: PublisherStats = {
-    accepted: 0,
-    dropped: 0,
-    rejected: 0,
-    pending: 0,
-    retries: 0,
-    transportFailures: 0,
-  }
-  private nextSequence = 2
+  private readonly statsValue: PublisherStats = { attempted: 0, dropped: 0, transportFailures: 0 }
+  private nextSequence = 1
   private started = false
+  private stopped = false
   private drainTask: Promise<void> | undefined
-  private retryPending = false
-  private retryTimer: unknown
-  private retryKind: RetryKind | undefined
-  private retryDue = false
-  private retryAttempt = 0
-  private readonly heldEvents: PublisherMessage[] = []
+  private lastSessionId: string | undefined
 
   constructor(private readonly options: SessionObservationPublisherOptions) {
-    const randomUuid = options.randomUuid ?? (() => crypto.randomUUID())
-    this.publisherId = randomUuid()
-    this.generation = randomUuid()
-    this.timer = options.timer ?? realTimer
+    const uuid = options.randomUuid ?? (() => crypto.randomUUID())
+    this.publisherId = uuid()
+    this.generation = uuid()
     this.queueCapacity = options.queueCapacity ?? 128
   }
 
-  start(): void {
-    if (this.started) return
-    this.started = true
-  }
+  start(): void { if (!this.started && !this.stopped) this.started = true }
 
   stop(): void {
     if (!this.started) return
     this.started = false
-    if (this.retryTimer !== undefined) {
-      this.timer.clearTimeout?.(this.retryTimer)
-      this.retryTimer = undefined
+    this.stopped = true
+    this.queue.length = 0
+    if (this.lastSessionId) {
+      // Drop queued events immediately. A goodbye is the sole deterministic
+      // shutdown message and may follow an already in-flight write naturally.
+      this.queue.push(this.message("goodbye", this.lastSessionId, { disable_restore: true }))
+      this.startDrain()
     }
-    if (!this.hello) return
-    this.enqueue(this.message("goodbye", { disable_restore: true }))
   }
 
   publishEvent(event: unknown): void {
     if (!this.started) return
     const hint = eventHint(event)
     if (!hint) return
-    if (!this.hello) this.activate(hint.sessionId)
-    const message = this.message("event", {
+    this.lastSessionId = hint.sessionId
+    this.enqueue(this.message("event", hint.sessionId, {
       name: hint.name,
       session_id: hint.sessionId,
       payload: hint.payload,
-    })
-    if (this.retryPending) {
-      if (this.heldEvents.length === this.queueCapacity) this.statsValue.dropped++
-      else this.heldEvents.push(message)
-      return
-    }
-    this.enqueue(message)
+    }))
   }
 
-  stats(): PublisherStats {
-    return { ...this.statsValue }
-  }
+  stats(): PublisherStats { return { ...this.statsValue } }
 
   async flush(): Promise<void> {
-    for (;;) {
-      const tasks = [this.drainTask].filter(
-        (task): task is Promise<void> => task !== undefined,
-      )
-      if (tasks.length === 0) return
-      await Promise.all(tasks)
-    }
+    while (this.drainTask) await this.drainTask
   }
 
-  private message(kind: PublisherKind, payload: Record<string, unknown>, sequence = this.takeSequence()): PublisherMessage {
+  private message(kind: PublisherKind, sessionId: string, payload: Record<string, unknown>): PublisherMessage {
     return {
       v: 1,
       kind,
       request_id: this.options.randomUuid?.() ?? crypto.randomUUID(),
-      publisher: { id: this.publisherId, generation: this.generation, seq: sequence },
+      publisher: { id: this.publisherId, generation: this.generation, seq: this.nextSequence++ },
       opencode: this.options.identity.opencode,
       kitty: this.options.identity.kitty,
-      session_id: this.sessionId!,
+      session_id: sessionId,
       profile: this.options.profile ?? "personal",
       cwd: this.options.cwd,
       payload,
     }
   }
 
-  private takeSequence(): number {
-    const sequence = this.nextSequence - 1
-    this.nextSequence++
-    return sequence
-  }
-
   private enqueue(message: PublisherMessage): void {
-    if (this.queue.length >= this.queueCapacity) {
-      const event = this.queue.findIndex((item) => item.kind === "event")
-      if (event < 0) {
-        this.statsValue.dropped++
-        return
-      }
-      this.queue.splice(event, 1)
+    if (this.queue.length + (this.drainTask ? 1 : 0) >= this.queueCapacity) {
       this.statsValue.dropped++
+      return
     }
     this.queue.push(message)
     this.startDrain()
@@ -299,128 +231,50 @@ export class SessionObservationPublisher {
     this.drainTask = task
     void task.finally(() => {
       if (this.drainTask === task) this.drainTask = undefined
-      if (this.queue.length > 0 && !this.retryPending) this.startDrain()
+      if (this.queue.length) this.startDrain()
     })
   }
 
   private async drain(): Promise<void> {
-    while (this.queue.length > 0) {
+    while (this.queue.length) {
       const message = this.queue.shift()!
       const line = encode(message)
-      if (!line) {
-        this.statsValue.dropped++
-        continue
-      }
-      try {
-        const reply = await this.options.transport.send(line, PUBLISHER_DEADLINES)
-        if (!reply.ok) {
-          this.statsValue.rejected++
-          this.recover(message)
-          continue
-        }
-        this.statsValue.accepted++
-      } catch {
-        this.statsValue.transportFailures++
-        this.recover(message)
-        return
-      }
+      if (!line) { this.statsValue.dropped++; continue }
+      this.statsValue.attempted++
+      try { await this.options.transport.send(line, PUBLISHER_DEADLINES) }
+      catch { this.statsValue.transportFailures++ }
     }
-  }
-
-  private recover(message: PublisherMessage): void {
-    if (message.kind === "goodbye") return
-    this.statsValue.pending = 0
-    this.retryPending = true
-    for (const queued of this.queue) {
-      if (queued.kind === "event" && this.heldEvents.length < this.queueCapacity) this.heldEvents.push(queued)
-    }
-    this.queue.length = 0
-    this.scheduleRetry("recovery")
-  }
-
-  private activate(sessionId: string): void {
-    this.sessionId = sessionId
-    this.hello = this.message("hello", {})
-    this.enqueue(this.hello)
-  }
-
-  private scheduleRetry(kind: RetryKind): void {
-    if (this.retryTimer !== undefined || (this.retryKind === kind && this.retryDue)) return
-    this.retryKind = kind
-    const delay = RETRY_BACKOFF_MILLISECONDS[
-      Math.min(this.retryAttempt, RETRY_BACKOFF_MILLISECONDS.length - 1)
-    ]!
-    this.retryAttempt++
-    this.statsValue.retries++
-    const callback = () => {
-      this.retryTimer = undefined
-      this.retryDue = true
-      this.beginRecovery()
-    }
-    if (this.timer.setTimeout) {
-      this.retryTimer = this.timer.setTimeout(callback, delay)
-    } else {
-      this.retryDue = true
-    }
-  }
-
-  private beginRecovery(): void {
-    this.retryPending = false
-    this.retryDue = false
-    this.enqueue(this.hello = this.message("hello", {}))
-    for (const event of this.heldEvents.splice(0)) this.enqueue(event)
   }
 }
 
-export function createSessionObservationPublisher(
-  options: SessionObservationPublisherOptions,
-): SessionObservationPublisher {
+export function createSessionObservationPublisher(options: SessionObservationPublisherOptions): SessionObservationPublisher {
   return new SessionObservationPublisher(options)
 }
 
-/** A short-lived node:net client for the existing N4 NDJSON protocol. */
+/** One bounded connect/write attempt. The publisher never reads a daemon reply. */
 export class UnixPublisherTransport implements PublisherTransport {
   constructor(private readonly socketPath: string) {}
-
-  send(line: string, deadlines: typeof PUBLISHER_DEADLINES): Promise<PublisherReply> {
+  send(line: string, deadlines: typeof PUBLISHER_DEADLINES): Promise<void> {
     return new Promise((resolve, reject) => {
       const socket = createConnection({ path: this.socketPath })
       let timeout: ReturnType<typeof setTimeout> | undefined
       let settled = false
-      let received = ""
-      const finish = (error?: Error, reply?: PublisherReply) => {
+      const finish = (error?: Error) => {
         if (settled) return
         settled = true
         if (timeout) clearTimeout(timeout)
         socket.destroy()
-        if (error) reject(error)
-        else resolve(reply ?? { ok: false })
+        error ? reject(error) : resolve()
       }
       const arm = (milliseconds: number, label: string) => {
         if (timeout) clearTimeout(timeout)
         timeout = setTimeout(() => finish(new Error(`publisher ${label} timed out`)), milliseconds)
       }
       arm(deadlines.connectMs, "connect")
-      socket.once("error", (error) => finish(error))
+      socket.once("error", finish)
       socket.once("connect", () => {
         arm(deadlines.writeMs, "write")
-        socket.write(line, () => {
-          arm(deadlines.replyMs, "reply")
-          socket.on("data", (chunk: Buffer) => {
-            received += chunk.toString()
-            if (Buffer.byteLength(received) > MAX_PUBLISHER_MESSAGE_BYTES) {
-              finish(new Error("publisher reply exceeds the protocol limit"))
-              return
-            }
-            const newline = received.indexOf("\n")
-            if (newline < 0) return
-            try {
-              finish(undefined, JSON.parse(received.slice(0, newline)) as PublisherReply)
-            } catch {
-              finish(new Error("publisher reply is not valid JSON"))
-            }
-          })
-        })
+        socket.write(line, () => finish())
       })
     })
   }
@@ -439,17 +293,12 @@ export function parseProcStarttime(stat: string): number | undefined {
   return Number.isSafeInteger(starttime) && starttime > 0 ? starttime : undefined
 }
 
-export function readProcessIncarnation(
-  pid: number,
-  readFile: (path: string) => string = (path) => readFileSync(path, "utf8"),
-): ProcessIncarnation | undefined {
+export function readProcessIncarnation(pid: number, readFile: (path: string) => string = (path) => readFileSync(path, "utf8")): ProcessIncarnation | undefined {
   try {
     const bootId = readFile("/proc/sys/kernel/random/boot_id").trim()
     const starttime = parseProcStarttime(readFile(`/proc/${pid}/stat`))
     return bootId && starttime ? { boot_id: bootId, pid, starttime_ticks: starttime } : undefined
-  } catch {
-    return undefined
-  }
+  } catch { return undefined }
 }
 
 function stringField(value: unknown): string | undefined {

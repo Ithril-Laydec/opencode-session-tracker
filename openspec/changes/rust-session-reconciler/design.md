@@ -9,7 +9,7 @@ snapshot. The Bun plugin becomes a lossy observation publisher. `st`,
 snapshot; they never open either tracker database. This deliberately replaces,
 rather than evolves, the mixed legacy ownership model.
 
-> **Active superseding decision — event-only semantics:** Inventory, `InventoryDue`, daemon-to-plugin semantic requests, semantic confirmation/degradation timers, and plugin SDK session/status/messages/permission/question/cost reads in the historical design below are obsolete and scheduled for removal. The plugin starts semantic transport only when a relevant raw event supplies a session ID; it forwards that event unchanged (apart from envelope identity/sequence), then retains only bounded transport/retry and clean goodbye mechanics. The daemon serially reduces each accepted event on arrival, persists materialized metadata/parent/status/pending permission IDs/pending question IDs/source sequence/binding data, recomputes only affected roots and descendants, then atomically updates the snapshot. It never appends an event log. `/proc`/Kitty/i3 validation is liveness-only. On restart, persisted semantics are durable but not newly live until a new event activates a source; clean goodbye deactivates immediately. Polybar remains a one-second, read-only snapshot renderer.
+> **Active superseding decision — lossy fire-and-forget events:** Inventory, `InventoryDue`, daemon-to-plugin semantic requests, semantic confirmation/degradation timers, and plugin SDK session/status/messages/permission/question/cost reads in the historical design below are obsolete. The plugin validates and extracts each relevant raw event, assigns its sequence once, enqueues it without waiting for a daemon acknowledgement, and makes at most one bounded connect/write attempt; queue-full, outage, write failure, reorder, and process-shutdown loss are accepted. The daemon serially reduces accepted events on arrival, persists materialized metadata/parent/status/pending request IDs/source high-water/binding data, recomputes only affected roots and descendants, and atomically updates the snapshot. Physical liveness gates projection, not materialization. On restart, the next event reactivates persisted semantics; legacy hello is inert; clean goodbye is one-way and best effort.
 
 ### Event-only semantic contract
 
@@ -17,11 +17,13 @@ rather than evolves, the mixed legacy ownership model.
 |---|---|
 | `session.created` / `session.updated` | Upsert available metadata and `parentID`; retain semantic facts. |
 | `session.deleted` | Remove/tombstone the node and known descendants; recompute its root. |
-| `session.status` (`busy`/`retry`, `idle`) or deprecated `session.idle` | Set Busy or Idle. |
-| Legacy/v2 permission or question asked | Add its request ID to that distinct pending set. |
-| Legacy/v2 permission/question replied or question rejected | Remove only the matching request ID. |
+| `session.status` (`busy`/`retry`, `idle`) or `session.idle` | Set Busy or Idle. |
+| `permission.asked` | Add `properties.id` to the session's pending permission set. |
+| `permission.replied` | Remove only `properties.requestID` when `reply` is `once`, `always`, or `reject`. |
+| `question.asked` | Add only `properties.id` to the session's distinct pending question set. |
+| `question.replied` / `question.rejected` | Remove only `properties.requestID` from the question set. |
 
-Waiting (either pending set) > Busy > Idle > Unknown per node and across each known root/descendant graph. `message.updated` is not semantic; metadata/cost may be used only when already present in a forwarded event. The daemon accepts only newer local publisher sequence numbers; its arrival order is authoritative. No periodic repair, timeout/reconfirmation, or inventory replacement compensates for missed events.
+Waiting (either pending set) > Busy > Idle > Unknown per node and across each known root/descendant graph. `message.updated` is not semantic; metadata/cost may be used only when already present in a forwarded event. The daemon accepts only newer local publisher sequence numbers; its arrival order is authoritative. Public SDK unions may omit the internal EventV2 question events; the EventV2 bridge forwards them to plugin hooks as raw `{ id, type, properties }` payloads. No periodic repair, timeout/reconfirmation, or inventory replacement compensates for missed events.
 
 ## Superseded Historical Record — Non-Normative (All Remaining Sections)
 
@@ -76,6 +78,20 @@ queue receives an immediate `QUEUE_FULL` reply for request traffic and drops
 best-effort publisher traffic. No hidden writer, trigger, or debug table is
 permitted.
 
+### EventV2 validation and observation safety
+
+`PublisherEnvelope::validate` is the shared production boundary and runs before
+enqueue/actor mutation. It validates the exact source-backed EventV2 shape,
+requires every event session ID to match the envelope, checks nested session
+info/status/request/reply fields, and validates branded `ses`, `per`, and `que`
+IDs. A rejected envelope cannot advance gate high-water, reserve a sequence,
+reach the actor/store, materialize state, or affect snapshots. The actor retains
+semantic validation as defense in depth for direct command tests.
+
+The temporary runtime observer and its attestation/source-linkage machinery are
+removed. The compatible OpenCode 1.18 event matrix remains pinned in the
+fixture only as source-shape evidence; it is not a runtime binary claim.
+
 ## Publisher IPC Contract
 
 **Paths and permissions.** The daemon creates
@@ -118,7 +134,7 @@ wall timestamp.
 
 `kitty` is nullable only for an unbound publisher; it cannot create a binding.
 `hello` has an empty payload. `event.payload` is
-`{"name": "session.status|session.created|session.updated|session.deleted|permission.asked|question.asked|question.v2.asked|message.updated", "session_id": "ses_..."}`
+`{"name": "session.created|session.updated|session.deleted|session.status|session.idle|permission.asked|permission.replied|question.asked|question.replied|question.rejected", "session_id": "ses_..."}`
 and is recorded only as a deduplicated hint that requests an inventory.
 `inventory.payload` is:
 
@@ -167,9 +183,14 @@ Replies are one v1 NDJSON object:
 `{"v":1,"kind":"reply","request_id":"UUID","ok":false,"error":{"code":"...","message":"..."}}`.
 Publisher error codes are `UNSUPPORTED_VERSION`, `INVALID_MESSAGE`,
 `MESSAGE_TOO_LARGE`, `QUEUE_FULL`, `PROCESS_INVALID`, `ASSOCIATION_REJECTED`,
-and `STALE_SOURCE`. `ok` means accepted for reduction, not that a projection
-changed. Timeout/disconnect/rejection is silently counted by the plugin and
-does not alter OpenCode or the desktop.
+`SOURCE_NOT_READY`, and `STALE_SOURCE`. `SOURCE_NOT_READY` is temporary: the
+publisher retains the exact event envelope and retries it with bounded
+backoff, without re-sending `hello`; later events remain behind it. A
+`STALE_SOURCE` reply is permanent for that publisher generation: the
+publisher stops and discards held events without retry or resurrection.
+`ok` means accepted for reduction, not that a projection changed.
+Timeout/disconnect/rejection is silently counted by the plugin and does not
+alter OpenCode or the desktop.
 
 ## Association, Discovery, and Reconciliation
 

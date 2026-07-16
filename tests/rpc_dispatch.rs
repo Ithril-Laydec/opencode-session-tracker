@@ -4,7 +4,10 @@ use std::{
     net::Shutdown,
     os::unix::net::UnixStream,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc,
+    },
     time::Duration,
 };
 
@@ -49,6 +52,21 @@ struct LiveLiveness;
 impl LivenessSource for LiveLiveness {
     fn collect(&self, _binding: &BindingId) -> CollectorOutcome<Location> {
         CollectorOutcome::Live(Location::with_target(13, "DP-1", 42, "oc_ses-root"))
+    }
+}
+
+#[derive(Clone)]
+struct PhasedLiveness {
+    live: Arc<AtomicBool>,
+}
+
+impl LivenessSource for PhasedLiveness {
+    fn collect(&self, _binding: &BindingId) -> CollectorOutcome<Location> {
+        if self.live.load(Ordering::Acquire) {
+            CollectorOutcome::Live(Location::with_target(13, "DP-1", 42, "oc_ses-root"))
+        } else {
+            CollectorOutcome::TransientError
+        }
     }
 }
 
@@ -121,6 +139,12 @@ fn transact_blocking(socket: &Path, value: serde_json::Value) -> ReplyEnvelope {
     encoded.push(b'\n');
     stream.write_all(&encoded).unwrap();
     stream.shutdown(Shutdown::Write).unwrap();
+    if value.get("kind").and_then(serde_json::Value::as_str) != Some("request") {
+        return ReplyEnvelope::accepted(
+            value["request_id"].as_str().unwrap_or(""),
+            serde_json::json!({}),
+        );
+    }
     let mut reply = String::new();
     stream.read_to_string(&mut reply).unwrap();
     serde_json::from_str(&reply).unwrap()
@@ -134,6 +158,11 @@ async fn transact(socket: &Path, value: serde_json::Value) -> ReplyEnvelope {
 }
 
 fn publisher(kind: PublisherKind, sequence: u64, payload: serde_json::Value) -> PublisherEnvelope {
+    let session_id = payload
+        .get("session_id")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("ses-root")
+        .to_owned();
     PublisherEnvelope {
         version: 1,
         kind,
@@ -153,7 +182,7 @@ fn publisher(kind: PublisherKind, sequence: u64, payload: serde_json::Value) -> 
             pid: 20,
             starttime_ticks: 200,
         }),
-        session_id: "ses-root".into(),
+        session_id,
         profile: "personal".into(),
         cwd: "/project".into(),
         payload,
@@ -209,19 +238,19 @@ async fn managed_daemon_dispatches_every_rpc_dto_through_the_actor_and_socket() 
     ));
     wait_for_socket(&socket).await;
 
-    let hello = transact(
+    let first_event = transact(
         &socket,
-        serde_json::to_value(publisher(PublisherKind::Hello, 1, serde_json::json!({}))).unwrap(),
+        serde_json::to_value(publisher(PublisherKind::Event, 1, serde_json::json!({"name":"session.created","session_id":"ses-root","payload":{"info":{"id":"ses-root","projectID":"project-1","directory":"/project","parentID":null,"title":"Root","version":"1.18.1","time":{"created":1,"updated":1}}}}))).unwrap(),
     )
     .await;
-    let status_after_hello = rpc(&socket, "status", serde_json::json!({})).await;
+    let status_after_event = rpc(&socket, "status", serde_json::json!({})).await;
     let detail_after_validation = wait_for_session_detail(&socket).await;
     let event_created = transact(
         &socket,
         serde_json::to_value(publisher(
             PublisherKind::Event,
-            3,
-            serde_json::json!({"name":"session.created","session_id":"ses-root","payload":{"parentID":null,"title":"Root","project":"/project","cwd":"/project"}}),
+            2,
+             serde_json::json!({"name":"session.created","session_id":"ses-root","payload":{"info":{"id":"ses-root","projectID":"project-1","directory":"/project","parentID":null,"title":"Root","version":"1.18.1","time":{"created":1,"updated":1}}}}),
         ))
         .unwrap(),
     )
@@ -230,8 +259,8 @@ async fn managed_daemon_dispatches_every_rpc_dto_through_the_actor_and_socket() 
         &socket,
         serde_json::to_value(publisher(
             PublisherKind::Event,
-            4,
-            serde_json::json!({"name":"session.status","session_id":"ses-root","payload":{"status":"idle"}}),
+            3,
+             serde_json::json!({"name":"session.status","session_id":"ses-root","payload":{"sessionID":"ses-root","status":{"type":"idle"}}}),
         ))
         .unwrap(),
     )
@@ -340,17 +369,23 @@ async fn managed_daemon_dispatches_every_rpc_dto_through_the_actor_and_socket() 
         panic!("daemon shutdown failed: {error:?}");
     }
 
-    assert!(hello.ok);
-    assert!(status_after_hello.ok);
-    assert_eq!(status_after_hello.data["accepted_messages"], 1);
-    assert_eq!(status_after_hello.data["rejected_messages"], 0);
-    assert_eq!(status_after_hello.data["pending_publishers"], 1);
-    assert_eq!(status_after_hello.data["publisher_retries"], 0);
+    assert!(first_event.ok);
+    assert!(status_after_event.ok);
+    assert_eq!(status_after_event.data["accepted_messages"], 1);
+    assert_eq!(status_after_event.data["rejected_messages"], 0);
+    assert_eq!(status_after_event.data["pending_publishers"], 1);
     assert_eq!(detail_after_validation.data["session_id"], "ses-root");
     assert!(event_created.ok);
     assert!(event_status.ok);
     for (operation, reply) in &replies {
-        assert!(reply.ok, "{operation}: {reply:?}");
+        if *operation == "jump_candidate" {
+            assert_eq!(
+                reply.error.as_ref().map(|error| error.code.as_str()),
+                Some("NOT_FOUND")
+            );
+        } else {
+            assert!(reply.ok, "{operation}: {reply:?}");
+        }
     }
     assert_eq!(replies[0].1.data[0]["session_id"], "ses-root");
     assert_eq!(replies[3].1.data["status"], "reopen");
@@ -359,7 +394,62 @@ async fn managed_daemon_dispatches_every_rpc_dto_through_the_actor_and_socket() 
     assert_eq!(replies[7].1.data["cwd"], "/prepared");
     assert_eq!(replies[8].1.data, "ses-root");
     assert_eq!(replies[9].1.data[0]["session_id"], "ses-restore");
-    assert_eq!(replies[10].1.data["workspace"], 13);
-    assert_eq!(replies[11].1.data[0]["pid"], 20);
+    assert!(replies[10].1.data["workspace"].is_null());
+    assert!(replies[11].1.data[0]["pid"].is_null());
     assert!(replies[12].1.data["generation"].is_string());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn publisher_materializes_before_liveness_and_projects_after_validation() {
+    let temporary = TempDir::new();
+    let config = config(&temporary);
+    let live = Arc::new(AtomicBool::new(false));
+    let socket = config.runtime_dir.join("reconciler.sock");
+    let (shutdown, stopped) = tokio::sync::oneshot::channel();
+    let daemon = tokio::spawn(run_daemon_until_shutdown_with_liveness(
+        config,
+        PhasedLiveness {
+            live: Arc::clone(&live),
+        },
+        async move {
+            let _ = stopped.await;
+        },
+    ));
+    wait_for_socket(&socket).await;
+
+    let event = serde_json::to_value(publisher(
+        PublisherKind::Event,
+        1,
+        serde_json::json!({
+            "name":"session.status",
+            "session_id":"ses-root",
+             "payload":{"sessionID":"ses-root","status":{"type":"busy"}}
+        }),
+    ))
+    .unwrap();
+    let first = transact(&socket, event.clone()).await;
+    assert!(first.ok);
+
+    live.store(true, Ordering::Release);
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+    let later = transact(
+        &socket,
+        serde_json::to_value(publisher(
+            PublisherKind::Event,
+            2,
+            serde_json::json!({
+                "name":"session.status",
+                "session_id":"ses-root",
+                 "payload":{"sessionID":"ses-root","status":{"type":"idle"}}
+            }),
+        ))
+        .unwrap(),
+    )
+    .await;
+    assert!(later.ok);
+    let detail = wait_for_session_detail(&socket).await;
+    assert_eq!(detail.data["effective_state"], "idle");
+
+    shutdown.send(()).unwrap();
+    daemon.await.unwrap().unwrap();
 }

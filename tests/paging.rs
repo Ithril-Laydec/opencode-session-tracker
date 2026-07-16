@@ -16,7 +16,7 @@ use std::{
 use rusqlite::{params, Connection};
 use session_reconciler::{
     actor::{Actor, Command, Timestamp},
-    ipc::{IpcConfig, IpcServer, PublisherGate},
+    ipc::{IpcConfig, IpcServer},
     migration::migrate,
     paging::{PageFilters, PageOperation, PageRegistry, PageRows, PagingError, MAX_SNAPSHOT_BYTES},
     rpc::{
@@ -381,11 +381,10 @@ fn unix_socket_pages_all_collections_with_stable_rows_and_bounded_replies() {
     let server_now = Arc::clone(&now);
     let server = thread::spawn(move || {
         let mut actor = Actor::new(Store::open(database_path, 0).unwrap(), "paging-generation");
-        let mut publishers = PublisherGate::default();
         for _ in 0..109 {
             server
                 .serve_message_with_requests(
-                    &mut publishers,
+                    &mut (),
                     |message| ReplyEnvelope::accepted(message.request_id, serde_json::json!({})),
                     |request| {
                         let (sender, receiver) = std::sync::mpsc::channel();
@@ -793,11 +792,10 @@ fn start_page_server(
             Store::open(database_path, 0).unwrap(),
             "large-page-generation",
         );
-        let mut publishers = PublisherGate::default();
         for _ in 0..request_count {
             server
                 .serve_message_with_requests(
-                    &mut publishers,
+                    &mut (),
                     |message| ReplyEnvelope::accepted(message.request_id, serde_json::json!({})),
                     |request| {
                         let (sender, receiver) = std::sync::mpsc::channel();

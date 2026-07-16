@@ -17,13 +17,13 @@ use tokio::{
 };
 
 use crate::{
-    actor::{Actor, ActorError, Command, PublisherHandling, RuntimeMetrics, Timestamp},
+    actor::{Actor, ActorError, Command, RuntimeMetrics, Timestamp},
     collectors::{
         proc::{AdapterError, LinuxProc},
         CollectorOutcome, CommandRunner, LivenessCollector,
     },
     config::{fresh_generation, Config},
-    ipc::{IpcConfig, IpcServer, PublisherGate},
+    ipc::{IpcConfig, IpcServer},
     rpc::{ReplyEnvelope, RpcRequest},
     snapshot::write_atomic,
     store::{Store, StoreError},
@@ -343,17 +343,9 @@ where
             command = receiver.recv() => match command {
                 Some(command) => {
                     let now = clock.now();
-                    if let Command::PublisherAwait { message, reply } = command {
-                        let outcome = match actor.handle_publisher_for_response(message, now) {
-                            Ok(outcome) => outcome,
-                            Err(error) => return Err(ServiceError::Actor(error)),
-                        };
-                        let _ = reply.send(outcome);
-                    } else {
-                        match actor.handle(command, now) {
-                            Ok(()) | Err(ActorError::StaleSource) => {}
-                            Err(error) => return Err(ServiceError::Actor(error)),
-                        }
+                    match actor.handle(command, now) {
+                        Ok(()) | Err(ActorError::StaleSource) => {}
+                        Err(error) => return Err(ServiceError::Actor(error)),
                     }
                     write_snapshot(&mut actor, &mut snapshots, snapshot_path, now)?;
                 }
@@ -503,10 +495,9 @@ fn spawn_publisher_bridge(
     metrics: RuntimeMetrics,
 ) -> thread::JoinHandle<io::Result<IpcServer>> {
     thread::spawn(move || {
-        let mut publishers = PublisherGate::default();
         while running.load(Ordering::Acquire) {
             match ipc.serve_message_with_requests(
-                &mut publishers,
+                &mut (),
                 |message| dispatch_publisher(&sender, message),
                 |request| dispatch_rpc(&sender, request),
             ) {
@@ -528,32 +519,10 @@ fn dispatch_publisher(
     message: crate::ipc::PublisherEnvelope,
 ) -> ReplyEnvelope {
     let request_id = message.request_id.clone();
-    let (reply_sender, reply_receiver) = std_mpsc::channel();
-    match sender.submit_publisher(Command::PublisherAwait {
-        message: message.clone(),
-        reply: reply_sender,
-    }) {
-        QueueResult::Accepted => match reply_receiver.recv_timeout(RPC_RESPONSE_DEADLINE) {
-            Ok(PublisherHandling::Accepted) => {
-                ReplyEnvelope::accepted(request_id, serde_json::json!({}))
-            }
-            Ok(PublisherHandling::StaleSource) => ReplyEnvelope::rejected(
-                request_id,
-                "STALE_SOURCE",
-                "publisher source is not active",
-            ),
-            Err(std_mpsc::RecvTimeoutError::Timeout | std_mpsc::RecvTimeoutError::Disconnected) => {
-                ReplyEnvelope::rejected(
-                    request_id,
-                    "DAEMON_UNAVAILABLE",
-                    "reconciler daemon did not complete the publisher message",
-                )
-            }
-        },
-        QueueResult::Dropped | QueueResult::QueueFull => {
-            ReplyEnvelope::rejected(request_id, "QUEUE_FULL", "publisher command queue is full")
-        }
-    }
+    let _ = sender.submit_publisher(Command::Publisher(message));
+    // This value is never written for publisher traffic; the shared listener
+    // uses it only to retain the callback's existing type.
+    ReplyEnvelope::accepted(request_id, serde_json::json!({}))
 }
 
 fn dispatch_rpc(sender: &CommandSender, request: RpcRequest) -> ReplyEnvelope {

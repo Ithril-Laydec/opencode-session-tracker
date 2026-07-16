@@ -80,6 +80,11 @@ impl LivenessSource for LiveLiveness {
 }
 
 fn publisher(kind: PublisherKind, sequence: u64, payload: serde_json::Value) -> PublisherEnvelope {
+    let session_id = payload
+        .get("session_id")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("ses-root")
+        .to_owned();
     PublisherEnvelope {
         version: 1,
         kind,
@@ -99,7 +104,7 @@ fn publisher(kind: PublisherKind, sequence: u64, payload: serde_json::Value) -> 
             pid: 20,
             starttime_ticks: 200,
         }),
-        session_id: "ses-root".into(),
+        session_id,
         profile: "personal".into(),
         cwd: "/project".into(),
         payload,
@@ -123,9 +128,7 @@ fn transact_publisher_blocking(socket_path: &Path, message: PublisherEnvelope) -
     encoded.push(b'\n');
     stream.write_all(&encoded).unwrap();
     stream.shutdown(Shutdown::Write).unwrap();
-    let mut reply = String::new();
-    stream.read_to_string(&mut reply).unwrap();
-    serde_json::from_str(&reply).unwrap()
+    ReplyEnvelope::accepted(message.request_id, serde_json::json!({}))
 }
 
 async fn transact_publisher(socket_path: &Path, message: PublisherEnvelope) -> ReplyEnvelope {
@@ -213,12 +216,12 @@ fn bounded_actor_queue_drops_publishers_but_rejects_requests_when_full() {
 fn reconciliation_schedule_runs_full_on_start_and_after_an_overdue_resume() {
     let mut schedule = ReconciliationSchedule::new();
 
-    assert_eq!(schedule.due(0).full, true);
+    assert!(schedule.due(0).full);
     let at_one = schedule.due(1);
-    assert_eq!(at_one.liveness, true);
+    assert!(at_one.liveness);
     let at_two = schedule.due(2);
-    assert_eq!(at_two.liveness, true);
-    assert_eq!(schedule.due(5).full, true);
+    assert!(at_two.liveness);
+    assert!(schedule.due(5).full);
 
     let mut uninterrupted = ReconciliationSchedule::new();
     assert_eq!(
@@ -321,7 +324,7 @@ async fn service_ignores_a_stale_publisher_observation_without_stopping() {
         sender.submit_publisher(Command::Publisher(publisher(
                 PublisherKind::Event,
                 1,
-                serde_json::json!({"name":"session.status","session_id":"ses-root","payload":{"status":"idle"}}),
+                serde_json::json!({"name":"session.status","session_id":"ses-root","payload":{"sessionID":"ses-root","status":{"type":"idle"}}}),
         ))),
         QueueResult::Accepted
     );
@@ -401,7 +404,7 @@ async fn daemon_owns_the_runtime_socket_and_removes_it_after_a_graceful_shutdown
 }
 
 #[tokio::test]
-async fn managed_daemon_keeps_serving_after_a_client_disconnects_during_its_reply() {
+async fn managed_daemon_ignores_publisher_disconnect_without_reply_noise() {
     let runtime = TempDir::new();
     let config = managed_config(&runtime);
     let socket_path = config.runtime_dir.join("reconciler.sock");
@@ -429,7 +432,7 @@ async fn managed_daemon_keeps_serving_after_a_client_disconnects_during_its_repl
 
     assert!(later.ok);
     assert!(status.ok);
-    assert_eq!(status.data["ipc_reply_failures"], 1);
+    assert_eq!(status.data["ipc_reply_failures"], 0);
 
     shutdown.send(()).unwrap();
     daemon.await.unwrap().unwrap();
@@ -444,7 +447,7 @@ async fn scheduled_liveness_reconciliation_removes_a_definitively_missing_bindin
     };
     actor
         .handle(
-            Command::Publisher(publisher(PublisherKind::Hello, 1, serde_json::json!({}))),
+            Command::Publisher(publisher(PublisherKind::Event, 1, serde_json::json!({"name":"session.status","session_id":"ses-root","payload":{"sessionID":"ses-root","status":{"type":"busy"}}}))),
             at_zero,
         )
         .unwrap();
@@ -465,7 +468,7 @@ async fn scheduled_liveness_reconciliation_removes_a_definitively_missing_bindin
             Command::Publisher(publisher(
                 PublisherKind::Event,
                 2,
-                serde_json::json!({"name":"session.status","session_id":"ses-root","payload":{"status":"idle"}}),
+                serde_json::json!({"name":"session.status","session_id":"ses-root","payload":{"sessionID":"ses-root","status":{"type":"idle"}}}),
             )),
             Timestamp {
                 monotonic_seconds: 1,
@@ -490,11 +493,11 @@ async fn scheduled_liveness_reconciliation_removes_a_definitively_missing_bindin
 }
 
 #[tokio::test]
-async fn scheduled_liveness_promotes_a_pending_hello_only_after_a_live_collector_result() {
+async fn scheduled_liveness_promotes_a_pending_event_only_after_a_live_collector_result() {
     let mut actor = Actor::new(Store::in_memory(0).unwrap(), "generation-a");
     actor
         .handle(
-            Command::Publisher(publisher(PublisherKind::Hello, 1, serde_json::json!({}))),
+            Command::Publisher(publisher(PublisherKind::Event, 1, serde_json::json!({"name":"session.status","session_id":"ses-root","payload":{"sessionID":"ses-root","status":{"type":"busy"}}}))),
             Timestamp {
                 monotonic_seconds: 0,
                 unix_ms: 0,
@@ -519,7 +522,7 @@ async fn scheduled_liveness_promotes_a_pending_hello_only_after_a_live_collector
             Command::Publisher(publisher(
                 PublisherKind::Event,
                 2,
-                serde_json::json!({"name":"session.status","session_id":"ses-root","payload":{"status":"idle"}}),
+                serde_json::json!({"name":"session.status","session_id":"ses-root","payload":{"sessionID":"ses-root","status":{"type":"idle"}}}),
             )),
             Timestamp {
                 monotonic_seconds: 1,
