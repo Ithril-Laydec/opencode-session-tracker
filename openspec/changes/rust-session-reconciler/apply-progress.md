@@ -3536,3 +3536,82 @@ sequence 0, no `event_source`, no materialized row, and no snapshot slot.
   separate authorization, manually reload the current OpenCode instance, and
   rerun isolated natural-event E7b validation. No independent final PASS is
   claimed now.
+
+## Controlled Reinstall Evidence — #7656 / Committed #7647 Correction
+
+**Status:** Authorized daemon-only reinstall completed for nested commit
+`e2ae85bc30d42f48965de256b0237a5bfc36b312` on parent gitlink commit
+`a04aa96a7fbe0967d84532cdd18afba01d986b5a`. The correction is installed and
+healthy. This is not E7/C7/Cutover/Rollback completion: OpenCode was not
+restarted, no new plugin/UI natural-event smoke was performed, and those gates
+remain unchecked. This evidence section is intentionally uncommitted pending
+fresh read-only audit.
+
+### Preconditions and rollback capture
+
+- Nested HEAD was exactly `e2ae85bc30d42f48965de256b0237a5bfc36b312` and clean.
+- Parent HEAD was exactly `a04aa96a7fbe0967d84532cdd18afba01d986b5a`; unrelated
+  parent modifications and untracked files were present and preserved.
+- Stable rollback daemon before restart: PID `397537`, generation
+  `55210c54-327b-4fcc-8a02-96b82381a5e9`, revision `1`, `NRestarts=0`,
+  `ExecMainStatus=0`, active/running. Installed rollback binary SHA-256 was
+  `b89a57b9a9c2adb09ce714de387cb3757bc2c28f4708a208a155477a22deab74`.
+- Rollback source was audited commit
+  `6a225a463a67f2252c1cdfe7a3e4106dec66b5a` (`docs(reconciler): record E7a
+  daemon-only audit`); a matching rollback binary copy was captured at
+  `/tmp/session-reconciler.rollback-b89a57b9a9c2adb09ce714de387cb3757bc2c28f4708a208a155477a22deab74`.
+- `oc-restore.service` was inactive/dead with `MainPID=0`; it was not started,
+  enabled, or otherwise lifecycle-managed.
+
+### Prepare and restart
+
+- Committed release gates before install: locked all-target Rust tests passed
+  (48 library tests plus all integration targets), `cargo fmt --check`, and
+  locked all-target Clippy with `-D warnings`.
+- `bash system/session-reconciler/scripts/install.sh --prepare-only` built and
+  atomically published the binary and both unit files, verified artifact-info
+  and checksum metadata, ran only the authorized user `daemon-reload`, and
+  returned:
+  `PREPARE_ONLY_COMPLETE artifact_sha256=f20c0c2d7916b566e66bd61e62f412a37882e25636618dd77777b7d4f0ed2632`.
+- Only `systemctl --user restart session-reconciler.service` was then executed.
+  No OpenCode, Polybar, i3, Kitty, restore, workspace, or other service action
+  was executed.
+
+### Post-restart health and compatibility trace
+
+- Installed binary and `/proc/709155/exe` both hash to
+  `f20c0c2d7916b566e66bd61e62f412a37882e25636618dd77777b7d4f0ed2632`.
+- Running daemon: PID `709155`, generation
+  `ad47b07a-9000-4abf-add5-1a823a464caa`, revision `1`, active/running,
+  `NRestarts=0`, `ExecMainStatus=0`. A bounded 30-second status observation
+  kept the same generation/PID/revision and no restart/fatal log appeared.
+- Status exposes `dropped_invalid_publisher`; it does not expose the removed
+  `publisher_retries` field. Initial post-restart status was zero drops; the
+  currently loaded old plugin produced one legacy invalid publisher drop during
+  the bounded observation, while accepted messages stayed `0` and the daemon
+  remained queryable.
+- A separate controlled compatibility probe exercised legacy Hello, old
+  event-with-null-Kitty, old Goodbye-with-null-Kitty, and malformed JSON. Each
+  received exactly zero reply bytes; the invalid-drop counter rose from `1` to
+  `6`; subsequent observation of the still-loaded old plugin raised it to `8`.
+  PID, generation, revision, accepted messages, and durable state stayed
+  stable. This probe did not touch OpenCode or durable session state.
+- SQLite read-only validation: `PRAGMA integrity_check=ok`, schema migration
+  count/max `3/3`; `binding=9`, `publisher_source=26`,
+  `event_source=0`, `materialized_session=0`, `semantic_request=0`.
+- All five `paging_v1` operations returned `ok`: `list_page`,
+  `match_prefix_page`, `list_priority_page`, `restore_candidates_page`, and
+  `active_kitty_targets_page`.
+- Snapshot remained private mode `0600`, schema v1, generation
+  `ad47b07a-9000-4abf-add5-1a823a464caa`, revision `1`, fresh timestamp, and
+  empty slots as expected without an OpenCode restart.
+- `oc-restore.service` remained inactive/dead; OpenCode PIDs and desktop
+  processes were untouched. Rollback was available and unused on PASS.
+
+### Remaining gates and artifact state
+
+- E7/C7/Cutover/Rollback remain unchecked pending separately approved new
+  plugin natural-event/live smoke after an OpenCode restart.
+- No OpenCode restart/reload/signal was performed.
+- This apply-progress update is uncommitted by design; production/spec/design
+  files were not changed after the committed correction.
