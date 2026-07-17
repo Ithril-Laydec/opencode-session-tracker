@@ -148,7 +148,7 @@ See `apply-progress.md` for the strict-TDD RED/GREEN evidence and serial/paralle
 
 - [x] **C5:** RED `ai/opencode-personal/plugins/priority-manager.test.ts` `list_priority_page` multi-page/`snapshot-expired` fakes; GREEN capability-gated ordered aggregation with default 100/max 250 rows in `priority-manager.ts` while retaining atomic `swap_priority`; REFACTOR and commit C5.
 - [x] **C6:** RED mocked `system/session-reconciler/tests/install.bats` marker/artifact gates; GREEN safe corrected-artifact staging/install in `scripts/install.sh` and units, then REFACTOR and run hermetic Rust, Bun, and BATS checks before commit C6.
-- [ ] **C7:** RED hermetic daemon restart/readiness assertions; GREEN corrected artifacts until they pass, then—with explicit approval—restart only `session-reconciler`, verify status/snapshot/`paging_v1`, and separately wait for approval before OpenCode restart and publisher/UI verification; record evidence without completing Cutover or Rollback.
+- [ ] **C7:** RED hermetic daemon restart/readiness assertions; GREEN corrected artifacts until they pass, then—with explicit approval—restart only `session-reconciler`, verify status/snapshot/`paging_v1`, and separately wait for approval before OpenCode restart and publisher/UI verification; record evidence without completing Cutover or Rollback. Final current-instance smoke remains reopened after the six fatal `Actor(StaleSource)` exits; the conclusive sequential event-admission repair is pending independent review in `apply-progress.md`.
 
 ## Manual Cutover and Rollback (Never Execute Automatically)
 

@@ -653,18 +653,29 @@ impl Actor {
                 let event: crate::ipc::EventPayload =
                     decode_payload(&message.payload, "invalid event payload")?;
                 validate_event(&event)?;
+                if self
+                    .pending
+                    .iter()
+                    .any(|pending| pending.source == source && pending.binding != binding)
+                {
+                    return Err(ActorError::StaleSource);
+                }
+                let reduction = self.store.reduce_event(
+                    &binding,
+                    &source,
+                    &event,
+                    message.publisher.seq,
+                    now.unix_ms,
+                )?;
+                if !reduction.accepted {
+                    return Err(ActorError::StaleSource);
+                }
                 self.remember_pending(PendingAssociation {
                     binding: binding.clone(),
                     source: source.clone(),
                     profile: message.profile.clone(),
                     cwd: message.cwd.clone(),
                 });
-                let reduction =
-                    self.store
-                        .reduce_event(&source, &event, message.publisher.seq, now.unix_ms)?;
-                if !reduction.accepted {
-                    return Err(ActorError::StaleSource);
-                }
                 debug_assert_eq!(
                     self.reducer
                         .record_event_sequence(source.clone(), message.publisher.seq),
@@ -1066,13 +1077,14 @@ mod tests {
     use super::{Actor, Command, Timestamp};
     use crate::{
         collectors::CollectorOutcome,
-        domain::{BindingId, Color, Location, ProcessIdentity},
+        domain::{BindingId, Color, Location, ProcessIdentity, PublisherSource},
         import::{
             import_cutover_backfill, ImportOutcome, OpenCodePageReader, OpenCodeSession,
             OpenCodeSessionPage, OpenCodeSourceError,
         },
         ipc::{ProcessDto, PublisherEnvelope, PublisherIdentity, PublisherKind},
         rpc::RestoreCandidate,
+        service::{reconcile_liveness, LivenessSource, ServiceError},
         snapshot::Slot,
         store::Store,
     };
@@ -1105,6 +1117,15 @@ mod tests {
         Timestamp {
             monotonic_seconds,
             unix_ms: monotonic_seconds as i64 * 1_000,
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    struct LiveLiveness;
+
+    impl LivenessSource for LiveLiveness {
+        fn collect(&self, _binding: &BindingId) -> CollectorOutcome<Location> {
+            CollectorOutcome::Live(Location::new(13, "DP-1"))
         }
     }
 
@@ -1145,6 +1166,36 @@ mod tests {
             cwd: "/metadata/parent".into(),
             payload,
         }
+    }
+
+    #[tokio::test]
+    async fn current_pending_revoked_liveness_remains_fatal() {
+        let binding = binding();
+        let source = PublisherSource::new(PUBLISHER_ID, PUBLISHER_GENERATION);
+        let mut store = Store::in_memory(0).unwrap();
+        store.ensure_session(HISTORY_PARENT, 0).unwrap();
+        store.activate_binding(&binding, &source, 0).unwrap();
+        let mut actor = Actor::restore(store, "generation-current-revoked").unwrap();
+
+        assert_eq!(actor.liveness_candidates(), vec![binding.clone()]);
+        actor
+            .store
+            .test_connection()
+            .execute(
+                "UPDATE binding SET state='superseded', restore_eligible=0
+                 WHERE session_id=?1 AND publisher_id=?2 AND publisher_generation=?3",
+                params![HISTORY_PARENT, PUBLISHER_ID, PUBLISHER_GENERATION],
+            )
+            .unwrap();
+
+        let result = reconcile_liveness(&mut actor, LiveLiveness, time(1)).await;
+        assert!(matches!(
+            result,
+            Err(ServiceError::Actor(crate::actor::ActorError::StaleSource))
+        ));
+        assert!(actor.liveness_candidates().is_empty());
+        assert_eq!(actor.metrics().publisher_rejected(), 0);
+        assert!(actor.projection(time(1)).unwrap().slots.is_empty());
     }
 
     fn legacy_path() -> PathBuf {

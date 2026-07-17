@@ -3539,13 +3539,11 @@ sequence 0, no `event_source`, no materialized row, and no snapshot slot.
 
 ## Controlled Reinstall Evidence — #7656 / Committed #7647 Correction
 
-**Status:** Authorized daemon-only reinstall completed for nested commit
-`e2ae85bc30d42f48965de256b0237a5bfc36b312` on parent gitlink commit
-`a04aa96a7fbe0967d84532cdd18afba01d986b5a`. The correction is installed and
-healthy. This is not E7/C7/Cutover/Rollback completion: OpenCode was not
-restarted, no new plugin/UI natural-event smoke was performed, and those gates
-remain unchecked. This evidence section is intentionally uncommitted pending
-fresh read-only audit.
+**Status:** Historical install evidence superseded by #7666. The correction
+was installed and initially healthy, but later natural activity caused fatal
+`Actor(StaleSource)` exits and a daemon restart loop. This section is not an
+E7/C7/Cutover/Rollback completion claim; OpenCode was not restarted in this
+install stage. The authoritative post-incident state is recorded below.
 
 ### Preconditions and rollback capture
 
@@ -3615,3 +3613,206 @@ fresh read-only audit.
 - No OpenCode restart/reload/signal was performed.
 - This apply-progress update is uncommitted by design; production/spec/design
   files were not changed after the committed correction.
+
+## Fatal Natural-Activity Finding #7666 and Authorized Rollback
+
+**Status:** The prior current-instance smoke is superseded. Fresh gate #7666
+observed repeated fatal `Actor(StaleSource)` exits under natural traffic from
+the new plugin; C7 is reopened and unchecked. The already-authorized daemon-
+only rollback was executed without touching OpenCode or desktop/restore
+processes. This chronology remains uncommitted pending fresh rollback audit.
+
+### Failure evidence
+
+- Before rollback, the installed/running binary was the corrected e2ae artifact
+  SHA-256
+  `f20c0c2d7916b566e66bd61e62f412a37882e25636618dd77777b7d4f0ed2632`.
+- Systemd recorded five restarts before the rollback command; recent natural
+  traffic terminated the daemon with `session-reconciler stopped:
+  Actor(StaleSource)` at exactly 19:57:00, 19:57:26, 20:00:30, 20:00:56,
+  20:01:07, and 20:01:27. The active pre-rollback PID was `877518`; no fatal
+  loop was hidden.
+- `oc-restore.service` was inactive/dead before rollback and was not touched.
+
+### Rollback execution
+
+- The audited rollback artifact existed and matched its recorded SHA-256:
+  `b89a57b9a9c2adb09ce714de387cb3757bc2c28f4708a208a155477a22deab74`.
+- Its trusted source is commit
+  `6a225a463a67f2252c1cdfe7a3e4106dec66b5a` (`docs(reconciler): record E7a
+  daemon-only audit`).
+- Only `session-reconciler.service` was stopped; the verified rollback binary
+  was atomically replaced into `~/.local/bin/session-reconciler`; only that
+  service was started. Unit files were not changed and no daemon reload was
+  needed.
+
+### Post-rollback health
+
+- Safe daemon PID is `880868`, generation
+  `99aef5c0-898b-4346-b133-4272e8b139dc`, revision `9`, active/running,
+  `NRestarts=0`, `ExecMainStatus=0`. Installed and `/proc` executable hashes
+  both match the audited rollback hash.
+- A bounded 35-second status observation kept one generation and no restart;
+  the daemon remained queryable. The prior release exposes its historical
+  `publisher_retries=0` status field and no new invalid-publisher counter.
+- All five paging operations returned `ok`; SQLite read-only integrity was
+  `ok`, schema migration count/max was `3/3`, and snapshot schema v1 remained
+  mode `0600`, revision `9`, fresh, with slot `1` idle/non-degraded.
+- Current OpenCode PID `805245` and other OpenCode processes were unchanged;
+  Polybar, i3, Kitty, restore, and workspace processes were untouched.
+  `oc-restore.service` remains inactive/dead.
+- The prior release did not crash during the bounded observation. No further
+  traffic was injected or synthesized. Natural new-plugin traffic was not
+  accepted during the observation (`accepted_messages=0`), so no new-plugin
+  semantic PASS is claimed on the rollback binary.
+
+### Gate state and next review
+
+- C7 is explicitly unchecked again; E7, Cutover, and Rollback remain unchecked.
+- No source files, production code, unit files, or commits were changed. Only
+  `tasks.md` and this apply-progress chronology are intentionally dirty.
+- Fresh read-only rollback audit is required before any later decision. No
+  OpenCode restart or desktop/session action is authorized by this evidence.
+
+## Offline Corrective Rerun — Incident Audit #7669
+
+**Status:** Implemented offline with strict TDD; not installed, restarted,
+signaled, committed, or live-validated. The rollback is safe-only evidence.
+C7/E7/Cutover/Rollback remain unchecked and the new correction is pending a
+fresh independent gate.
+
+### Truthful chronology correction
+
+- The e2ae daemon had six, not five, fatal `Actor(StaleSource)` exits under
+  natural activity: `19:57:00`, `19:57:26`, `20:00:30`, `20:00:56`, `20:01:07`,
+  and `20:01:27`.
+- The earlier `Final Current-Instance Natural Smoke — #7664` section is now
+  explicitly superseded historical evidence. It no longer claims C7 completion
+  or a semantic PASS after the rollback. The safe rollback remains the only
+  validated runtime state.
+
+### Conclusive sequential root cause
+
+- The single-loop scheduler disproves collector-overlap/replacement timing as
+  the cause. The production trace is sequential: A seq1 activates A; B seq1
+  activates B and supersedes A; A seq2 was then admitted and materialized as a
+  new pending candidate despite A's durable ownership being revoked; the next
+  Live validation reached `StaleSource` and stopped the daemon.
+- The required fix is event admission, not broad liveness error swallowing.
+  Admission now runs inside the actor-owned immediate Store transaction before
+  publisher-source/high-water/event-source/materialized writes and before
+  pending creation. A source with no durable binding is admitted; a source
+  with prior binding history must own the exact active identity.
+- Rejected late events return the existing nonfatal external `StaleSource`
+  publisher outcome without mutation. Current candidate `StaleSource` remains
+  fatal as an invariant signal.
+
+### Strict-TDD managed trace evidence
+
+- RED: the managed temporary-socket A seq1 → Live → B seq1 → Live → A seq2
+  regression failed on the pre-admission implementation because the late A
+  event was accepted, then the next liveness validation stopped the daemon;
+  the bounded status poll timed out.
+- GREEN: the real managed daemon now drops A seq2 nonfatally before reduction;
+  the exact `rejected_messages` delta is one, the no-mutation fingerprint is
+  unchanged, the next liveness tick/status/snapshot remain healthy, and a
+  later B seq2 is accepted. Store unit coverage includes first pending,
+  active, superseded, dead, new-generation, and transaction rollback cases.
+
+### Corrective files and checks pending
+
+- `src/actor.rs`, `src/store.rs`: event admission before pending/reduction and
+  atomic high-water/materialized mutation boundary.
+- `tests/service.rs`: managed real-socket sequential A/B/A trace, no-mutation
+  fingerprint, health checks, and later B acceptance.
+- `src/store.rs`: first/pending/active/superseded/dead/new-generation and DB
+  rollback unit coverage.
+- `specs/session-reconciler/spec.md`, `design.md`: revoked-source event
+  admission contract; publisher lossy transport remains unchanged.
+- `tasks.md`: C7 remains unchecked.
+- Full Rust/all-targets/fmt/clippy/no-skip and diff audits remain required;
+  Bun/typecheck/contracts are not required unless TS is touched. No install or
+  live action is authorized until a fresh independent gate passes.
+
+## Final Current-Instance Natural Smoke — #7664
+
+**Status:** Superseded historical evidence from before #7666. This section is
+not a C7 completion or semantic PASS claim. The six fatal
+`Actor(StaleSource)` exits documented in #7666/#7669 invalidate its former
+stability conclusion. C7/E7/Cutover/Rollback remain unchecked and the current
+correction is pending a new offline gate.
+
+### Current-source provenance and identity
+
+- The relevant current process is the OpenCode instance at cwd
+  `/home/ithril/.dotfiles`, PID `805245`, session identity redacted. Its
+  ancestry is `bash -> kitty PID 7155 -> OpenCode`; selected runtime profile is
+  `gentle-ai`.
+- Read-only `/proc` identity: OpenCode start ticks `26934054`, Kitty start ticks
+  `1941`, shared boot identity redacted as `000ee314d388`. The active daemon
+  binding matches OpenCode PID `805245` and Kitty PID `7155` with those start
+  ticks; unrelated older bindings are stale/dead or superseded.
+- Runtime publisher source/generation are redacted as
+  `f179d36f5736` / `21f810fd39aa`; the active source's max accepted sequence
+  advanced naturally to `86`. Nested source HEAD is
+  `3b370381f076a7457efb22f5aee5224ce98cd155`, with the publisher implementation
+  unchanged from committed e2ae correction.
+
+### Natural event, materialization, liveness, and projection
+
+- During this conversation/subagent activity, daemon status advanced from
+  accepted `36`/source sequence `47`, through `52`/`59`, `56`/`74`, to a final
+  active-source sequence `86`; no raw envelopes were injected.
+- Read-only SQLite state shows one current event source, two materialized rows
+  for the current source, and the active current binding. The active child/root
+  rows are both `busy`, with the child parent linked to the root; current
+  materialized event sequence reached `80` during the observation. The prior
+  same-process binding is superseded, not active.
+- The current active binding has `restore_eligible=1`, validated workspace `11`,
+  and a validated Kitty X11 location. Snapshot projection revision is `5` with
+  slot `1` color `busy`, `degraded=false`.
+- Snapshot is complete schema v1, generation-matched to daemon
+  `ad47b07a-9000-4abf-add5-1a823a464caa`, private mode `0600`, and fresh. The
+  read-only Polybar renderer returned exactly `{"1":{"color":"busy","degraded":false}}`.
+
+### Transport and health evidence
+
+- Current status remains queryable with PID `709155`, daemon generation
+  `ad47b07a-9000-4abf-add5-1a823a464caa`, revision `5`, `NRestarts=0`,
+  `ExecMainStatus=0`, and zero collector/snapshot/reply failures.
+- `dropped_invalid_publisher=23` remained unchanged while valid current-source
+  events advanced; the counter reflects earlier legacy/compatibility traffic,
+  not current valid events. No `publisher_retries` field exists, and the
+  reviewed publisher source/tests establish no hello/read/ack/retry authority.
+- All five `paging_v1` operations remained healthy. `oc-restore.service` stayed
+  inactive/dead. No OpenCode, Polybar, i3, Kitty, restore, workspace, database,
+  RPC mutation, raw envelope, install, rebuild, restart, reload, or signal was
+  performed in this smoke.
+- The exact ten-event matrix is established by the committed reviewed tests;
+  the live daemon intentionally persists no per-event name log, so a per-name
+  live trace is not claimed. Natural current events did prove accepted
+  self-contained traffic, advancing sequences, materialization, liveness, and
+  projection.
+
+## Verification Rerun — Report #7069
+
+**Status:** Offline verification evidence recorded; no independent PASS is
+preclaimed. The rollback remains live and untouched. C7/E7/Cutover/Rollback
+remain unchecked.
+
+### Strict-TDD Cycle Evidence — Revoked-Source Admission
+
+| Cycle | RED | GREEN | TRIANGULATE | SAFETY NET |
+|---|---|---|---|---|
+| Sequential late-event admission | `cargo test --locked --test service managed_daemon_drops_late_event_from_superseded_binding_before_reduction -- --nocapture` on the pre-admission path: bounded `rejected_messages` poll timed out after the daemon reached fatal liveness failure. | Same command after the admission fix: **passed**. Managed A seq1→Live, B seq1→Live, late A seq2 was rejected before reduction; `rejected_messages` reached exactly 1; later B seq2 applied. | `tests/service.rs::managed_daemon_drops_late_event_from_superseded_binding_before_reduction`; semantic fingerprint and snapshot revision/slots were unchanged; status, next liveness, snapshot schema, and `list_page` remained healthy. | Included in full locked all-target Rust, fmt, Clippy, no-skip, and diff checks below. |
+| Fatal current-liveness invariant | Temporary broad `StaleSource` swallow in `reconcile_liveness` made `cargo test --locked --lib actor::tests::current_pending_revoked_liveness_remains_fatal -- --nocapture` fail its expected `ServiceError::Actor(StaleSource)` assertion. | Restored narrow propagation; the same command **passed**. Exact actor pending identity remained present while the durable row was test-mutated to `superseded`; no external-drop count or successful projection occurred. | `src/actor.rs::tests::current_pending_revoked_liveness_remains_fatal`; this confirms current candidate `StaleSource` remains fatal and is not broadly downgraded. | Existing Store/internal-failure fatal tests remain present and full Rust tests pass. |
+| Admission matrix | Store admission cases were authored against the pre-fix behavior: first/pending and active accepted, superseded/dead rejected, new generation accepted, and DB failure rollback asserted. | `cargo test --locked --lib`: **50 passed**, including `event_admission_allows_first_pending_active_and_new_generation_but_rejects_old_bindings` and `event_admission_rolls_back_all_writes_on_database_failure`. | `src/store.rs` unit coverage confirms no source high-water/event-source/materialized writes on rejected or rolled-back paths. | Actor/service existing event, liveness, projection, and fatal Store coverage remains green. |
+| Full safety | `cargo test --locked --all-targets --no-fail-fast` was the required regression command after focused RED/GREEN cycles. | **50 library tests plus all integration targets passed**; `cargo fmt --check`, locked Clippy `-D warnings`, `git diff --check`, and no-skip/source audits passed. | TS files and fixtures were untouched; committed Bun/typecheck/contracts baseline remains applicable and was not rerun. | No install, restart, signal, live mutation, or commit; C7/E7/Cutover/Rollback remain unchecked pending independent review. |
+
+### Sensitive current-liveness test contract
+
+The test uses `Actor::restore` with an exact active binding, mutates only the
+test-owned in-memory SQLite row to `superseded`, and invokes the real
+`reconcile_liveness` path. The actor still holds the exact pending identity, so
+the resulting `ActorError::StaleSource` is an internal invariant failure rather
+than an expected external admission drop.

@@ -359,6 +359,7 @@ impl Store {
     /// replay cannot partially change request state.
     pub fn reduce_event(
         &mut self,
+        binding: &BindingId,
         source: &PublisherSource,
         event: &EventPayload,
         sequence: u64,
@@ -369,6 +370,44 @@ impl Store {
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // The actor is the sole caller/owner of this connection, so this
+        // admission check and the high-water/materialized writes below form
+        // one serialized ownership boundary. A source with no durable
+        // binding is a legitimate first event; once it has a binding, only
+        // its exact active identity may continue to publish.
+        let source_has_binding: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM binding
+             WHERE publisher_id = ?1 AND publisher_generation = ?2)",
+            params![source.id, source.generation],
+            |row| row.get(0),
+        )?;
+        if source_has_binding {
+            let owns_active_identity: bool = transaction.query_row(
+                "SELECT EXISTS(SELECT 1 FROM binding
+                 WHERE state = 'active' AND session_id = ?1
+                   AND op_boot_id = ?2 AND op_pid = ?3 AND op_starttime_ticks = ?4
+                   AND kitty_boot_id = ?5 AND kitty_pid = ?6 AND kitty_starttime_ticks = ?7
+                   AND publisher_id = ?8 AND publisher_generation = ?9)",
+                params![
+                    binding.session_id,
+                    binding.opencode.boot_id,
+                    binding.opencode.pid,
+                    binding.opencode.starttime_ticks,
+                    binding.kitty.boot_id,
+                    binding.kitty.pid,
+                    binding.kitty.starttime_ticks,
+                    source.id,
+                    source.generation,
+                ],
+                |row| row.get(0),
+            )?;
+            if !owns_active_identity {
+                return Ok(EventReduction {
+                    accepted: false,
+                    affected_roots: Vec::new(),
+                });
+            }
+        }
         transaction.execute(
             "INSERT OR IGNORE INTO publisher_source(publisher_id, publisher_generation) VALUES (?1,?2)",
             params![source.id, source.generation],
@@ -1283,7 +1322,7 @@ fn intent_status_name(status: &IntentStatus) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::{DisplayMetadata, Store, StoreError};
-    use crate::domain::PublisherSource;
+    use crate::domain::{BindingId, ProcessIdentity, PublisherSource};
     use crate::ipc::EventPayload;
     use crate::rpc::{IntentStatus, RestoreCandidate, SessionRow};
     use rusqlite::params;
@@ -1815,7 +1854,17 @@ mod tests {
                 "time": {"created": 5}
             }),
         };
-        assert!(store.reduce_event(&source, &ask, 2, 2).unwrap().accepted);
+        let binding = BindingId::new(
+            "ses-root",
+            ProcessIdentity::new("boot", 1, 1),
+            ProcessIdentity::new("boot", 101, 1),
+        );
+        assert!(
+            store
+                .reduce_event(&binding, &source, &ask, 2, 2)
+                .unwrap()
+                .accepted
+        );
         assert_eq!(
             store
                 .test_connection()
@@ -1837,13 +1886,155 @@ mod tests {
                 "reply": "once"
             }),
         };
-        assert!(store.reduce_event(&source, &reply, 3, 3).unwrap().accepted);
+        assert!(
+            store
+                .reduce_event(&binding, &source, &reply, 3, 3)
+                .unwrap()
+                .accepted
+        );
         assert_eq!(
             store
                 .test_connection()
                 .query_row("SELECT COUNT(*) FROM semantic_request", [], |row| row
                     .get::<_, i64>(0))
                 .unwrap(),
+            0
+        );
+    }
+
+    #[test]
+    fn event_admission_allows_first_pending_active_and_new_generation_but_rejects_old_bindings() {
+        fn event() -> EventPayload {
+            EventPayload {
+                name: "session.status".into(),
+                session_id: "ses-root".into(),
+                payload: json!({
+                    "sessionID": "ses-root",
+                    "status": {"type": "busy"}
+                }),
+            }
+        }
+        fn binding(id: i64) -> BindingId {
+            BindingId::new(
+                "ses-root",
+                ProcessIdentity::new("boot", id as u32, id as u64),
+                ProcessIdentity::new("boot", (id + 100) as u32, id as u64),
+            )
+        }
+
+        let source = PublisherSource::new("publisher", "generation");
+        let mut pending = Store::in_memory(0).unwrap();
+        let pending_binding = binding(1);
+        assert!(
+            pending
+                .reduce_event(&pending_binding, &source, &event(), 1, 0)
+                .unwrap()
+                .accepted
+        );
+        assert!(
+            pending
+                .reduce_event(&pending_binding, &source, &event(), 2, 1)
+                .unwrap()
+                .accepted
+        );
+
+        let mut active = Store::in_memory(0).unwrap();
+        active.ensure_session("ses-root", 0).unwrap();
+        add_binding(
+            &active, 1, "ses-root", "active", None, "idle", false, false, 3,
+        );
+        assert!(
+            active
+                .reduce_event(&binding(1), &source, &event(), 2, 0)
+                .unwrap()
+                .accepted
+        );
+
+        for state in ["superseded", "dead"] {
+            let mut rejected = Store::in_memory(0).unwrap();
+            rejected.ensure_session("ses-root", 0).unwrap();
+            add_binding(
+                &rejected, 1, "ses-root", state, None, "idle", false, false, 3,
+            );
+            assert!(
+                !rejected
+                    .reduce_event(&binding(1), &source, &event(), 2, 0)
+                    .unwrap()
+                    .accepted
+            );
+            assert_eq!(
+                rejected
+                    .test_connection()
+                    .query_row(
+                        "SELECT max_accepted_seq FROM publisher_source WHERE publisher_id='publisher' AND publisher_generation='generation'",
+                        [],
+                        |row| row.get::<_, u64>(0),
+                    )
+                    .unwrap(),
+                1
+            );
+        }
+
+        let mut new_generation = Store::in_memory(0).unwrap();
+        new_generation.ensure_session("ses-root", 0).unwrap();
+        add_binding(
+            &new_generation,
+            1,
+            "ses-root",
+            "superseded",
+            None,
+            "idle",
+            false,
+            false,
+            3,
+        );
+        let next_source = PublisherSource::new("publisher", "generation-b");
+        assert!(
+            new_generation
+                .reduce_event(&binding(1), &next_source, &event(), 1, 0)
+                .unwrap()
+                .accepted
+        );
+    }
+
+    #[test]
+    fn event_admission_rolls_back_all_writes_on_database_failure() {
+        let mut store = Store::in_memory(0).unwrap();
+        let binding = BindingId::new(
+            "ses-root",
+            ProcessIdentity::new("boot", 1, 1),
+            ProcessIdentity::new("boot", 101, 1),
+        );
+        let source = PublisherSource::new("publisher", "generation");
+        let event = EventPayload {
+            name: "session.status".into(),
+            session_id: "ses-root".into(),
+            payload: json!({
+                "sessionID": "ses-root",
+                "status": {"type": "busy"}
+            }),
+        };
+        store.fail_next_event_reduction();
+        assert!(store.reduce_event(&binding, &source, &event, 1, 0).is_err());
+        let db = store.test_connection();
+        assert_eq!(
+            db.query_row("SELECT COUNT(*) FROM publisher_source", [], |row| row
+                .get::<_, u64>(0))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            db.query_row("SELECT COUNT(*) FROM event_source", [], |row| row
+                .get::<_, u64>(0))
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            db.query_row("SELECT COUNT(*) FROM materialized_session", [], |row| row
+                .get::<_, u64>(
+                0
+            ))
+            .unwrap(),
             0
         );
     }

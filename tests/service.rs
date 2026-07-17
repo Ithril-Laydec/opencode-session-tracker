@@ -121,6 +121,38 @@ fn binding() -> BindingId {
     )
 }
 
+fn alternate_binding() -> BindingId {
+    BindingId::new(
+        "ses-root",
+        ProcessIdentity::new("550e8400-e29b-41d4-a716-446655440003", 11, 101),
+        ProcessIdentity::new("550e8400-e29b-41d4-a716-446655440003", 21, 201),
+    )
+}
+
+fn publisher_for(
+    binding: &BindingId,
+    source: &PublisherIdentity,
+    sequence: u64,
+) -> PublisherEnvelope {
+    let mut message = publisher(
+        PublisherKind::Event,
+        sequence,
+        self_contained_event("session.status"),
+    );
+    message.publisher = source.clone();
+    message.opencode = ProcessDto {
+        boot_id: binding.opencode.boot_id.clone(),
+        pid: binding.opencode.pid,
+        starttime_ticks: binding.opencode.starttime_ticks,
+    };
+    message.kitty = Some(ProcessDto {
+        boot_id: binding.kitty.boot_id.clone(),
+        pid: binding.kitty.pid,
+        starttime_ticks: binding.kitty.starttime_ticks,
+    });
+    message
+}
+
 fn transact_publisher_blocking(socket_path: &Path, message: PublisherEnvelope) -> ReplyEnvelope {
     let mut stream = UnixStream::connect(socket_path).unwrap();
     stream
@@ -338,6 +370,47 @@ async fn wait_for_daemon_status(socket_path: &Path, request: &str) -> ReplyEnvel
     .expect("daemon status must become available within the bounded poll")
 }
 
+async fn wait_for_fingerprint(path: &Path, predicate: impl Fn(&StateFingerprint) -> bool) {
+    let path = path.to_path_buf();
+    tokio::time::timeout(Duration::from_secs(3), async move {
+        loop {
+            if path.exists() {
+                let fingerprint = materialized_counts(&path);
+                if predicate(&fingerprint) {
+                    return;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("fingerprint predicate must complete within the bounded poll");
+}
+
+async fn wait_for_rejected_count(socket_path: &Path, expected: u64) -> ReplyEnvelope {
+    let socket_path = socket_path.to_path_buf();
+    tokio::time::timeout(Duration::from_secs(3), async move {
+        loop {
+            let request =
+                "{\"v\":1,\"kind\":\"request\",\"request_id\":\"550e8400-e29b-41d4-a716-446655440000\",\"op\":\"status\",\"args\":{}}\n";
+            let path = socket_path.clone();
+            if let Some(reply) = tokio::task::spawn_blocking(move || {
+                try_transact_request_blocking(&path, request)
+            })
+            .await
+            .expect("status transaction task must not panic")
+            {
+                if reply.data["rejected_messages"] == expected {
+                    return reply;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("rejected publisher count must complete within the bounded poll")
+}
+
 fn managed_config(runtime: &TempDir) -> Config {
     Config {
         runtime_dir: runtime.path().join("runtime"),
@@ -356,10 +429,20 @@ fn start_managed_daemon(
     tokio::sync::oneshot::Sender<()>,
     tokio::task::JoinHandle<Result<(), session_reconciler::service::ServiceError>>,
 ) {
+    start_managed_daemon_with_liveness(config, LiveLiveness)
+}
+
+fn start_managed_daemon_with_liveness<L: LivenessSource>(
+    config: Config,
+    liveness: L,
+) -> (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<Result<(), session_reconciler::service::ServiceError>>,
+) {
     let (shutdown, stopped) = tokio::sync::oneshot::channel();
     let daemon = tokio::spawn(run_daemon_until_shutdown_with_liveness(
         config,
-        LiveLiveness,
+        liveness,
         async move {
             let _ = stopped.await;
         },
@@ -492,6 +575,111 @@ async fn service_flushes_the_latest_complete_snapshot_when_all_command_senders_c
     assert_eq!(document["daemon_generation"], "generation-closed-channel");
     assert_eq!(document["generated_at_unix_ms"], 3_000);
     assert_eq!(document["slots"], serde_json::json!({}));
+}
+
+#[tokio::test]
+async fn managed_daemon_drops_late_event_from_superseded_binding_before_reduction() {
+    let runtime = TempDir::new();
+    let config = managed_config(&runtime);
+    let socket_path = config.runtime_dir.join("reconciler.sock");
+    let snapshot_path = config.snapshot_path.clone();
+    let data_path = config.data_path.clone();
+    let (shutdown, daemon) = start_managed_daemon(config);
+    wait_for_socket(&socket_path).await;
+
+    let source_a = PublisherIdentity {
+        id: "550e8400-e29b-41d4-a716-446655440010".into(),
+        generation: "550e8400-e29b-41d4-a716-446655440011".into(),
+        seq: 1,
+    };
+    let source_b = PublisherIdentity {
+        id: "550e8400-e29b-41d4-a716-446655440012".into(),
+        generation: "550e8400-e29b-41d4-a716-446655440013".into(),
+        seq: 1,
+    };
+
+    transact_publisher(&socket_path, publisher_for(&binding(), &source_a, 1)).await;
+    wait_for_fingerprint(&data_path, |state| {
+        state.table_counts[2] == 1
+            && state.max_sequence == 1
+            && state.table_counts[4] == 1
+            && state.restore_eligible == 1
+    })
+    .await;
+
+    transact_publisher(
+        &socket_path,
+        publisher_for(&alternate_binding(), &source_b, 1),
+    )
+    .await;
+    wait_for_fingerprint(&data_path, |state| {
+        state.table_counts[2] == 2
+            && state.max_sequence == 1
+            && state.table_counts[4] == 2
+            && state.restore_eligible == 1
+    })
+    .await;
+
+    let before_late_a = materialized_counts(&data_path);
+    let mut before_snapshot = read_snapshot(&snapshot_path);
+    before_snapshot["generated_at_unix_ms"] = serde_json::Value::Null;
+    transact_publisher(
+        &socket_path,
+        publisher_for(
+            &binding(),
+            &PublisherIdentity {
+                seq: 2,
+                ..source_a.clone()
+            },
+            2,
+        ),
+    )
+    .await;
+    let status = wait_for_rejected_count(&socket_path, 1).await;
+    assert!(status.ok);
+    assert_eq!(materialized_counts(&data_path), before_late_a);
+    let mut after_snapshot = read_snapshot(&snapshot_path);
+    after_snapshot["generated_at_unix_ms"] = serde_json::Value::Null;
+    assert_eq!(after_snapshot, before_snapshot);
+
+    let healthy = wait_for_daemon_status(
+        &socket_path,
+        "{\"v\":1,\"kind\":\"request\",\"request_id\":\"550e8400-e29b-41d4-a716-446655440000\",\"op\":\"status\",\"args\":{}}\n",
+    )
+    .await;
+    assert!(healthy.ok);
+    assert_eq!(healthy.data["collector_failures"], 0);
+    assert_eq!(healthy.data["snapshot_failures"], 0);
+
+    transact_publisher(
+        &socket_path,
+        publisher_for(
+            &alternate_binding(),
+            &PublisherIdentity {
+                seq: 2,
+                ..source_b.clone()
+            },
+            2,
+        ),
+    )
+    .await;
+    wait_for_fingerprint(&data_path, |state| state.max_sequence == 2).await;
+    let final_status = wait_for_daemon_status(
+        &socket_path,
+        "{\"v\":1,\"kind\":\"request\",\"request_id\":\"550e8400-e29b-41d4-a716-446655440000\",\"op\":\"status\",\"args\":{}}\n",
+    )
+    .await;
+    assert!(final_status.ok);
+    let page = wait_for_daemon_status(
+        &socket_path,
+        "{\"v\":1,\"kind\":\"request\",\"request_id\":\"550e8400-e29b-41d4-a716-446655440000\",\"op\":\"list_page\",\"args\":{\"project\":null,\"cursor\":null}}\n",
+    )
+    .await;
+    assert!(page.ok);
+    assert_eq!(read_snapshot(&snapshot_path)["schema_version"], 1);
+
+    let _ = shutdown.send(());
+    daemon.await.unwrap().unwrap();
 }
 
 #[tokio::test]

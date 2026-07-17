@@ -91,6 +91,20 @@ IDs. A rejected envelope cannot advance gate high-water, reserve a sequence,
 reach the actor/store, materialize state, or affect snapshots. The actor retains
 semantic validation as defense in depth for direct command tests.
 
+Event admission is performed inside the actor-owned immediate SQLite
+transaction before publisher-source creation, high-water advancement, or
+semantic reduction. The transaction checks whether the exact publisher
+id/generation and complete process/session identity owns an active binding. A
+source with no prior binding is admitted as a legitimate first event; a source
+with any prior binding but no exact active ownership is rejected as stale
+external input. Because the actor is the sole connection owner, admission and
+reduction are serialized with no check-to-mutation gap. Rejection returns the
+existing nonfatal `StaleSource` publisher outcome and leaves pending state,
+source high-water, event-source/materialized/request rows, binding/location,
+projection, revision, and snapshot material unchanged. A new publisher
+generation has no prior binding and may establish a new pending association;
+current candidate liveness `StaleSource` remains fatal.
+
 The temporary runtime observer and its attestation/source-linkage machinery are
 removed. The compatible OpenCode 1.18 event matrix remains pinned in the
 fixture only as source-shape evidence; it is not a runtime binary claim.

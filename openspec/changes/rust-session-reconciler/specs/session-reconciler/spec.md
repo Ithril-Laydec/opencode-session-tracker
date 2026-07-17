@@ -41,7 +41,7 @@ The reconciler MUST validate OpenCode and Kitty using `(boot_id, pid, proc_start
 
 ### Requirement: Event-Arrival Semantic Reduction and Separate Liveness
 
-The daemon MUST be the sole semantic authority and MUST reduce each accepted raw event on arrival, persist materialized session metadata, parent edge, last status, distinct pending permission-ID and question-ID sets, source high-water sequence, and binding/liveness facts, then atomically update the snapshot. It MUST NOT persist an append-only event log, request or accept complete semantic inventories, use `InventoryDue`, or degrade/reconfirm semantic state by timeout. `session.created`/`updated` upsert metadata and parent without clearing facts; deletion removes/tombstones the node and known descendants. `session.status` accepts only nested `status.type` values `busy`, `retry`, or `idle`; `session.idle` is Idle. `permission.asked` adds `properties.id`; `permission.replied` removes only matching `properties.requestID` when `reply` is `once`, `always`, or `reject`. Internal EventV2 `question.asked` adds `properties.id`; `question.replied`/`question.rejected` remove only matching `properties.requestID`. Unsupported v2 names are rejected. Waiting (either set) > Busy > Idle > Unknown, including across known descendants of a root. The daemon MUST reject malformed, duplicate, and stale local publisher sequences without mutation; its arrival order is authoritative. Child-first, missed, and causally reordered events may remain incomplete. Physical process/window validation remains a separate liveness concern and MUST NOT confirm semantics or request inventory. After restart, persisted facts MUST NOT appear newly live until a new event/source activation; clean goodbye deactivates immediately.
+The daemon MUST be the sole semantic authority and MUST reduce each accepted raw event on arrival, persist materialized session metadata, parent edge, last status, distinct pending permission-ID and question-ID sets, source high-water sequence, and binding/liveness facts, then atomically update the snapshot. It MUST NOT persist an append-only event log, request or accept complete semantic inventories, use `InventoryDue`, or degrade/reconfirm semantic state by timeout. `session.created`/`updated` upsert metadata and parent without clearing facts; deletion removes/tombstones the node and known descendants. `session.status` accepts only nested `status.type` values `busy`, `retry`, or `idle`; `session.idle` is Idle. `permission.asked` adds `properties.id`; `permission.replied` removes only matching `properties.requestID` when `reply` is `once`, `always`, or `reject`. Internal EventV2 `question.asked` adds `properties.id`; `question.replied`/`question.rejected` remove only matching `properties.requestID`. Unsupported v2 names are rejected. Waiting (either set) > Busy > Idle > Unknown, including across known descendants of a root. The daemon MUST reject malformed, duplicate, and stale local publisher sequences without mutation; its arrival order is authoritative. Child-first, missed, and causally reordered events may remain incomplete. Physical process/window validation remains a separate liveness concern and MUST NOT confirm semantics or request inventory. Before event reduction, pending creation, event-source activation, source high-water advancement, or materialized mutation, the daemon MUST admit the exact publisher id/generation and complete process/session identity against authoritative binding ownership. A source with no prior binding MAY materialize its first event and become pending; a source with a superseded, dead, revoked, or otherwise non-owning binding MUST be dropped nonfatally without mutation. The admission check and reduction/high-water transaction MUST be serialized atomically. A current active or pending source and a genuinely new publisher generation MAY continue normally. A collector result reaching a revoked current candidate remains fatal on `StaleSource` as an invariant signal. After restart, persisted facts MUST NOT appear newly live until a new event/source activation; clean goodbye deactivates immediately.
 
 #### Scenario: Resolve one pending request
 - GIVEN a root has two pending permission IDs and one pending question ID
@@ -102,6 +102,24 @@ projection, or semantic state. New publishers MUST never emit it.
 - GIVEN an obsolete legacy `hello` publisher message
 - WHEN the daemon parses it
 - THEN it drops the message without creating any authority or liveness state
+
+#### Scenario: Drop an event from a superseded binding before reduction
+- GIVEN source A activated binding A, source B activated a replacement binding B,
+  and source A sends a later event
+- WHEN the daemon admits that event
+- THEN it drops it nonfatally before pending creation, source high-water,
+  event-source, materialized, request, binding, projection, or snapshot mutation
+
+#### Scenario: Admit a first event and a new publisher generation
+- GIVEN a source has no prior durable binding, or a new publisher generation B
+  replaces generation A
+- WHEN a complete event arrives with the source's current process identity
+- THEN it materializes before liveness and becomes pending for validation
+
+#### Scenario: Preserve fatal current liveness errors
+- GIVEN a current pending candidate reaches `StaleSource` during validation
+- WHEN liveness reconciliation handles it
+- THEN it propagates the actor/store failure as an invariant signal
 
 ### Requirement: Complete Atomic Snapshot
 
