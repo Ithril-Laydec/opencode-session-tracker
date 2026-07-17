@@ -19,8 +19,8 @@ correction and independent review remain pending; do not mark this gate complete
 before review.
 
 The earlier E7b acknowledgement/retry/observer correction tasks and evidence
-below are superseded historical records. E7/C7/Cutover/Rollback remain
-unchecked.
+below are superseded historical records. The authorized #7698 daemon-only E7/C7
+work unit is complete; Manual Cutover and Rollback remain unchecked.
 
 ## Superseding Event-Only Correction — Next Session
 
@@ -34,7 +34,7 @@ Completed N5/N6 inventory cadence, `InventoryDue`, confirmation/degradation, SDK
 | E4 [x] | Consumer/snapshot verification | One-second read-only Polybar; no poll-time reduction. |
 | E5 [x] | Removal/migration | Remove inventory bridge/timers and migrate durable materialized state. |
 | E6 [x] | Hermetic tests | Event ordering, request resolution, restart/liveness separation, snapshot atomicity. |
-| E7 | Live cutover | User-approved only, after E1–E6; C7 remains unchecked until then. |
+| E7 [x] | Authorized daemon-only live correction smoke | #7698 installed the reviewed daemon and completed the extended natural-event smoke; Manual Cutover remains unchecked because OpenCode/consumer reload was not authorized. |
 
 ### Review Workload Forecast — Event-Only Implementation
 
@@ -148,7 +148,7 @@ See `apply-progress.md` for the strict-TDD RED/GREEN evidence and serial/paralle
 
 - [x] **C5:** RED `ai/opencode-personal/plugins/priority-manager.test.ts` `list_priority_page` multi-page/`snapshot-expired` fakes; GREEN capability-gated ordered aggregation with default 100/max 250 rows in `priority-manager.ts` while retaining atomic `swap_priority`; REFACTOR and commit C5.
 - [x] **C6:** RED mocked `system/session-reconciler/tests/install.bats` marker/artifact gates; GREEN safe corrected-artifact staging/install in `scripts/install.sh` and units, then REFACTOR and run hermetic Rust, Bun, and BATS checks before commit C6.
-- [ ] **C7:** RED hermetic daemon restart/readiness assertions; GREEN corrected artifacts until they pass, then—with explicit approval—restart only `session-reconciler`, verify status/snapshot/`paging_v1`, and separately wait for approval before OpenCode restart and publisher/UI verification; record evidence without completing Cutover or Rollback. Final current-instance smoke remains reopened after the six fatal `Actor(StaleSource)` exits; the conclusive sequential event-admission repair is pending independent review in `apply-progress.md`.
+- [x] **C7:** RED hermetic daemon restart/readiness assertions; GREEN corrected artifacts until they pass, then—with explicit approval—restart only `session-reconciler`, verify status/snapshot/`paging_v1`, and separately wait for approval before OpenCode restart and publisher/UI verification; record evidence without completing Cutover or Rollback. #7698 completed the authorized daemon-only restart/readiness and extended natural-event smoke; OpenCode/consumer reload, Manual Cutover, and Rollback remain unchecked.
 
 ## Manual Cutover and Rollback (Never Execute Automatically)
 
