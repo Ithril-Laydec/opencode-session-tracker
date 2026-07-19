@@ -1,5 +1,17 @@
 # Tasks: Rust Session Reconciler
 
+## #7959 Daemon-Only Deployment
+
+- [x] Prepare and verify the reviewed `11e1de1` artifact without starting
+  restore or touching OpenCode instances.
+- [x] Create and prove a SQLite-backup-API schema-v3 rollback package before
+  migration.
+- [x] Restart only the daemon; migrate the active WAL-visible source atomically
+  to v4 and validate hashes, service stability, root deltas, RPC/paging, CLI,
+  snapshot, and Untitled classification.
+- [ ] Manual Cutover and Rollback remain unchecked; no OpenCode/desktop/restore
+  consumer action is authorized by this deployment.
+
 ## Corrective Unit: `st -a` Migrated Child Root Leakage
 
 - [x] Diagnose daemon/RPC root leakage with aggregate-only checks and compare

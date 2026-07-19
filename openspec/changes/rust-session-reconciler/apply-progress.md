@@ -1,5 +1,71 @@
 # Apply Progress: Rust Session Reconciler
 
+## #7959 Daemon-Only Deployment Evidence
+
+**Status:** Deployed reviewed nested commit
+`11e1de11fbfda6f57f4b71167e4c0411d46c1dab` through parent gitlink commit
+`f64a25aff16b8ae344fd3b78a30dbf955a76e0c6`. OpenCode instances remained
+running; only `session-reconciler.service` was restarted. No desktop/restore
+consumer, OpenCode, live RPC mutation, signal, push, or commit occurred after
+the reviewed commits. Manual Cutover and Rollback remain unchecked.
+
+### Prestate and rollback package
+
+- Nested prestate was clean at `11e1de1`; parent pointed at `f64a25a` and
+  unrelated parent changes were preserved.
+- Rollback package: `/tmp/opencode/session-reconciler-7959-20260719/`.
+  It contains trusted prior binary/unit copies, `rollback-manifest.json`, and
+  `session-reconciler.v3.backup.db` created with Python SQLite
+  `Connection.backup` from a read-only WAL-visible source connection.
+- Backup proof: source and backup `PRAGMA integrity_check` = `ok`, both
+  `foreign_key_check` sets empty, schema migration max/count = v3/3, repair
+  marker absent, and `ix_intent_parent` absent. Backup SHA-256 is recorded in
+  the manifest; prior binary SHA-256 was
+  `469db52e23129241b162fdcc667b6862e959f6aef61a74c964aaccf5fc4dd665`.
+- `scripts/install.sh --prepare-only` completed and published only the binary
+  and units plus `daemon-reload`; it did not import, enable, start, or run
+  restore.
+
+### Migration and poststate
+
+- Installed/running binary SHA-256:
+  `452c87f378da92d709c06e927c43731a366221640e4acac6354793364162ba54`.
+  It matches the committed release artifact. Unit hashes match the reviewed
+  unit sources.
+- Daemon is stable: PID `376492`, `NRestarts=0`, active/running over the
+  bounded observation; status revision `115`; generation is recorded only as
+  a SHA-256 in the redacted package evidence.
+- Schema migration is v4/1 row, repair marker present, parent index present,
+  integrity/FK checks clean. Counts remain intent `8636`, publisher `44`,
+  binding `29`, event source `18`, materialized `20`, semantic request `0`;
+  high-water max `1746`, projection revision `115`.
+- Pre→post repair delta: durable roots `3502 → 1249` (`-2253`), durable
+  parented rows `5134 → 7387` (`+2253`). Source comparison changed from
+  `2253` matched children with durable-null parents to `0`; all `7387`
+  matched source children are now parented. Source-confirmed roots remaining:
+  `1247`; source-absent intent roots: `2`; source rows without intent: `714`.
+- Post root surface has `1249` rows over `7` pages and `9` `(Untitled)` labels.
+  All `9` are source-confirmed authoritative roots; source-confirmed child
+  rows in the root surface and source-absent Untitled roots are both `0`.
+  No title/project heuristic was used.
+- `sessions-track --list --all` completed successfully with `1249` rows and
+  `9` Untitled labels, without emitting captured output in evidence. RPC
+  `list_page` returned the same total. Empty-prefix match, priority paging,
+  restore/restore paging, continue-not-found, and jump-not-found paths all
+  responded. `list` correctly returned the configured bounded
+  `response-too-large` error; the paged path is the supported all-root
+  equivalent. Snapshot exists; snapshot failures and IPC reply failures stayed
+  at `0` during observation.
+- `oc-restore.service` is inactive. Interactive `a` remains reviewed-test
+  evidence only and was not automated against the user terminal.
+
+### Rollback status
+
+Rollback was not invoked because migration/startup/validation succeeded. The
+daemon-only recovery boundary remains: stop only the daemon, restore the prior
+binary/unit copies and SQLite v3 backup atomically, daemon-reload, restart only
+the daemon, and verify the recorded v3 fingerprint.
+
 ## Corrective Unit — `st -a` Migrated Child Root Leakage
 
 **Status:** Implementation checks green; independent final gate for verify-report
