@@ -1,6 +1,6 @@
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
 
-const VERSION: i64 = 3;
+const VERSION: i64 = 4;
 
 const V1_DDL: &str = "
 CREATE TABLE schema_migration(version INTEGER PRIMARY KEY, applied_unix_ms INTEGER NOT NULL);
@@ -56,8 +56,84 @@ CREATE TABLE IF NOT EXISTS event_source(publisher_id TEXT NOT NULL, publisher_ge
   FOREIGN KEY(publisher_id,publisher_generation) REFERENCES publisher_source(publisher_id,publisher_generation));
 ";
 
+const V4_DDL: &str =
+    "CREATE INDEX IF NOT EXISTS ix_intent_parent ON intent_session(parent_session_id);";
+
 pub fn migrate(connection: &mut Connection, applied_unix_ms: i64) -> rusqlite::Result<()> {
     migrate_internal(connection, applied_unix_ms, false)
+}
+
+/// Completes the v3→v4 parent repair only after the authoritative source has
+/// been read and validated outside the destination transaction.
+pub fn migrate_v3_to_v4(
+    connection: &mut Connection,
+    applied_unix_ms: i64,
+    parent_snapshot: &[(String, Option<String>)],
+) -> rusqlite::Result<()> {
+    let version = connection.query_row("SELECT MAX(version) FROM schema_migration", [], |row| {
+        row.get::<_, i64>(0)
+    })?;
+    if version == VERSION {
+        return Ok(());
+    }
+    if version != 3 {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    migrate_v3_to_v4_internal(connection, applied_unix_ms, parent_snapshot, false)
+}
+
+#[cfg(test)]
+fn migrate_v3_to_v4_with_failure(
+    connection: &mut Connection,
+    applied_unix_ms: i64,
+    parent_snapshot: &[(String, Option<String>)],
+) -> rusqlite::Result<()> {
+    migrate_v3_to_v4_internal(connection, applied_unix_ms, parent_snapshot, true)
+}
+
+fn migrate_v3_to_v4_internal(
+    connection: &mut Connection,
+    applied_unix_ms: i64,
+    parent_snapshot: &[(String, Option<String>)],
+    fail_after_parent_update: bool,
+) -> rusqlite::Result<()> {
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    transaction.execute_batch(V4_DDL)?;
+    transaction.execute_batch(
+        "CREATE TEMP TABLE parent_repair_source(
+             session_id TEXT PRIMARY KEY,
+             parent_session_id TEXT
+         )",
+    )?;
+    for (session_id, parent_id) in parent_snapshot {
+        transaction.execute(
+            "INSERT INTO parent_repair_source(session_id,parent_session_id) VALUES (?1,?2)",
+            rusqlite::params![session_id, parent_id],
+        )?;
+    }
+    transaction.execute(
+        "UPDATE intent_session
+         SET parent_session_id = (
+             SELECT parent_session_id FROM parent_repair_source
+             WHERE parent_repair_source.session_id = intent_session.session_id
+         )
+         WHERE session_id IN (SELECT session_id FROM parent_repair_source)",
+        [],
+    )?;
+    if fail_after_parent_update {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    transaction.execute_batch("DROP TABLE parent_repair_source")?;
+    transaction.execute(
+        "INSERT INTO import_marker(name,source_path,source_sha256,completed_unix_ms)
+         VALUES ('parent-relationships-v4', '<opencode-session-parent-edges>', NULL, ?1)",
+        [applied_unix_ms],
+    )?;
+    transaction.execute(
+        "INSERT INTO schema_migration(version, applied_unix_ms) VALUES (4, ?1)",
+        [applied_unix_ms],
+    )?;
+    transaction.commit()
 }
 
 #[cfg(test)]
@@ -70,9 +146,7 @@ fn migrate_internal(
     applied_unix_ms: i64,
     fail_before_final_rename: bool,
 ) -> rusqlite::Result<()> {
-    connection.execute_batch(
-        "PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL;",
-    )?;
+    connection.execute_batch("PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000;")?;
     let migration_table = connection
         .query_row(
             "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'schema_migration'",
@@ -81,6 +155,7 @@ fn migrate_internal(
         )
         .optional()?;
     if migration_table.is_none() {
+        connection.execute_batch("PRAGMA journal_mode=WAL;")?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         transaction.execute_batch(V1_DDL)?;
         transaction.execute(
@@ -97,6 +172,11 @@ fn migrate_internal(
             "INSERT INTO schema_migration(version, applied_unix_ms) VALUES (3, ?1)",
             [applied_unix_ms],
         )?;
+        transaction.execute_batch(V4_DDL)?;
+        transaction.execute(
+            "INSERT INTO schema_migration(version, applied_unix_ms) VALUES (4, ?1)",
+            [applied_unix_ms],
+        )?;
         return transaction.commit();
     }
 
@@ -105,6 +185,16 @@ fn migrate_internal(
             row.get::<_, i64>(0)
         })
         .optional()?;
+    if version == Some(3) {
+        let has_intent_rows: bool =
+            connection.query_row("SELECT EXISTS(SELECT 1 FROM intent_session)", [], |row| {
+                row.get(0)
+            })?;
+        if has_intent_rows {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+    }
+    connection.execute_batch("PRAGMA journal_mode=WAL;")?;
     match version {
         Some(1) => {
             let transaction =
@@ -119,6 +209,11 @@ fn migrate_internal(
                 "INSERT INTO schema_migration(version, applied_unix_ms) VALUES (3, ?1)",
                 [applied_unix_ms],
             )?;
+            transaction.execute_batch(V4_DDL)?;
+            transaction.execute(
+                "INSERT INTO schema_migration(version, applied_unix_ms) VALUES (4, ?1)",
+                [applied_unix_ms],
+            )?;
             transaction.commit()
         }
         Some(2) => {
@@ -128,6 +223,21 @@ fn migrate_internal(
             finalize_event_schema(&transaction, fail_before_final_rename)?;
             transaction.execute(
                 "INSERT INTO schema_migration(version, applied_unix_ms) VALUES (3, ?1)",
+                [applied_unix_ms],
+            )?;
+            transaction.execute_batch(V4_DDL)?;
+            transaction.execute(
+                "INSERT INTO schema_migration(version, applied_unix_ms) VALUES (4, ?1)",
+                [applied_unix_ms],
+            )?;
+            transaction.commit()
+        }
+        Some(3) => {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            transaction.execute_batch(V4_DDL)?;
+            transaction.execute(
+                "INSERT INTO schema_migration(version, applied_unix_ms) VALUES (4, ?1)",
                 [applied_unix_ms],
             )?;
             transaction.commit()
@@ -225,8 +335,271 @@ fn finalize_event_schema(
 
 #[cfg(test)]
 mod tests {
-    use super::{migrate, migrate_with_failure, V1_DDL};
+    use super::{
+        migrate, migrate_v3_to_v4, migrate_v3_to_v4_with_failure, migrate_with_failure, V1_DDL,
+        V2_DDL,
+    };
     use rusqlite::{params, Connection};
+
+    use crate::import::read_parent_snapshot;
+
+    fn v3_parent_fixture() -> Connection {
+        let mut db = Connection::open_in_memory().unwrap();
+        db.execute_batch(V1_DDL).unwrap();
+        db.execute(
+            "INSERT INTO schema_migration(version, applied_unix_ms) VALUES (1, 1)",
+            [],
+        )
+        .unwrap();
+        db.execute_batch(V2_DDL).unwrap();
+        db.execute(
+            "INSERT INTO schema_migration(version, applied_unix_ms) VALUES (2, 2)",
+            [],
+        )
+        .unwrap();
+        {
+            let transaction = db.transaction().unwrap();
+            super::finalize_event_schema(&transaction, false).unwrap();
+            transaction.commit().unwrap();
+        }
+        db.execute(
+            "INSERT INTO schema_migration(version, applied_unix_ms) VALUES (3, 3)",
+            [],
+        )
+        .unwrap();
+        db.execute_batch(
+            "INSERT INTO intent_session(session_id,status,priority,profile,cwd,title,project,created_unix_ms,updated_unix_ms)
+             VALUES ('root','closed',7,'gen','/root','Root','/root',1,2),
+                    ('child','open',3,'personal','/child','', '',3,4),
+                    ('orphan','open',2,'personal','/orphan','Orphan','/orphan',5,6);
+             INSERT INTO publisher_source VALUES ('publisher','generation',9);
+             INSERT INTO event_source VALUES ('publisher','generation');
+             INSERT INTO opencode_incarnation VALUES ('boot',1,1,'opencode');
+             INSERT INTO kitty_incarnation VALUES ('boot',2,2,'kitty');
+             INSERT INTO materialized_session(publisher_id,publisher_generation,session_id,parent_session_id,status,pending_permission,pending_question,event_seq)
+             VALUES ('publisher','generation','root',NULL,'idle',0,0,9);
+             INSERT INTO binding(session_id,op_boot_id,op_pid,op_starttime_ticks,kitty_boot_id,kitty_pid,kitty_starttime_ticks,publisher_id,publisher_generation,association_generation,state,restore_eligible,event_seq)
+             VALUES ('root','boot',1,1,'boot',2,2,'publisher','generation',1,'active',1,9);
+             INSERT INTO projection_meta VALUES (1,4,'hash');",
+        )
+        .unwrap();
+        db
+    }
+
+    #[test]
+    fn v3_parent_repair_commits_schema_data_marker_and_version_together() {
+        let mut db = v3_parent_fixture();
+        let snapshot = vec![
+            ("root".to_owned(), None),
+            ("child".to_owned(), Some("root".to_owned())),
+            ("orphan".to_owned(), Some("missing".to_owned())),
+        ];
+
+        migrate_v3_to_v4(&mut db, 10, &snapshot).unwrap();
+
+        assert_eq!(
+            db.query_row("SELECT MAX(version) FROM schema_migration", [], |row| row
+                .get::<_, i64>(
+                0
+            ))
+            .unwrap(),
+            4
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT parent_session_id FROM intent_session WHERE session_id='child'",
+                [],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .unwrap(),
+            Some("root".into())
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT status,priority,profile,title,project FROM intent_session WHERE session_id='root'",
+                [],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?, row.get::<_, String>(4)?)),
+            )
+            .unwrap(),
+            ("closed".into(), 7, "gen".into(), "Root".into(), "/root".into())
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT revision,material_hash FROM projection_meta",
+                [],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            )
+            .unwrap(),
+            (4, "hash".into())
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT COUNT(*) FROM import_marker WHERE name='parent-relationships-v4'",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            1
+        );
+    }
+
+    #[test]
+    fn v3_parent_repair_rolls_back_all_schema_and_data_on_write_failure_then_retries() {
+        let mut db = v3_parent_fixture();
+        let snapshot = vec![("child".to_owned(), Some("root".to_owned()))];
+
+        assert!(migrate_v3_to_v4_with_failure(&mut db, 10, &snapshot).is_err());
+        assert_eq!(
+            db.query_row("SELECT MAX(version) FROM schema_migration", [], |row| row
+                .get::<_, i64>(
+                0
+            ))
+            .unwrap(),
+            3
+        );
+        assert!(!db
+            .prepare("SELECT 1 FROM sqlite_master WHERE type='index' AND name='ix_intent_parent'")
+            .unwrap()
+            .exists([])
+            .unwrap());
+        assert_eq!(
+            db.query_row(
+                "SELECT parent_session_id FROM intent_session WHERE session_id='child'",
+                [],
+                |row| row.get::<_, Option<String>>(0)
+            )
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT COUNT(*) FROM import_marker WHERE name='parent-relationships-v4'",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            0
+        );
+
+        migrate_v3_to_v4(&mut db, 11, &snapshot).unwrap();
+        migrate_v3_to_v4(&mut db, 12, &[]).unwrap();
+        assert_eq!(
+            db.query_row("SELECT MAX(version) FROM schema_migration", [], |row| row
+                .get::<_, i64>(
+                0
+            ))
+            .unwrap(),
+            4
+        );
+    }
+
+    #[test]
+    fn unprepared_v3_with_intent_cannot_be_opened_as_a_ready_v4_database() {
+        let mut db = v3_parent_fixture();
+
+        assert!(migrate(&mut db, 10).is_err());
+        assert_eq!(
+            db.query_row("SELECT MAX(version) FROM schema_migration", [], |row| row
+                .get::<_, i64>(
+                0
+            ))
+            .unwrap(),
+            3
+        );
+        assert!(!db
+            .prepare("SELECT 1 FROM sqlite_master WHERE type='index' AND name='ix_intent_parent'")
+            .unwrap()
+            .exists([])
+            .unwrap());
+    }
+
+    #[test]
+    fn real_v3_file_and_wal_source_complete_parent_repair_without_live_authority() {
+        let suffix = format!("{}-{}", std::process::id(), 1);
+        let destination_path = std::env::temp_dir().join(format!("reconciler-v3-{suffix}.db"));
+        let source_path = std::env::temp_dir().join(format!("opencode-wal-{suffix}.db"));
+        let in_memory = v3_parent_fixture();
+        in_memory
+            .execute("VACUUM INTO ?1", [&destination_path.to_string_lossy()])
+            .unwrap();
+        drop(in_memory);
+
+        let source = Connection::open(&source_path).unwrap();
+        source
+            .execute_batch(
+                "PRAGMA journal_mode=WAL;
+                 PRAGMA wal_autocheckpoint=0;
+                 CREATE TABLE migration(id TEXT PRIMARY KEY, time_completed INTEGER NOT NULL);
+                 INSERT INTO migration VALUES ('20260510033149_session_usage',1);
+                 CREATE TABLE session(id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT NOT NULL,
+                   title TEXT NOT NULL, cost REAL NOT NULL, time_created INTEGER NOT NULL,
+                   time_updated INTEGER NOT NULL);
+                 INSERT INTO session VALUES ('root',NULL,'/root','',0,1,2),
+                   ('child','root','/child','Child',0,3,4),
+                   ('orphan','missing','/orphan','',0,5,6);",
+            )
+            .unwrap();
+        let snapshot = read_parent_snapshot(&source_path).unwrap();
+        assert!(source_path
+            .with_file_name(format!(
+                "{}-wal",
+                source_path.file_name().unwrap().to_string_lossy()
+            ))
+            .exists());
+
+        let mut destination = Connection::open(&destination_path).unwrap();
+        migrate_v3_to_v4(&mut destination, 10, &snapshot).unwrap();
+        assert_eq!(
+            destination
+                .query_row("SELECT MAX(version) FROM schema_migration", [], |row| row
+                    .get::<_, i64>(
+                    0
+                ))
+                .unwrap(),
+            4
+        );
+        assert_eq!(
+            destination
+                .query_row(
+                    "SELECT parent_session_id FROM intent_session WHERE session_id='child'",
+                    [],
+                    |row| row.get::<_, Option<String>>(0)
+                )
+                .unwrap(),
+            Some("root".into())
+        );
+        assert_eq!(
+            destination
+                .query_row(
+                    "SELECT parent_session_id FROM intent_session WHERE session_id='orphan'",
+                    [],
+                    |row| row.get::<_, Option<String>>(0),
+                )
+                .unwrap(),
+            Some("missing".into())
+        );
+        assert_eq!(
+            destination
+                .query_row("SELECT COUNT(*) FROM binding", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        drop(destination);
+        drop(source);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(destination_path.with_file_name(format!(
+                "{}{}",
+                destination_path.file_name().unwrap().to_string_lossy(),
+                suffix
+            )));
+            let _ = std::fs::remove_file(source_path.with_file_name(format!(
+                "{}{}",
+                source_path.file_name().unwrap().to_string_lossy(),
+                suffix
+            )));
+        }
+    }
 
     #[test]
     fn migration_creates_the_final_contract_once_with_required_constraints_and_indexes() {
@@ -239,7 +612,7 @@ mod tests {
             db.query_row("SELECT COUNT(*) FROM schema_migration", [], |row| row
                 .get::<_, i64>(0))
                 .unwrap(),
-            3
+            4
         );
         for column in [
             "parent_session_id",
@@ -284,6 +657,11 @@ mod tests {
                 "missing {expected}"
             );
         }
+        assert!(db
+            .prepare("SELECT 1 FROM sqlite_master WHERE type='index' AND name='ix_intent_parent'")
+            .unwrap()
+            .exists([])
+            .unwrap());
     }
 
     #[test]
@@ -305,7 +683,7 @@ mod tests {
                 .unwrap()
                 .collect::<Result<Vec<_>, _>>()
                 .unwrap(),
-            vec![1, 2, 3]
+            vec![1, 2, 3, 4]
         );
         assert_eq!(
             db.prepare(
@@ -357,7 +735,7 @@ mod tests {
                 0
             ))
             .unwrap(),
-            3
+            4
         );
         assert_eq!(
             db.query_row(
@@ -400,7 +778,7 @@ mod tests {
                 0
             ))
             .unwrap(),
-            3
+            4
         );
         for (table, expected) in [
             ("materialized_session", true),
@@ -551,7 +929,7 @@ mod tests {
                 0
             ))
             .unwrap(),
-            3
+            4
         );
     }
 
@@ -793,7 +1171,7 @@ mod tests {
                 0
             ))
             .unwrap(),
-            3
+            4
         );
         assert_eq!(
             db.query_row(

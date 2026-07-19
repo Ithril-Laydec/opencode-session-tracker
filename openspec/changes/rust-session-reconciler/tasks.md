@@ -1,5 +1,54 @@
 # Tasks: Rust Session Reconciler
 
+## Corrective Unit: `st -a` Migrated Child Root Leakage
+
+- [x] Diagnose daemon/RPC root leakage with aggregate-only checks and compare
+  reconciler parent metadata against persisted OpenCode parent edges.
+- [x] Add RED/GREEN coverage for legitimate untitled roots, empty and titled
+  children, orphaned-parent children, and exact root-list classification.
+- [x] Add schema-v4 parent-edge index and transactional, idempotent source repair
+  without changing existing intent or live authority.
+- [x] Read and validate the authoritative source before v3→v4 DDL, then commit
+  DDL, exact parent updates, marker, and version 4 in one transaction.
+- [x] Block actor restore/readiness for unprepared v3 databases when source is
+  missing, unreadable, locked, incompatible, or conversion-failing; make v4
+  startup source-independent.
+- [x] Use the durable parent predicate across list, page, priority, continue,
+  restore, and jump root surfaces.
+- [x] Run realistic v3-file/WAL-source, rollback, retry, and root-predicate
+  regressions; keep explicit import fail-closed on source failure.
+- [x] Implement the explicitly authorized #7815 final coverage/provenance
+  correction for verify-report #7809; Manual Cutover and Rollback remain
+  unchecked.
+- [ ] Independent final gate for verify-report #7809; Manual Cutover and
+  Rollback remain unchecked.
+
+### Corrective diagnosis
+
+Read-only aggregate diagnosis found schema-v3 reconciler state with 8,632 intent
+rows: 3,498 null-parent rows and 5,134 durable non-null parent rows. The
+persisted OpenCode source contained 9,214 sessions, including 7,387 children;
+5,134 matched exact durable edges and 2,253 matched children had a missing
+durable parent edge. The daemon paged root surface returned 3,499 rows, 2,263
+with empty titles, and no parent field in the DTO. The source/intent comparison
+proves a mixed population: legitimate roots plus migrated children whose v3
+parent metadata was never repaired. No titles, paths, IDs, prompts, or session
+content were emitted.
+
+Verification report #7069's later redacted rerun independently observed the same
+failure class (2,253 source-confirmed durable-null children) and identified the
+three blockers corrected by this unit: premature v4 commit, materialized-only
+root predicates, and missing realistic v3/WAL/startup coverage.
+
+### Corrective TDD evidence
+
+| Behavior | RED | GREEN | Refactor |
+|---|---|---|---|
+| Exact source parent repair preserves intent | ✅ Added failing migration/import test first | ✅ Source edges repair atomically and marker is written only on success | ✅ Temporary source table keeps one transaction and avoids per-row partial writes |
+| Failure, retry, and idempotency | ✅ Added unreadable/incompatible source test first | ✅ Failure leaves no marker; retry succeeds; completed marker is a no-op | ✅ Full source is read before destination writes |
+| `st -a` root-only classification | ✅ Added store regression for untitled root and titled/untitled orphaned children | ✅ Only `parent_session_id IS NULL` root remains | ✅ Existing list/paged SQL continues to use the same durable predicate |
+| Real v3 + WAL source/startup | ✅ Real-file/WAL and unprepared-v3/source-failure tests added first | ✅ Source-aware migration succeeds; unprepared v3 remains v3 and cannot restore actor | ✅ v4 restart is source-independent and root predicates ignore materialized parent |
+
 ## Active E7b Architecture Decision #7347 — Lossy One-Way Publisher
 
 - [x] Replace publisher acknowledgement/retry/observer flow with at most one
@@ -13,10 +62,25 @@
 - [ ] Independent final artifact gate for #7396/#7621; separately authorized
   install/restart/live smoke remains out of scope.
 
-Implementation checks already completed (not an independent gate): full Bun and
-Rust suites, typecheck, formatting, clippy, and diff checks pass. The artifact
-correction and independent review remain pending; do not mark this gate complete
-before review.
+Implementation checks already completed (not an independent gate): the full
+Bun suite reported 148 tests passed; Rust all-target tests completed with 59
+library tests plus all integration targets; typecheck, contract tests, package
+dry-run, formatting, clippy, and diff checks completed successfully. The
+artifact correction and independent review remain pending; do not mark this
+gate complete before review.
+
+Revision 2 adds literal production startup coverage for missing, locked,
+directory-open, incompatible, and conversion-failing sources with exact v3
+fingerprints and whole-migration retry; a source-independent completed-v4
+daemon restart/listing check; exact root/page/legacy parity fixtures; separate
+`-a` and `--all` CLI behavior tests plus interactive `a`; and bounded paging
+timing assertions. Manual Cutover and Rollback remain unchecked.
+
+Revision 3 (#7959) adds exact materialized/semantic-request row tuple
+fingerprints to every populated-v3 failure assertion and an explicit
+`child-0002 -> missing-parent` fixture proof. Final verify-report #7809
+revision 3 is awaiting a fresh independent gate; do not mark the final gate
+complete.
 
 The earlier E7b acknowledgement/retry/observer correction tasks and evidence
 below are superseded historical records. The authorized #7698 daemon-only E7/C7

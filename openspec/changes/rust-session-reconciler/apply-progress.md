@@ -1,5 +1,113 @@
 # Apply Progress: Rust Session Reconciler
 
+## Corrective Unit — `st -a` Migrated Child Root Leakage
+
+**Status:** Implementation checks green; independent final gate for verify-report
+#7809 remains pending. No OpenCode instance, daemon, live database, RPC
+mutation, installer, restart, signal, or commit was used. Manual Cutover and
+Rollback remain unchecked; unrelated historical E7 artifact gates retain their
+prior status.
+
+### Root cause and diagnosis
+
+The daemon list query already intended to use `intent_session.parent_session_id
+IS NULL`, but schema-v3 migration/backfill left 2,253 persisted OpenCode child
+rows with a null durable parent edge. They were therefore classified as roots;
+2,263 null-parent rows had empty title/project and rendered as `(Untitled)`.
+Read-only aggregate checks found 8,632 intent rows, 3,498 null-parent rows,
+5,134 exact durable child edges, and a source population of 9,214 sessions
+(7,387 children). The source comparison proves the rows are mixed: legitimate
+roots and migrated children, not a title/project orphan population.
+
+### Transaction and root-predicate correction
+
+- Existing v3 repair now reads and validates the complete persisted OpenCode
+  parent snapshot before destination migration begins. `Store::open` refuses an
+  unprepared v3 database with intent rows; service/main select the source-aware
+  open path, so missing/unreadable/incompatible source prevents actor restore
+  and readiness. The source-aware path performs index, exact updates, marker,
+  and version-4 insertion in one `BEGIN IMMEDIATE` transaction.
+- Existing v4 startup does not read the source. Fresh empty databases retain
+  direct final-schema creation. Import backfill remains source-authoritative
+  and transactional.
+- `list`, `match_prefix`, `list_priority`, paged variants, `continue_for_cwd`,
+  `restore_candidates`, and `jump_candidate` use durable
+  `intent_session.parent_session_id IS NULL`; materialized parent edges remain
+  semantic-only. The root regression explicitly makes a durable child appear
+  root-like in materialized state and verifies it remains hidden.
+- Real v3-file + WAL-source coverage proves uncheckpointed source edges are
+  visible through the read-only adapter, while service startup coverage proves
+  missing/incompatible source leaves schema/data/version v3 and blocks
+  readiness; recovery performs the full migration and v4 restart is source-free.
+
+### TDD evidence
+
+| Task | RED | GREEN | Refactor |
+|---|---|---|---|
+| Schema-v4 parent repair | ✅ New exact-edge test failed before the repair API existed | ✅ `parent_repair*` focused tests pass | ✅ Versioned index and marker are transactional/idempotent |
+| Source failure/retry | ✅ New incompatible-source test failed before repair API existed | ✅ No marker/partial write on failure; retry succeeds | ✅ Full source page collection precedes one destination transaction |
+| Root listing regression | ✅ New `st_all_sessions_hides_migrated_children_but_keeps_untitled_roots` test added first | ✅ Store root query returns only null-parent roots | ✅ Existing list/paged/priority/restore/jump predicates remain metadata-based |
+| Real v3 + WAL source | ✅ Real-file/WAL fixture added before implementation completion | ✅ Uncheckpointed parent edges repair and preserve intent/binding/projection data | ✅ Read-only adapter uses bounded busy timeout and no source writes |
+| Startup fail-closed | ✅ Unprepared-v3 and source-failure cases added | ✅ v3 remains v3 and actor path is blocked until source-aware migration succeeds | ✅ v4 idempotent startup avoids source reopening |
+
+### #7815 strict-TDD coverage/provenance matrix
+
+| Scenario | RED | GREEN | TRIANGULATE | SAFETY NET |
+|---|---|---|---|---|
+| Locked populated-v3 source startup | ✅ Added production `run_daemon_until_shutdown_with_liveness` fixture before final implementation checks | ✅ Real source lock fails within the bounded adapter policy; v3 remains unchanged; recovery retries to v4 | ✅ `cargo test --locked --test service v3_startup_fails_closed_without_source_then_retries_the_whole_migration` | ✅ Full Rust all-target suite and clippy |
+| Unreadable/conversion-failing source startup | ✅ `v3_startup_fails_closed_without_source_then_retries_the_whole_migration` added directory-open and invalid-UTF-8/blob decoder cases first | ✅ Missing, locked, directory-open, incompatible schema, and conversion failure each preserve the exact v3 fingerprint; valid replacement retries to v4 | ✅ Same production service test plus `OpenCodeSqlitePageReader` decoder/WAL tests | ✅ Full Rust all-target suite |
+| Completed v4 without source | ✅ Source-independent restart path added before final validation | ✅ Actual v4 daemon reaches socket readiness, answers status/list RPC, preserves repaired intent/root classification, and source file is absent | ✅ `v3_startup_fails_closed_without_source_then_retries_the_whole_migration` | ✅ Full Rust/service suite |
+| Paged durable-root parity | ✅ `paged_root_surfaces_hide_migrated_children_with_durable_counts_and_cursors` expanded before implementation validation | ✅ Exact fixture ID sets/order/counts cover untitled roots, titled/untitled/orphan children, materialized disagreement, cursor immutability, legacy/page list/match/priority, restore, continue, and jump | ✅ Same paging test plus store root predicate regression | ✅ Rust paging all-target suite |
+| CLI literal flags and interactive toggle | ✅ Separate literal `-a`, `--all`, and lowercase interactive `a` tests through `runCli` + paged RPC seam | ✅ Both flags request `list_page(project:null)` and render the same Untitled/root set; `a` reloads current→all | ✅ `bun test bin/lib/cli.test.ts` — 17 passed | ✅ Full Bun/typecheck/contracts/package checks |
+
+### Automatic rerun revision 2: timing evidence
+
+- The prior `every_page_operation_keeps_an_8612_row_snapshot_across_its_own_mutation`
+  fixture seeded 8,612 rows across five collections while the shared socket test
+  mutex serialized it; it took 55.11s alone and caused the neighboring Unix-socket
+  test to wait past the 60s harness warning. The named Unix-socket test itself was
+  observed at 10.48s before the fixture reduction.
+- The rerun keeps five operations, snapshot mutation, cursor continuation, and
+  bounded-reply assertions, but uses 1,000-row multi-page fixtures and the exact
+  per-operation request counts (4 or 5, accounting for full-page cursor tails).
+  The bounded snapshot test completed in 12.20s and the Unix-socket test in
+  3.25s; both have `<30s` assertions. This removes the accidental
+  oversized-fixture/serialized-mutex timing risk rather than raising a timeout.
+
+### #7959 automatic rerun revision 3 — exact evidence correction
+
+| Proof | Exact test/command | Outcome |
+|---|---|---|
+| Populated-v3 failure fingerprint and retry | `cargo test --locked --test service v3_startup_fails_closed_without_source_then_retries_the_whole_migration -- --exact` | Missing, locked, directory-open, incompatible, and invalid UTF-8/blob conversion failures preserve typed row/schema fingerprints; valid source retries to v4; focused test passes |
+| Absent-parent root exclusion and parity | `cargo test --locked --test paging paged_root_surfaces_hide_migrated_children_with_durable_counts_and_cursors -- --exact` | `child-0002` has durable parent `missing-parent` with no matching intent row and is absent from every exact legacy/paged root set; focused test passes |
+| Paging timing safety net | `cargo test --locked --test paging every_page_operation_keeps_a_bounded_snapshot_across_its_own_mutation -- --exact` plus `unix_socket_pages_all_collections_with_stable_rows_and_bounded_replies` | Five operations retain snapshot mutation/cursor coverage; bounded snapshot 12.20s and Unix-socket 3.25s, each with `<30s` bound |
+| Literal CLI behavior | `bun test bin/lib/cli.test.ts` | Separate `-a`, `--all`, and interactive `a` tests pass in the focused CLI suite |
+
+Revision 3 closes only the authorized #7959 evidence gaps. Final verify-report
+#7809 revision 3 remains blocked on a fresh independent gate; no independent
+PASS is preclaimed. Manual Cutover and Rollback remain unchecked.
+
+No independent final PASS is claimed here; this table records implementation
+evidence for the authorized correction only.
+
+### Files and current checks
+
+- `src/migration.rs`: schema version 4 and indexed durable parent metadata.
+- `src/import.rs`: exact OpenCode parent-edge repair and rollback/idempotency tests.
+- `src/service.rs`, `src/main.rs`: source-first v3 migration before actor/import
+  readiness; explicit import remains fail-closed.
+- `src/store.rs`: `st -a` root-list regression.
+- Active session-reconciler specs/design/tasks were updated; Manual Cutover and
+  Rollback remain unchecked.
+
+Focused Rust RED/GREEN and migration/root suites pass after the implementation.
+The implementation validation rerun completed: Rust all-target tests (59
+library, 1 main, and all integration targets) passed; Bun reported 148 tests
+passed; Bun `--todo` also reported 148, with no `skip`/`only` matches; Cargo's
+ignored-test run selected 0 tests; typecheck, contract tests, package dry-run,
+formatting, clippy, and diff checks completed successfully. This is
+implementation evidence only; the independent final gate remains pending.
+
 ## E7b Architecture Decision #7347 — True Fire-and-Forget
 
 **Status:** Code implementation checks pass, but independent gate #7396 was

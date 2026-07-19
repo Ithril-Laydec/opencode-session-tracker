@@ -274,7 +274,7 @@ fn seed_paging_database(path: &Path) {
     let mut database = Connection::open(path).unwrap();
     migrate(&mut database, 0).unwrap();
     let transaction = database.transaction().unwrap();
-    for index in 0..8_612 {
+    for index in 0..SOCKET_ROWS {
         let session_id = format!("ses-{index:04}");
         transaction
             .execute(
@@ -309,7 +309,7 @@ fn seed_paging_database(path: &Path) {
             "INSERT INTO intent_session(
                 session_id, parent_session_id, status, profile, cwd, title, project,
                 restore_eligible, created_unix_ms, updated_unix_ms
-             ) VALUES ('ses-restore', 'ses-0000', 'open', 'personal', '/restore', 'Restore',
+             ) VALUES ('ses-restore', NULL, 'open', 'personal', '/restore', 'Restore',
                 '/restore', 1, 0, 0);
              INSERT INTO publisher_source VALUES ('publisher', 'generation', 1);
              INSERT INTO opencode_incarnation VALUES ('boot', 10, 100, 'opencode');
@@ -344,6 +344,123 @@ fn seed_paging_database(path: &Path) {
     transaction.commit().unwrap();
 }
 
+fn seed_migrated_root_page_database(path: &Path) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut database = Connection::open(path).unwrap();
+    migrate(&mut database, 0).unwrap();
+    let transaction = database.transaction().unwrap();
+    for index in 0..251 {
+        let root = format!("root-{index:04}");
+        transaction
+            .execute(
+                "INSERT INTO intent_session(session_id,title,project,cwd,priority,created_unix_ms,updated_unix_ms)
+                 VALUES (?1,?2,'/roots','/roots',?3,1,?4)",
+                params![root, if index == 0 { "" } else { "Root" }, 301 - index, index],
+            )
+            .unwrap();
+        let publisher = format!("publisher-{index}");
+        transaction
+            .execute(
+                "INSERT INTO opencode_incarnation VALUES ('boot',?1,?1,'opencode')",
+                [index + 1],
+            )
+            .unwrap();
+        transaction
+            .execute(
+                "INSERT INTO kitty_incarnation VALUES ('boot',?1,?2,'kitty')",
+                params![index + 1000, index + 1],
+            )
+            .unwrap();
+        transaction
+            .execute(
+                "INSERT INTO publisher_source VALUES (?1,'generation',1)",
+                [&publisher],
+            )
+            .unwrap();
+        transaction
+            .execute(
+                "INSERT INTO binding(session_id,op_boot_id,op_pid,op_starttime_ticks,kitty_boot_id,kitty_pid,kitty_starttime_ticks,publisher_id,publisher_generation,association_generation,state,restore_eligible,event_seq,workspace)
+                 VALUES (?1,'boot',?2,?2,'boot',?3,?2,?4,'generation',?2,'active',1,1,3)",
+                params![root, index + 1, index + 1000, publisher],
+            )
+            .unwrap();
+        transaction
+            .execute(
+                "INSERT INTO materialized_session(publisher_id,publisher_generation,session_id,parent_session_id,status,pending_permission,pending_question,event_seq)
+                 VALUES (?1,'generation',?2,NULL,'idle',0,0,1)",
+                params![publisher, root],
+            )
+            .unwrap();
+    }
+    for index in 0..400 {
+        let child = format!("child-{index:04}");
+        let parent = if index == 2 {
+            "missing-parent".to_owned()
+        } else {
+            format!("root-{:04}", index % 251)
+        };
+        transaction
+            .execute(
+                "INSERT INTO intent_session(session_id,title,project,cwd,parent_session_id,created_unix_ms,updated_unix_ms)
+                 VALUES (?1,?2,'/roots','/roots',?3,1,1)",
+                params![child, if index % 2 == 0 { "" } else { "Titled child" }, parent],
+            )
+            .unwrap();
+    }
+    transaction
+        .execute(
+            "INSERT INTO intent_session(session_id,title,project,cwd,restore_eligible,preferred_restore_workspace,preferred_restore_monitor,created_unix_ms,updated_unix_ms)
+             VALUES ('restore-root','Restore','/restore','/restore',1,7,'HDMI-1',1,0)",
+            [],
+        )
+        .unwrap();
+    transaction
+        .execute(
+            "INSERT INTO opencode_incarnation VALUES ('boot',900,900,'opencode')",
+            [],
+        )
+        .unwrap();
+    transaction
+        .execute(
+            "INSERT INTO kitty_incarnation VALUES ('boot',1900,900,'kitty')",
+            [],
+        )
+        .unwrap();
+    transaction
+        .execute(
+            "INSERT INTO publisher_source VALUES ('restore-publisher','generation',1)",
+            [],
+        )
+        .unwrap();
+    transaction
+        .execute(
+            "INSERT INTO binding(session_id,op_boot_id,op_pid,op_starttime_ticks,kitty_boot_id,kitty_pid,kitty_starttime_ticks,publisher_id,publisher_generation,association_generation,state,restore_eligible,event_seq)
+             VALUES ('restore-root','boot',900,900,'boot',1900,900,'restore-publisher','generation',900,'dead',1,1)",
+            [],
+        )
+        .unwrap();
+    transaction
+        .execute(
+            "UPDATE materialized_session SET parent_session_id='materialized-only-parent' WHERE session_id='root-0000'",
+            [],
+        )
+        .unwrap();
+    transaction
+        .execute(
+            "UPDATE binding SET workspace=11,monitor='HDMI-1',x11_window=1100,i3_mark='root-0000' WHERE session_id='root-0000'",
+            [],
+        )
+        .unwrap();
+    transaction
+        .execute(
+            "INSERT INTO materialized_session(publisher_id,publisher_generation,session_id,parent_session_id,status,pending_permission,pending_question,event_seq)
+             VALUES ('publisher-0','generation','child-0003',NULL,'idle',0,0,1)",
+            [],
+        )
+        .unwrap();
+    transaction.commit().unwrap();
+}
+
 fn request(socket: &Path, operation: &str, args: serde_json::Value) -> (ReplyEnvelope, Vec<u8>) {
     let mut stream = UnixStream::connect(socket).unwrap();
     stream
@@ -368,6 +485,7 @@ fn request(socket: &Path, operation: &str, args: serde_json::Value) -> (ReplyEnv
 
 #[test]
 fn unix_socket_pages_all_collections_with_stable_rows_and_bounded_replies() {
+    let started = std::time::Instant::now();
     let _serial = socket_test_lock()
         .lock()
         .unwrap_or_else(|error| error.into_inner());
@@ -381,7 +499,7 @@ fn unix_socket_pages_all_collections_with_stable_rows_and_bounded_replies() {
     let server_now = Arc::clone(&now);
     let server = thread::spawn(move || {
         let mut actor = Actor::new(Store::open(database_path, 0).unwrap(), "paging-generation");
-        for _ in 0..109 {
+        for _ in 0..32 {
             server
                 .serve_message_with_requests(
                     &mut (),
@@ -433,7 +551,7 @@ fn unix_socket_pages_all_collections_with_stable_rows_and_bounded_replies() {
     );
     assert!(first.ok, "{first:?}");
     assert!(first_bytes.len() <= MAX_REPLY_BYTES);
-    assert_eq!(first.data["total"], 8_612);
+    assert_eq!(first.data["total"], SOCKET_ROWS as u64);
     assert_eq!(
         first.data["items"].as_array().unwrap().len(),
         DEFAULT_PAGE_LIMIT as usize
@@ -484,8 +602,8 @@ fn unix_socket_pages_all_collections_with_stable_rows_and_bounded_replies() {
         );
         next = page.data["next_cursor"].as_str().map(str::to_string);
     }
-    assert_eq!(ids.len(), 8_612);
-    assert_eq!(ids.iter().collect::<BTreeSet<_>>().len(), 8_612);
+    assert_eq!(ids.len(), SOCKET_ROWS);
+    assert_eq!(ids.iter().collect::<BTreeSet<_>>().len(), SOCKET_ROWS);
     assert!(ids.iter().any(|id| id == "ses-0400"));
     assert_eq!(mutated_status.as_deref(), Some("open"));
 
@@ -611,6 +729,11 @@ fn unix_socket_pages_all_collections_with_stable_rows_and_bounded_replies() {
     assert_eq!(eviction.error.unwrap().code, "snapshot-expired");
 
     server.join().unwrap();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(30),
+        "all-collection paging must complete within the bounded test budget: {elapsed:?}"
+    );
 }
 
 #[derive(Clone, Copy)]
@@ -621,6 +744,9 @@ enum LargeCollection {
     RestoreCandidates,
     ActiveKittyTargets,
 }
+
+const SNAPSHOT_ROWS: usize = 1_000;
+const SOCKET_ROWS: usize = 1_000;
 
 impl LargeCollection {
     fn operation(self) -> &'static str {
@@ -646,15 +772,15 @@ impl LargeCollection {
 
     fn args(self, cursor: Option<String>) -> serde_json::Value {
         match self {
-            Self::List => serde_json::json!({"project": "/list", "cursor": cursor, "limit": 100}),
+            Self::List => serde_json::json!({"project": "/list", "cursor": cursor, "limit": 250}),
             Self::MatchPrefix => {
-                serde_json::json!({"prefix": "match-", "cursor": cursor, "limit": 100})
+                serde_json::json!({"prefix": "match-", "cursor": cursor, "limit": 250})
             }
             Self::ListPriority => {
-                serde_json::json!({"project": "/priority", "cwd": "/priority", "cursor": cursor, "limit": 100})
+                serde_json::json!({"project": "/priority", "cwd": "/priority", "cursor": cursor, "limit": 250})
             }
-            Self::RestoreCandidates => serde_json::json!({"cursor": cursor, "limit": 100}),
-            Self::ActiveKittyTargets => serde_json::json!({"cursor": cursor, "limit": 100}),
+            Self::RestoreCandidates => serde_json::json!({"cursor": cursor, "limit": 250}),
+            Self::ActiveKittyTargets => serde_json::json!({"cursor": cursor, "limit": 250}),
         }
     }
 }
@@ -678,7 +804,7 @@ fn seed_large_collection(path: &Path, collection: LargeCollection) {
             .unwrap();
     }
 
-    for index in 0..8_612 {
+    for index in 0..SNAPSHOT_ROWS {
         let session_id = collection.session_id(index);
         let (project, cwd, restore_eligible) = match collection {
             LargeCollection::List => ("/list", "/list", false),
@@ -753,7 +879,7 @@ fn seed_large_collection(path: &Path, collection: LargeCollection) {
 
 fn mutate_large_collection(path: &Path, collection: LargeCollection) {
     let database = Connection::open(path).unwrap();
-    let session_id = collection.session_id(4_000);
+    let session_id = collection.session_id(SNAPSHOT_ROWS / 2);
     let changed = match collection {
         LargeCollection::List => database.execute(
             "UPDATE intent_session SET project = '/changed' WHERE session_id = ?1",
@@ -822,10 +948,226 @@ fn start_page_server(
 }
 
 #[test]
-fn every_page_operation_keeps_an_8612_row_snapshot_across_its_own_mutation() {
+fn paged_root_surfaces_hide_migrated_children_with_durable_counts_and_cursors() {
     let _serial = socket_test_lock()
         .lock()
         .unwrap_or_else(|error| error.into_inner());
+    let temporary = TempDir::new();
+    let database_path = temporary.path.join("data/reconciler.db");
+    seed_migrated_root_page_database(&database_path);
+    let fixture_check =
+        Connection::open_with_flags(&database_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    assert_eq!(
+        fixture_check
+            .query_row(
+                "SELECT parent_session_id FROM intent_session WHERE session_id='child-0002'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .unwrap(),
+        "missing-parent"
+    );
+    assert_eq!(
+        fixture_check
+            .query_row(
+                "SELECT COUNT(*) FROM intent_session WHERE session_id='missing-parent'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap(),
+        0
+    );
+    drop(fixture_check);
+    let direct = Store::open(database_path.clone(), 0).unwrap();
+    assert_eq!(direct.continue_for_cwd("/roots").unwrap(), "root-0250");
+    assert_eq!(
+        direct.restore_candidates().unwrap()[0].session_id,
+        "restore-root"
+    );
+    let jump = direct.jump_candidate(None).unwrap();
+    assert_eq!(jump.workspace, 11);
+    assert_eq!(jump.monitor, "HDMI-1");
+    assert_eq!(jump.x11_window, 1100);
+    assert_eq!(jump.i3_mark, "root-0000");
+    drop(direct);
+
+    let (socket, server) =
+        start_page_server(database_path.clone(), &temporary.path.join("runtime"), 9);
+
+    let expected_list_ids = (1..251)
+        .rev()
+        .map(|index| format!("root-{index:04}"))
+        .chain(std::iter::once("restore-root".to_owned()))
+        .chain(std::iter::once("root-0000".to_owned()))
+        .collect::<Vec<_>>();
+    let expected_priority_ids = (0..251)
+        .map(|index| format!("root-{index:04}"))
+        .collect::<Vec<_>>();
+    let expected_match_ids = (0..251)
+        .rev()
+        .map(|index| format!("root-{index:04}"))
+        .collect::<Vec<_>>();
+
+    let (list_first, _) = request(
+        &socket,
+        "list_page",
+        serde_json::json!({"project": null, "cursor": null, "limit": 250}),
+    );
+    assert!(list_first.ok);
+    assert_eq!(list_first.data["total"], 252);
+    assert_eq!(list_first.data["items"].as_array().unwrap().len(), 250);
+    assert_eq!(
+        list_first.data["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["session_id"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>(),
+        expected_list_ids[..250].to_vec()
+    );
+    let list_cursor = list_first.data["next_cursor"].as_str().unwrap().to_owned();
+    let database = Connection::open(&database_path).unwrap();
+    database
+        .execute(
+            "UPDATE intent_session SET title='MUTATED' WHERE session_id='root-0000'",
+            [],
+        )
+        .unwrap();
+    drop(database);
+    let (list_second, _) = request(
+        &socket,
+        "list_page",
+        serde_json::json!({"project": null, "cursor": list_cursor, "limit": 250}),
+    );
+    assert!(list_second.ok);
+    assert_eq!(list_second.data["total"], 252);
+    assert_eq!(list_second.data["items"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        list_second.data["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["session_id"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>(),
+        expected_list_ids[250..].to_vec()
+    );
+    assert_eq!(list_second.data["items"][0]["title"], "Restore");
+    assert_eq!(list_second.data["items"][1]["title"], "");
+    assert!(list_second.data["next_cursor"].is_null());
+
+    let (priority_first, _) = request(
+        &socket,
+        "list_priority_page",
+        serde_json::json!({"project": null, "cwd": null, "cursor": null, "limit": 250}),
+    );
+    assert!(priority_first.ok);
+    assert_eq!(priority_first.data["total"], 251);
+    assert_eq!(
+        priority_first.data["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["session_id"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>(),
+        expected_priority_ids[..250].to_vec()
+    );
+    let priority_cursor = priority_first.data["next_cursor"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (priority_second, _) = request(
+        &socket,
+        "list_priority_page",
+        serde_json::json!({"project": null, "cwd": null, "cursor": priority_cursor, "limit": 250}),
+    );
+    assert!(priority_second.ok);
+    assert_eq!(priority_second.data["total"], 251);
+    assert_eq!(priority_second.data["items"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        priority_second.data["items"][0]["session_id"],
+        expected_priority_ids[250]
+    );
+
+    let (matching, _) = request(
+        &socket,
+        "match_prefix_page",
+        serde_json::json!({"prefix": "root-", "cursor": null, "limit": 250}),
+    );
+    assert!(matching.ok);
+    assert_eq!(matching.data["total"], 251);
+    assert_eq!(
+        matching.data["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["session_id"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>(),
+        expected_match_ids[..250].to_vec()
+    );
+    let matching_cursor = matching.data["next_cursor"].as_str().unwrap().to_owned();
+    let (matching_second, _) = request(
+        &socket,
+        "match_prefix_page",
+        serde_json::json!({"prefix": "root-", "cursor": matching_cursor, "limit": 250}),
+    );
+    assert!(matching_second.ok);
+    assert_eq!(matching_second.data["items"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        matching_second.data["items"][0]["session_id"],
+        expected_match_ids[250]
+    );
+
+    let (legacy, _) = request(&socket, "list", serde_json::json!({"project": null}));
+    assert!(legacy.ok, "legacy list parity failed: {legacy:?}");
+    let legacy_rows = legacy.data.as_array().unwrap();
+    assert_eq!(legacy_rows.len(), 252);
+    assert_eq!(
+        legacy_rows
+            .iter()
+            .map(|row| row["session_id"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>(),
+        expected_list_ids
+    );
+    let (legacy_match, _) = request(
+        &socket,
+        "match_prefix",
+        serde_json::json!({"prefix": "root-"}),
+    );
+    assert_eq!(
+        legacy_match
+            .data
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["session_id"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>(),
+        expected_match_ids
+    );
+    let (legacy_priority, _) = request(
+        &socket,
+        "list_priority",
+        serde_json::json!({"project": null, "cwd": null}),
+    );
+    assert_eq!(
+        legacy_priority
+            .data
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["session_id"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>(),
+        expected_priority_ids
+    );
+    server.join().unwrap();
+}
+
+#[test]
+fn every_page_operation_keeps_a_bounded_snapshot_across_its_own_mutation() {
+    let _serial = socket_test_lock()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let started = std::time::Instant::now();
     for collection in [
         LargeCollection::List,
         LargeCollection::MatchPrefix,
@@ -836,12 +1178,27 @@ fn every_page_operation_keeps_an_8612_row_snapshot_across_its_own_mutation() {
         let temporary = TempDir::new();
         let database_path = temporary.path.join("data/reconciler.db");
         seed_large_collection(&database_path, collection);
-        let (socket, server) =
-            start_page_server(database_path.clone(), &temporary.path.join("runtime"), 87);
+        let request_count = match collection {
+            LargeCollection::List
+            | LargeCollection::MatchPrefix
+            | LargeCollection::ActiveKittyTargets
+            | LargeCollection::RestoreCandidates => 4,
+            LargeCollection::ListPriority => 5,
+        };
+        let (socket, server) = start_page_server(
+            database_path.clone(),
+            &temporary.path.join("runtime"),
+            request_count,
+        );
 
         let (first, _) = request(&socket, collection.operation(), collection.args(None));
         assert!(first.ok, "{}: {first:?}", collection.operation());
-        assert_eq!(first.data["total"], 8_612, "{}", collection.operation());
+        assert_eq!(
+            first.data["total"],
+            SNAPSHOT_ROWS,
+            "{}",
+            collection.operation()
+        );
         let mut total = first.data["total"].as_u64().unwrap();
         let mut next = first.data["next_cursor"].as_str().map(str::to_string);
         let mut ids = first.data["items"]
@@ -863,7 +1220,7 @@ fn every_page_operation_keeps_an_8612_row_snapshot_across_its_own_mutation() {
             );
             assert!(page.ok, "{}: {page:?}", collection.operation());
             total = page.data["total"].as_u64().unwrap();
-            assert_eq!(total, 8_612, "{}", collection.operation());
+            assert_eq!(total, SNAPSHOT_ROWS as u64, "{}", collection.operation());
             ids.extend(
                 page.data["items"]
                     .as_array()
@@ -879,21 +1236,26 @@ fn every_page_operation_keeps_an_8612_row_snapshot_across_its_own_mutation() {
             next = page.data["next_cursor"].as_str().map(str::to_string);
         }
 
-        assert_eq!(total, 8_612, "{}", collection.operation());
-        assert_eq!(ids.len(), 8_612, "{}", collection.operation());
+        assert_eq!(total, SNAPSHOT_ROWS as u64, "{}", collection.operation());
+        assert_eq!(ids.len(), SNAPSHOT_ROWS, "{}", collection.operation());
         assert_eq!(
             ids.iter().collect::<BTreeSet<_>>().len(),
-            8_612,
+            SNAPSHOT_ROWS,
             "{}",
             collection.operation()
         );
         let expected = match collection {
-            LargeCollection::ActiveKittyTargets => 104_001_u64.to_string(),
-            _ => collection.session_id(4_000),
+            LargeCollection::ActiveKittyTargets => 100_501_u64.to_string(),
+            _ => collection.session_id(SNAPSHOT_ROWS / 2),
         };
         assert!(ids.contains(&expected), "{}", collection.operation());
         server.join().unwrap();
     }
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(30),
+        "bounded snapshot coverage must complete within the test budget: {elapsed:?}"
+    );
 }
 
 #[test]

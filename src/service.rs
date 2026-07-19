@@ -23,6 +23,7 @@ use crate::{
         CollectorOutcome, CommandRunner, LivenessCollector,
     },
     config::{fresh_generation, Config},
+    import::read_parent_snapshot,
     ipc::{IpcConfig, IpcServer},
     rpc::{ReplyEnvelope, RpcRequest},
     snapshot::write_atomic,
@@ -429,12 +430,29 @@ where
     }
     let clock = SystemClock::new();
     let metrics = RuntimeMetrics::default();
-    let actor = Actor::restore_with_metrics(
-        Store::open(&config.data_path, clock.now().unix_ms).map_err(ServiceError::Store)?,
-        fresh_generation(),
-        metrics.clone(),
-    )
-    .map_err(ServiceError::Actor)?;
+    let opencode_path = std::env::var_os("SESSION_RECONCILER_OPENCODE_DATA_PATH")
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            config
+                .data_path
+                .parent()
+                .map(|parent| parent.join("opencode.db"))
+        });
+    let store = if Store::requires_parent_repair(&config.data_path).map_err(ServiceError::Store)? {
+        let opencode_path = opencode_path.ok_or_else(|| {
+            ServiceError::Import(crate::import::ImportError::OpenCode(
+                crate::import::OpenCodeSourceError::MissingDataHome,
+            ))
+        })?;
+        let parent_snapshot = read_parent_snapshot(&opencode_path)
+            .map_err(|error| ServiceError::Import(crate::import::ImportError::OpenCode(error)))?;
+        Store::open_with_parent_snapshot(&config.data_path, clock.now().unix_ms, &parent_snapshot)
+            .map_err(ServiceError::Store)?
+    } else {
+        Store::open(&config.data_path, clock.now().unix_ms).map_err(ServiceError::Store)?
+    };
+    let actor = Actor::restore_with_metrics(store, fresh_generation(), metrics.clone())
+        .map_err(ServiceError::Actor)?;
     let (sender, receiver) = command_channel();
     let ipc = IpcServer::bind(IpcConfig::for_runtime(&config.runtime_dir))
         .map_err(ServiceError::Listener)?;
@@ -583,6 +601,7 @@ pub enum ServiceError {
     Actor(ActorError),
     Projection(ActorError),
     Store(StoreError),
+    Import(crate::import::ImportError),
     Listener(std::io::Error),
     Bridge(std::io::Error),
     Signal(std::io::Error),

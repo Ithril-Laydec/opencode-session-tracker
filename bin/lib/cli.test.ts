@@ -79,6 +79,101 @@ function row(overrides: Partial<RpcSessionRow> = {}): RpcSessionRow {
 }
 
 describe("sessions-track daemon list", () => {
+  test("st -a hides migrated children while preserving legitimate Untitled roots", async () => {
+    const calls: Array<{ operation: string; args: Record<string, unknown> }> = []
+    const rootRows = [
+      row({ session_id: "ses_root_untitled", title: "", project: "/root" }),
+      row({ session_id: "ses_root_titled", title: "Root title", project: "/other" }),
+    ]
+    const rpc: ReconcilerRpcClient = {
+      request: async <T>(operation: string, args: Record<string, unknown>) => {
+        calls.push({ operation, args })
+        if (operation === "status") return {
+          capabilities: {
+            paging_v1: {
+              operations: ["list_page", "match_prefix_page", "list_priority_page", "restore_candidates_page", "active_kitty_targets_page"],
+              default_limit: 100,
+              max_limit: 250,
+              max_reply_bytes: 65_536,
+            },
+          },
+        } as T
+        if (operation === "list_page") {
+          expect(args.project).toBeNull() // Rust root fixture excludes durable children before this seam.
+          return { items: rootRows, next_cursor: null, total: rootRows.length } as T
+        }
+        throw new Error(`unexpected operation: ${operation}`)
+      },
+    }
+    const stdout: string[] = []
+
+    const code = await runCli(["--list", "-a"], {
+      rpc,
+      cwd: () => "/current",
+      stdout: (line) => stdout.push(line),
+      stderr: () => {},
+    })
+
+    expect(code).toBe(0)
+    expect(calls).toEqual([
+      { operation: "status", args: {} },
+      { operation: "list_page", args: { project: null, cursor: null, limit: 250 } },
+    ])
+    const output = stripAnsi(stdout.join(""))
+    expect(output).toContain("(untitled)")
+    expect(output).toContain("Root title")
+    expect(output).not.toContain("migrated-child")
+  })
+
+  test("literal --all renders the same legitimate Untitled root set through the paged RPC path", async () => {
+    const calls: Array<{ operation: string; args: Record<string, unknown> }> = []
+    const rpc: ReconcilerRpcClient = {
+      request: async <T>(operation: string, args: Record<string, unknown>) => {
+        calls.push({ operation, args })
+        if (operation === "status") return {
+          capabilities: {
+            paging_v1: {
+              operations: ["list_page", "match_prefix_page", "list_priority_page", "restore_candidates_page", "active_kitty_targets_page"],
+              default_limit: 100,
+              max_limit: 250,
+              max_reply_bytes: 65_536,
+            },
+          },
+        } as T
+        if (operation === "list_page") {
+          expect(args.project).toBeNull()
+          return {
+            items: [
+              row({ session_id: "ses_root_untitled", title: "", project: "/root" }),
+              row({ session_id: "ses_root_titled", title: "Root title", project: "/other" }),
+            ],
+            next_cursor: null,
+            total: 2,
+          } as T
+        }
+        throw new Error(`unexpected operation: ${operation}`)
+      },
+    }
+    const stdout: string[] = []
+
+    const code = await runCli(["--list", "--all"], {
+      rpc,
+      cwd: () => "/current",
+      stdout: (line) => stdout.push(line),
+      stderr: () => {},
+    })
+
+    expect(code).toBe(0)
+    expect(calls).toEqual([
+      { operation: "status", args: {} },
+      { operation: "list_page", args: { project: null, cursor: null, limit: 250 } },
+    ])
+    const output = stripAnsi(stdout.join(""))
+    expect(output).toContain("(untitled)")
+    expect(output).toContain("Root title")
+    expect(output).not.toContain("migrated-child")
+  })
+
   test("uses an exact paging capability to render paged rows without losing the compatible cost output", async () => {
     const calls: Array<{ operation: string; args: Record<string, unknown> }> = []
     const rpc: ReconcilerRpcClient = {
@@ -326,6 +421,63 @@ async function* inputChunks(...chunks: string[]): AsyncGenerator<string> {
 }
 
 describe("sessions-track interactive daemon flow", () => {
+  test("interactive a hides migrated children while preserving Untitled roots", async () => {
+    const calls: Array<{ operation: string; args: Record<string, unknown> }> = []
+    const capability = {
+      capabilities: {
+        paging_v1: {
+          operations: ["list_page", "match_prefix_page", "list_priority_page", "restore_candidates_page", "active_kitty_targets_page"],
+          default_limit: 100,
+          max_limit: 250,
+          max_reply_bytes: 65_536,
+        },
+      },
+    }
+    const currentRoot = row({ session_id: "ses_current_root", title: "Current root", project: "/current" })
+    const allRoots = [
+      row({ session_id: "ses_root_untitled", title: "", project: "/root" }),
+      row({ session_id: "ses_root_titled", title: "All root", project: "/other" }),
+    ]
+    const rpc: ReconcilerRpcClient = {
+      request: async <T>(operation: string, args: Record<string, unknown>) => {
+        calls.push({ operation, args })
+        if (operation === "status") return capability as T
+        if (operation === "list_page") {
+          const items = args.project === null ? allRoots : [currentRoot]
+          return { items, next_cursor: null, total: items.length } as T
+        }
+        throw new Error(`unexpected operation: ${operation}`)
+      },
+    }
+    const stdout: string[] = []
+
+    const code = await runCli([], {
+      rpc,
+      cwd: () => "/current",
+      stdout: (line) => stdout.push(line),
+      stderr: () => {},
+      interactive: {
+        input: inputChunks("a", "q"),
+        rows: 24,
+        enter: () => {},
+        exit: () => {},
+      },
+    })
+
+    expect(code).toBe(0)
+    expect(calls).toEqual([
+      { operation: "status", args: {} },
+      { operation: "list_page", args: { project: "/current", cursor: null, limit: 250 } },
+      { operation: "status", args: {} },
+      { operation: "list_page", args: { project: null, cursor: null, limit: 250 } },
+    ])
+    const output = stripAnsi(stdout.join(""))
+    expect(output).toContain("All sessions")
+    expect(output).toContain("(untitled)")
+    expect(output).toContain("All root")
+    expect(output).not.toContain("migrated-child")
+  })
+
   test("uses paged list data for the TUI without changing its visible cost/header contract", async () => {
     const calls: string[] = []
     const rpc: ReconcilerRpcClient = {

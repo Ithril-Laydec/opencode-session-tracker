@@ -3,6 +3,7 @@ use std::{
     fs::File,
     io::Read,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 use rusqlite::{
@@ -14,6 +15,8 @@ use crate::store::{Store, StoreError};
 
 pub const LEGACY_IMPORT_MARKER: &str = "legacy-session-tracker-v1";
 pub const CUTOVER_BACKFILL_MARKER: &str = "cutover-backfill-v2";
+#[cfg(test)]
+pub const PARENT_REPAIR_MARKER: &str = "parent-relationships-v4";
 pub const OPENCODE_SESSION_USAGE_MIGRATION: &str = "20260510033149_session_usage";
 pub const OPENCODE_PAGE_SIZE: usize = 500;
 pub const CUTOVER_RETRY_DELAYS_MS: [u64; 3] = [100, 250, 500];
@@ -147,10 +150,34 @@ impl OpenCodeSqlitePageReader {
         // Deliberately omit immutable=1: OpenCode writes WAL, which normal
         // read-only connections must see.
         let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        connection.busy_timeout(Duration::from_millis(250))?;
         connection.execute_batch("BEGIN")?;
         validate_opencode_source(&connection)?;
         Ok(Self { connection })
     }
+}
+
+/// Reads the authoritative parent graph before any reconciler v3→v4 write.
+/// The ordinary read-only connection intentionally sees the source WAL.
+pub fn read_parent_snapshot(
+    path: &Path,
+) -> Result<Vec<(String, Option<String>)>, OpenCodeSourceError> {
+    let mut reader = OpenCodeSqlitePageReader::open(path)?;
+    let mut cursor = None;
+    let mut snapshot = Vec::new();
+    loop {
+        let page = reader.read_page(cursor.as_ref())?;
+        snapshot.extend(
+            page.sessions
+                .into_iter()
+                .map(|session| (session.id, session.parent_id)),
+        );
+        let Some(next_cursor) = page.next_cursor else {
+            break;
+        };
+        cursor = Some(next_cursor);
+    }
+    Ok(snapshot)
 }
 
 impl OpenCodePageReader for OpenCodeSqlitePageReader {
@@ -609,6 +636,80 @@ pub fn import_cutover_backfill_from_paths<S: BackoffSleeper>(
     import_cutover_backfill_with_retry(store, legacy_path, &mut source, sleeper, now_unix_ms)
 }
 
+/// Repairs the durable root/child edge from the authoritative OpenCode session
+/// rows. The source is read completely before the reconciler transaction starts,
+/// so a source failure cannot leave a partially repaired graph.
+#[cfg(test)]
+pub fn repair_parent_relationships<R: OpenCodePageReader>(
+    store: &mut Store,
+    reader: &mut R,
+    now_unix_ms: i64,
+) -> Result<ImportOutcome, ImportError> {
+    if store.import_marker_exists(PARENT_REPAIR_MARKER)? {
+        return Ok(ImportOutcome::AlreadyImported);
+    }
+
+    let mut cursor = None;
+    let mut source_sessions = BTreeMap::new();
+    loop {
+        let page = reader.read_page(cursor.as_ref())?;
+        for session in page.sessions {
+            source_sessions.insert(session.id.clone(), session.parent_id);
+        }
+        let Some(next_cursor) = page.next_cursor else {
+            break;
+        };
+        cursor = Some(next_cursor);
+    }
+
+    let transaction = store
+        .connection_mut()
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(StoreError::from)?;
+    transaction.execute_batch(
+        "CREATE TEMP TABLE parent_repair_source(
+             session_id TEXT PRIMARY KEY,
+             parent_session_id TEXT
+         )",
+    )?;
+    for (session_id, parent_id) in source_sessions {
+        transaction.execute(
+            "INSERT INTO parent_repair_source(session_id,parent_session_id) VALUES (?1,?2)",
+            rusqlite::params![session_id, parent_id],
+        )?;
+    }
+    transaction.execute(
+        "UPDATE intent_session
+         SET parent_session_id = (
+             SELECT parent_session_id FROM parent_repair_source
+             WHERE parent_repair_source.session_id = intent_session.session_id
+         )
+         WHERE session_id IN (SELECT session_id FROM parent_repair_source)",
+        [],
+    )?;
+    transaction.execute_batch("DROP TABLE parent_repair_source")?;
+    transaction.execute(
+        "INSERT INTO import_marker(name,source_path,source_sha256,completed_unix_ms)
+         VALUES (?1, '<opencode-session-parent-edges>', NULL, ?2)",
+        rusqlite::params![PARENT_REPAIR_MARKER, now_unix_ms],
+    )?;
+    transaction.commit().map_err(StoreError::from)?;
+    Ok(ImportOutcome::Imported)
+}
+
+#[cfg(test)]
+pub fn repair_parent_relationships_from_path(
+    store: &mut Store,
+    opencode_path: &Path,
+    now_unix_ms: i64,
+) -> Result<ImportOutcome, ImportError> {
+    if store.import_marker_exists(PARENT_REPAIR_MARKER)? {
+        return Ok(ImportOutcome::AlreadyImported);
+    }
+    let mut reader = OpenCodeSqlitePageReader::open(opencode_path)?;
+    repair_parent_relationships(store, &mut reader, now_unix_ms)
+}
+
 pub fn import_cutover_backfill_with_retry<S, B>(
     store: &mut Store,
     legacy_path: &Path,
@@ -918,16 +1019,17 @@ mod tests {
         path::{Path, PathBuf},
     };
 
-    use rusqlite::{params, Connection};
+    use rusqlite::{params, Connection, OptionalExtension};
 
     use crate::{
         import::{
             decode_opencode_session, import_cutover_backfill, import_cutover_backfill_from_paths,
             import_cutover_backfill_with_retry, import_legacy_intent, opencode_database_path,
-            BackoffSleeper, CutoverOpenCodeSource, ImportError, ImportOutcome,
-            OpenCodeFieldViolation, OpenCodePageCursor, OpenCodePageReader,
+            repair_parent_relationships, BackoffSleeper, CutoverOpenCodeSource, ImportError,
+            ImportOutcome, OpenCodeFieldViolation, OpenCodePageCursor, OpenCodePageReader,
             OpenCodeSchemaViolation, OpenCodeSession, OpenCodeSessionPage, OpenCodeSourceError,
             OpenCodeSqlitePageReader, CUTOVER_BACKFILL_MARKER, LEGACY_IMPORT_MARKER,
+            PARENT_REPAIR_MARKER,
         },
         store::Store,
     };
@@ -1179,6 +1281,145 @@ mod tests {
         )
         .unwrap();
         db
+    }
+
+    #[test]
+    fn parent_snapshot_reads_uncheckpointed_wal_edges_through_read_only_source() {
+        let path = opencode_path("parent-wal");
+        let db = create_opencode_source(&path);
+        db.execute_batch(
+            "INSERT INTO session(id,parent_id,directory,title,cost,time_created,time_updated)
+             VALUES ('root',NULL,'/root','',0,1,2),
+                    ('child','root','/child','Child',0,3,4),
+                    ('orphan','missing','/orphan','',0,5,6);",
+        )
+        .unwrap();
+        assert!(path
+            .with_file_name(format!(
+                "{}-wal",
+                path.file_name().unwrap().to_string_lossy()
+            ))
+            .exists());
+
+        let snapshot = super::read_parent_snapshot(&path).unwrap();
+
+        assert_eq!(
+            snapshot,
+            vec![
+                ("root".into(), None),
+                ("child".into(), Some("root".into())),
+                ("orphan".into(), Some("missing".into())),
+            ]
+        );
+        drop(db);
+        remove_opencode_fixture(&path);
+    }
+
+    #[test]
+    fn parent_repair_restores_exact_source_edges_without_changing_intent() {
+        let mut store = Store::in_memory(0).unwrap();
+        store
+            .test_connection()
+            .execute_batch(
+                "INSERT INTO intent_session(session_id,status,priority,profile,cwd,title,project,created_unix_ms,updated_unix_ms)
+                 VALUES ('root','closed',7,'gen','/cwd','Root','/project',1,2),
+                        ('child','open',3,'personal','/child','', '',3,4);",
+            )
+            .unwrap();
+        let mut reader = FakeOpenCodePageReader {
+            pages: vec![OpenCodeSessionPage {
+                sessions: vec![
+                    cutover_source_session("root", 10),
+                    OpenCodeSession {
+                        parent_id: Some("root".into()),
+                        title: String::new(),
+                        directory: Some("/child".into()),
+                        ..cutover_source_session("child", 11)
+                    },
+                ],
+                next_cursor: None,
+            }],
+            requested_after: Vec::new(),
+        };
+
+        repair_parent_relationships(&mut store, &mut reader, 20).unwrap();
+
+        let connection = store.test_connection();
+        assert_eq!(
+            connection
+                .query_row(
+                    "SELECT parent_session_id FROM intent_session WHERE session_id='child'",
+                    [],
+                    |row| row.get::<_, Option<String>>(0),
+                )
+                .unwrap(),
+            Some("root".into())
+        );
+        assert_eq!(
+            connection
+                .query_row(
+                    "SELECT status,priority,profile,cwd,title,project FROM intent_session WHERE session_id='root'",
+                    [],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, String>(2)?, row.get::<_, Option<String>>(3)?, row.get::<_, String>(4)?, row.get::<_, String>(5)?)),
+                )
+                .unwrap(),
+            ("closed".into(), 7, "gen".into(), Some("/cwd".into()), "Root".into(), "/project".into())
+        );
+        assert!(connection
+            .query_row(
+                "SELECT 1 FROM import_marker WHERE name=?1",
+                [PARENT_REPAIR_MARKER],
+                |_| Ok(()),
+            )
+            .optional()
+            .unwrap()
+            .is_some());
+    }
+
+    #[test]
+    fn parent_repair_failure_is_atomic_and_retry_is_idempotent() {
+        let mut store = Store::in_memory(0).unwrap();
+        store.ensure_session("child", 1).unwrap();
+        let mut failing = TestOpenCodePageReader {
+            responses: VecDeque::from([Err(OpenCodeSourceError::IncompatibleSchema {
+                table: "session",
+                column: Some("parent_id"),
+                violation: OpenCodeSchemaViolation::MissingColumn,
+            })]),
+        };
+        assert!(repair_parent_relationships(&mut store, &mut failing, 2).is_err());
+        assert_eq!(
+            store
+                .test_connection()
+                .query_row(
+                    "SELECT COUNT(*) FROM import_marker WHERE name=?1",
+                    [PARENT_REPAIR_MARKER],
+                    |row| row.get::<_, i64>(0)
+                )
+                .unwrap(),
+            0
+        );
+
+        let mut retry = FakeOpenCodePageReader {
+            pages: vec![OpenCodeSessionPage {
+                sessions: vec![cutover_source_session("child", 10)],
+                next_cursor: None,
+            }],
+            requested_after: Vec::new(),
+        };
+        repair_parent_relationships(&mut store, &mut retry, 3).unwrap();
+        repair_parent_relationships(&mut store, &mut retry, 4).unwrap();
+        assert_eq!(
+            store
+                .test_connection()
+                .query_row(
+                    "SELECT COUNT(*) FROM import_marker WHERE name=?1",
+                    [PARENT_REPAIR_MARKER],
+                    |row| row.get::<_, i64>(0)
+                )
+                .unwrap(),
+            1
+        );
     }
 
     fn sqlite_busy_error() -> OpenCodeSourceError {

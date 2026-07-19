@@ -1,11 +1,11 @@
 use std::{collections::HashMap, path::Path};
 
-use rusqlite::{params, Connection, OptionalExtension, Row, TransactionBehavior};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Row, TransactionBehavior};
 
 use crate::{
     domain::{BindingId, BindingState, Color, Location, PublisherSource},
     ipc::EventPayload,
-    migration::migrate,
+    migration::{migrate, migrate_v3_to_v4},
     paging::PagingError,
     rpc::{
         ActiveKittyTarget, EffectiveState, IntentStatus, JumpCandidate, PrepareLaunchData,
@@ -69,21 +69,60 @@ impl Store {
     pub fn open(path: impl AsRef<Path>, now_unix_ms: i64) -> StoreResult<Self> {
         let mut connection = Connection::open(path)?;
         migrate(&mut connection, now_unix_ms)?;
-        Ok(Self {
-            connection,
-            projection_trace: Vec::new(),
-            fail_next_event: false,
-        })
+        Ok(Self::from_connection(connection))
+    }
+
+    pub fn requires_parent_repair(path: impl AsRef<Path>) -> StoreResult<bool> {
+        let connection = match Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
+            Ok(connection) => connection,
+            Err(rusqlite::Error::SqliteFailure(error, _))
+                if error.code == rusqlite::ErrorCode::CannotOpen =>
+            {
+                return Ok(false)
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let version = connection
+            .query_row("SELECT MAX(version) FROM schema_migration", [], |row| {
+                row.get::<_, Option<i64>>(0)
+            })
+            .optional()?
+            .flatten();
+        if version != Some(3) {
+            return Ok(false);
+        }
+        Ok(
+            connection.query_row("SELECT EXISTS(SELECT 1 FROM intent_session)", [], |row| {
+                row.get(0)
+            })?,
+        )
+    }
+
+    pub fn open_with_parent_snapshot(
+        path: impl AsRef<Path>,
+        now_unix_ms: i64,
+        parent_snapshot: &[(String, Option<String>)],
+    ) -> StoreResult<Self> {
+        let mut connection = Connection::open(path)?;
+        connection.execute_batch(
+            "PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL;",
+        )?;
+        migrate_v3_to_v4(&mut connection, now_unix_ms, parent_snapshot)?;
+        Ok(Self::from_connection(connection))
     }
 
     pub fn in_memory(now_unix_ms: i64) -> StoreResult<Self> {
         let mut connection = Connection::open_in_memory()?;
         migrate(&mut connection, now_unix_ms)?;
-        Ok(Self {
+        Ok(Self::from_connection(connection))
+    }
+
+    fn from_connection(connection: Connection) -> Self {
+        Self {
             connection,
             projection_trace: Vec::new(),
             fail_next_event: false,
-        })
+        }
     }
 
     pub fn ensure_session(&mut self, session_id: &str, now_unix_ms: i64) -> StoreResult<()> {
@@ -791,9 +830,10 @@ impl Store {
              FROM intent_session AS intent
              JOIN binding ON binding.session_id = intent.session_id
              WHERE binding.state = 'dead'
-               AND binding.restore_eligible = 1
-               AND intent.restore_eligible = 1
-               AND intent.status IN ('open', 'reopen')
+                AND binding.restore_eligible = 1
+                AND intent.restore_eligible = 1
+                AND intent.parent_session_id IS NULL
+                AND intent.status IN ('open', 'reopen')
                AND binding.binding_id = (
                    SELECT MAX(candidate.binding_id) FROM binding AS candidate
                    WHERE candidate.session_id = intent.session_id AND candidate.state = 'dead'
@@ -847,7 +887,7 @@ impl Store {
                  AND semantic.session_id = intent.session_id
                   AND semantic.event_seq = binding.event_seq
              WHERE intent.status IN ('open', 'reopen')
-               AND semantic.parent_session_id IS NULL
+                AND intent.parent_session_id IS NULL
                AND (?1 IS NULL OR intent.project = ?1)
                AND (?2 IS NULL OR intent.cwd = ?2)
              ORDER BY intent.priority DESC, intent.session_id ASC",
@@ -1063,9 +1103,10 @@ impl Store {
     pub fn continue_for_cwd(&self, cwd: &str) -> StoreResult<String> {
         self.connection
             .query_row(
-                "SELECT session_id FROM intent_session
-                 WHERE cwd = ?1 AND status IN ('open', 'reopen')
-                 ORDER BY updated_unix_ms DESC, session_id ASC LIMIT 1",
+                "SELECT intent.session_id FROM intent_session AS intent
+                 WHERE intent.cwd = ?1 AND intent.status IN ('open', 'reopen')
+                  AND intent.parent_session_id IS NULL
+                  ORDER BY intent.updated_unix_ms DESC, intent.session_id ASC LIMIT 1",
                 [cwd],
                 |row| row.get(0),
             )
@@ -1083,7 +1124,7 @@ impl Store {
                    AND semantic.publisher_generation = binding.publisher_generation
                    AND semantic.session_id = intent.session_id
                     AND semantic.event_seq = binding.event_seq
-                 WHERE semantic.parent_session_id IS NULL
+                  WHERE intent.parent_session_id IS NULL
                    AND binding.workspace IS NOT NULL AND binding.monitor IS NOT NULL
                    AND binding.x11_window IS NOT NULL AND binding.i3_mark IS NOT NULL
                    AND (?1 IS NULL OR binding.i3_mark != ?1)
@@ -1580,6 +1621,25 @@ mod tests {
     }
 
     #[test]
+    fn st_all_sessions_hides_migrated_children_but_keeps_untitled_roots() {
+        let store = Store::in_memory(0).unwrap();
+        store
+            .test_connection()
+            .execute_batch(
+                "INSERT INTO intent_session(session_id,title,project,parent_session_id,created_unix_ms,updated_unix_ms)
+                 VALUES ('root-untitled','','/root',NULL,1,3),
+                        ('child-untitled','','/root','root-untitled',1,2),
+                        ('child-titled','Child','/root','missing-parent',1,1);",
+            )
+            .unwrap();
+
+        let rows = store.list(None).unwrap();
+
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].session_id, "root-untitled");
+    }
+
+    #[test]
     fn list_priority_returns_validated_live_root_projection_in_priority_order() {
         let mut store = Store::in_memory(10).unwrap();
         for (session_id, status, priority, project, cwd, title, cost) in [
@@ -1615,6 +1675,13 @@ mod tests {
                 params![status, priority, project, cwd, title, cost, session_id],
             ).unwrap();
         }
+        store
+            .test_connection()
+            .execute(
+                "UPDATE intent_session SET parent_session_id = 'ses-root-high' WHERE session_id = 'ses-child'",
+                [],
+            )
+            .unwrap();
         add_binding(
             &store,
             1,
@@ -1681,6 +1748,13 @@ mod tests {
             false,
             4,
         );
+        store
+            .test_connection()
+            .execute(
+                "UPDATE materialized_session SET parent_session_id = NULL WHERE session_id = 'ses-child'",
+                [],
+            )
+            .unwrap();
         add_binding(&store, 5, "ses-dead", "dead", None, "idle", false, false, 6);
         add_binding(
             &store,

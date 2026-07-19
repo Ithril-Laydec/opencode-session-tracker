@@ -5,7 +5,9 @@ use std::{
 
 use session_reconciler::{
     config::{Config, ConfigError, ImportConfig},
-    import::{import_cutover_backfill_from_paths, ImportError, SystemBackoffSleeper},
+    import::{
+        import_cutover_backfill_from_paths, read_parent_snapshot, ImportError, SystemBackoffSleeper,
+    },
     rpc::paging_v1_capabilities,
     service::{run_daemon, ServiceError},
     store::{Store, StoreError},
@@ -80,7 +82,15 @@ fn run_import_from_environment() -> Result<(), StartupError> {
         .as_millis()
         .try_into()
         .unwrap_or(i64::MAX);
-    let mut store = Store::open(&config.data_path, now_unix_ms).map_err(StartupError::Store)?;
+    let mut store =
+        if Store::requires_parent_repair(&config.data_path).map_err(StartupError::Store)? {
+            let snapshot = read_parent_snapshot(&config.opencode_data_path)
+                .map_err(|error| StartupError::Import(ImportError::OpenCode(error)))?;
+            Store::open_with_parent_snapshot(&config.data_path, now_unix_ms, &snapshot)
+                .map_err(StartupError::Store)?
+        } else {
+            Store::open(&config.data_path, now_unix_ms).map_err(StartupError::Store)?
+        };
     import_cutover_backfill_from_paths(
         &mut store,
         &config.legacy_data_path,

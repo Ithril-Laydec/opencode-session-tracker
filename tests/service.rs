@@ -8,7 +8,7 @@ use std::{
     time::Duration,
 };
 
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
 
 use session_reconciler::{
     actor::{Actor, ActorError, Command, RuntimeMetrics, Timestamp},
@@ -53,6 +53,458 @@ impl Drop for TempDir {
     fn drop(&mut self) {
         fs::remove_dir_all(&self.path).unwrap();
     }
+}
+
+fn create_v3_parent_database(path: &Path) {
+    let db = Connection::open(path).unwrap();
+    db.execute_batch(
+        "PRAGMA journal_mode=WAL;
+         CREATE TABLE schema_migration(version INTEGER PRIMARY KEY, applied_unix_ms INTEGER NOT NULL);
+         INSERT INTO schema_migration VALUES (3,1);
+         CREATE TABLE intent_session(
+           session_id TEXT PRIMARY KEY, status TEXT NOT NULL DEFAULT 'open', priority INTEGER NOT NULL DEFAULT 0,
+           profile TEXT NOT NULL DEFAULT 'personal', cwd TEXT, title TEXT NOT NULL DEFAULT '', project TEXT NOT NULL DEFAULT '',
+           branch TEXT, cost REAL NOT NULL DEFAULT 0, preferred_restore_workspace INTEGER,
+           preferred_restore_monitor TEXT, restore_eligible INTEGER NOT NULL DEFAULT 0,
+           created_unix_ms INTEGER NOT NULL, updated_unix_ms INTEGER NOT NULL,
+           parent_session_id TEXT, source_created_unix_ms INTEGER, source_updated_unix_ms INTEGER);
+         CREATE TABLE opencode_incarnation(boot_id TEXT NOT NULL,pid INTEGER NOT NULL,starttime_ticks INTEGER NOT NULL,executable TEXT NOT NULL,PRIMARY KEY(boot_id,pid,starttime_ticks));
+         CREATE TABLE kitty_incarnation(boot_id TEXT NOT NULL,pid INTEGER NOT NULL,starttime_ticks INTEGER NOT NULL,comm TEXT NOT NULL,PRIMARY KEY(boot_id,pid,starttime_ticks));
+         CREATE TABLE publisher_source(publisher_id TEXT NOT NULL,publisher_generation TEXT NOT NULL,max_accepted_seq INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(publisher_id,publisher_generation));
+         CREATE TABLE binding(binding_id INTEGER PRIMARY KEY,session_id TEXT NOT NULL,op_boot_id TEXT NOT NULL,op_pid INTEGER NOT NULL,op_starttime_ticks INTEGER NOT NULL,kitty_boot_id TEXT NOT NULL,kitty_pid INTEGER NOT NULL,kitty_starttime_ticks INTEGER NOT NULL,publisher_id TEXT NOT NULL,publisher_generation TEXT NOT NULL,association_generation INTEGER NOT NULL,state TEXT NOT NULL,restore_eligible INTEGER NOT NULL,event_seq INTEGER NOT NULL DEFAULT 0,x11_window INTEGER,i3_mark TEXT,workspace INTEGER,monitor TEXT);
+         CREATE TABLE materialized_session(publisher_id TEXT NOT NULL,publisher_generation TEXT NOT NULL,session_id TEXT NOT NULL,parent_session_id TEXT,status TEXT NOT NULL,pending_permission INTEGER NOT NULL,pending_question INTEGER NOT NULL,event_seq INTEGER NOT NULL,PRIMARY KEY(publisher_id,publisher_generation,session_id));
+         CREATE TABLE semantic_request(publisher_id TEXT NOT NULL,publisher_generation TEXT NOT NULL,session_id TEXT NOT NULL,request_kind TEXT NOT NULL,request_id TEXT NOT NULL,accepted_seq INTEGER NOT NULL,PRIMARY KEY(publisher_id,publisher_generation,session_id,request_kind,request_id));
+         CREATE TABLE event_source(publisher_id TEXT NOT NULL,publisher_generation TEXT NOT NULL,PRIMARY KEY(publisher_id,publisher_generation));
+         CREATE TABLE projection_meta(id INTEGER PRIMARY KEY,revision INTEGER NOT NULL,material_hash TEXT NOT NULL);
+         CREATE TABLE import_marker(name TEXT PRIMARY KEY,source_path TEXT NOT NULL,source_sha256 TEXT,completed_unix_ms INTEGER NOT NULL);
+         CREATE TABLE import_source(marker_name TEXT NOT NULL,role TEXT NOT NULL,path TEXT NOT NULL,fingerprint TEXT,PRIMARY KEY(marker_name,role));
+          INSERT INTO intent_session(session_id,status,priority,profile,cwd,title,project,restore_eligible,created_unix_ms,updated_unix_ms) VALUES ('root','open',4,'personal','/root','Root','/root',0,1,2);
+          INSERT INTO intent_session(session_id,status,priority,profile,cwd,title,project,restore_eligible,created_unix_ms,updated_unix_ms) VALUES ('child','reopen',7,'work','/child','Child','/child',1,3,4);
+          INSERT INTO publisher_source VALUES ('publisher','generation',9);
+          INSERT INTO opencode_incarnation VALUES ('boot',10,100,'opencode');
+          INSERT INTO kitty_incarnation VALUES ('boot',20,200,'kitty');
+          INSERT INTO binding(binding_id,session_id,op_boot_id,op_pid,op_starttime_ticks,kitty_boot_id,kitty_pid,kitty_starttime_ticks,publisher_id,publisher_generation,association_generation,state,restore_eligible,event_seq,x11_window,i3_mark,workspace,monitor) VALUES (1,'child','boot',10,100,'boot',20,200,'publisher','generation',3,'active',1,9,42,'mark-child',3,'HDMI-1');
+          INSERT INTO materialized_session VALUES ('publisher','generation','child',NULL,'idle',1,0,9);
+          INSERT INTO semantic_request VALUES ('publisher','generation','child','permission','request-1',9);
+          INSERT INTO event_source VALUES ('publisher','generation');
+          INSERT INTO projection_meta VALUES (1,12,'projection-hash');",
+     )
+    .unwrap();
+}
+
+fn create_parent_source(path: &Path) -> Connection {
+    let db = Connection::open(path).unwrap();
+    db.execute_batch(
+        "PRAGMA journal_mode=WAL;
+         PRAGMA wal_autocheckpoint=0;
+         CREATE TABLE migration(id TEXT PRIMARY KEY,time_completed INTEGER NOT NULL);
+         INSERT INTO migration VALUES ('20260510033149_session_usage',1);
+         CREATE TABLE session(id TEXT PRIMARY KEY,parent_id TEXT,directory TEXT NOT NULL,title TEXT NOT NULL,cost REAL NOT NULL,time_created INTEGER NOT NULL,time_updated INTEGER NOT NULL);
+         INSERT INTO session VALUES ('root',NULL,'/root','',0,1,2),('child','root','/child','Child',0,3,4);",
+    )
+    .unwrap();
+    db
+}
+
+fn create_locked_parent_source(path: &Path) -> Connection {
+    let db = Connection::open(path).unwrap();
+    db.execute_batch(
+        "PRAGMA journal_mode=DELETE;
+         CREATE TABLE migration(id TEXT PRIMARY KEY,time_completed INTEGER NOT NULL);
+         INSERT INTO migration VALUES ('20260510033149_session_usage',1);
+         CREATE TABLE session(id TEXT PRIMARY KEY,parent_id TEXT,directory TEXT NOT NULL,title TEXT NOT NULL,cost REAL NOT NULL,time_created INTEGER NOT NULL,time_updated INTEGER NOT NULL);
+         INSERT INTO session VALUES ('root',NULL,'/root','',0,1,2),('child','root','/child','Child',0,3,4);
+         BEGIN EXCLUSIVE;",
+    )
+    .unwrap();
+    db
+}
+
+type MaterializedFingerprintRow = (
+    String,
+    String,
+    String,
+    Option<String>,
+    String,
+    i64,
+    i64,
+    i64,
+);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct V3Fingerprint {
+    migrations: Vec<(i64, i64)>,
+    schema: Vec<String>,
+    representative_intent: (
+        String,
+        i64,
+        String,
+        String,
+        String,
+        i64,
+        i64,
+        i64,
+        Option<String>,
+    ),
+    representative_binding: (String, i64, i64, Option<i64>, String, Option<i64>, String),
+    materialized_rows: Vec<MaterializedFingerprintRow>,
+    semantic_requests: Vec<(String, String, String, String, String, i64)>,
+    table_counts: Vec<(String, i64)>,
+    marker_count: i64,
+    max_sequence: i64,
+    projection: Option<(i64, String)>,
+}
+
+fn v3_fingerprint(path: &Path) -> V3Fingerprint {
+    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let migrations = db
+        .prepare("SELECT version, applied_unix_ms FROM schema_migration ORDER BY version")
+        .unwrap()
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let schema = db
+        .prepare(
+            "SELECT type || ':' || name || ':' || COALESCE(sql, '')
+             FROM sqlite_master WHERE type IN ('table','index') ORDER BY type, name",
+        )
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<Vec<String>, _>>()
+        .unwrap();
+    let representative_intent = db
+        .query_row(
+            "SELECT status, priority, profile, cwd, title, restore_eligible,
+                    created_unix_ms, updated_unix_ms, parent_session_id
+             FROM intent_session WHERE session_id='child'",
+            [],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                    row.get(7)?,
+                    row.get(8)?,
+                ))
+            },
+        )
+        .unwrap();
+    let table_counts = [
+        "intent_session",
+        "publisher_source",
+        "binding",
+        "event_source",
+        "materialized_session",
+        "semantic_request",
+    ]
+    .into_iter()
+    .map(|table| {
+        (
+            table.to_owned(),
+            db.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })
+            .unwrap(),
+        )
+    })
+    .collect();
+    let materialized_rows = db
+        .prepare(
+            "SELECT publisher_id, publisher_generation, session_id, parent_session_id,
+                    status, pending_permission, pending_question, event_seq
+             FROM materialized_session ORDER BY publisher_id, publisher_generation, session_id",
+        )
+        .unwrap()
+        .query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+                row.get(6)?,
+                row.get(7)?,
+            ))
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let semantic_requests = db
+        .prepare(
+            "SELECT publisher_id, publisher_generation, session_id, request_kind,
+                    request_id, accepted_seq
+             FROM semantic_request
+             ORDER BY publisher_id, publisher_generation, session_id, request_kind, request_id",
+        )
+        .unwrap()
+        .query_map([], |row| {
+            Ok((
+                row.get(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+                row.get(5)?,
+            ))
+        })
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    let representative_binding = db
+        .query_row(
+            "SELECT state, restore_eligible, event_seq, x11_window, i3_mark, workspace, monitor
+             FROM binding WHERE binding_id=1",
+            [],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                ))
+            },
+        )
+        .unwrap();
+    let marker_count = db
+        .query_row(
+            "SELECT COUNT(*) FROM import_marker WHERE name='parent-relationships-v4'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let max_sequence = db
+        .query_row(
+            "SELECT COALESCE(MAX(max_accepted_seq), 0) FROM publisher_source",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let projection = db
+        .query_row(
+            "SELECT revision, material_hash FROM projection_meta WHERE id=1",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .unwrap();
+    V3Fingerprint {
+        migrations,
+        schema,
+        representative_intent,
+        representative_binding,
+        materialized_rows,
+        semantic_requests,
+        table_counts,
+        marker_count,
+        max_sequence,
+        projection,
+    }
+}
+
+fn assert_failed_v3_startup(
+    result: &Result<(), ServiceError>,
+    expected: &V3Fingerprint,
+    data_path: &Path,
+    runtime_dir: &Path,
+) {
+    assert!(matches!(result, Err(ServiceError::Import(_))));
+    assert_eq!(&v3_fingerprint(data_path), expected);
+    assert!(!runtime_dir.join("reconciler.sock").exists());
+    assert!(expected
+        .schema
+        .iter()
+        .all(|entry| !entry.contains("ix_intent_parent")));
+}
+
+#[tokio::test]
+async fn v3_startup_fails_closed_without_source_then_retries_the_whole_migration() {
+    let temp = TempDir::new();
+    let data_path = temp.path().join("session-reconciler.db");
+    let source_path = temp.path().join("opencode.db");
+    create_v3_parent_database(&data_path);
+    let config = Config {
+        runtime_dir: temp.path().join("runtime"),
+        snapshot_path: temp.path().join("runtime/snapshot.json"),
+        data_path: data_path.clone(),
+        schedule: Schedule {
+            liveness_seconds: 1,
+            removal_seconds: 30,
+        },
+    };
+
+    let before = v3_fingerprint(&data_path);
+    let missing = tokio::time::timeout(
+        Duration::from_secs(3),
+        run_daemon_until_shutdown_with_liveness(config.clone(), AbsentLiveness, async {}),
+    )
+    .await
+    .expect("missing source failure must be bounded");
+    assert_failed_v3_startup(&missing, &before, &data_path, &config.runtime_dir);
+
+    let locked_source = create_locked_parent_source(&source_path);
+    let started = std::time::Instant::now();
+    let locked = tokio::time::timeout(
+        Duration::from_secs(3),
+        run_daemon_until_shutdown_with_liveness(config.clone(), AbsentLiveness, async {}),
+    )
+    .await
+    .expect("locked source failure must be bounded");
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_failed_v3_startup(&locked, &before, &data_path, &config.runtime_dir);
+    drop(locked_source);
+    fs::remove_file(&source_path).unwrap();
+
+    fs::create_dir(&source_path).unwrap();
+    let unreadable = tokio::time::timeout(
+        Duration::from_secs(3),
+        run_daemon_until_shutdown_with_liveness(config.clone(), AbsentLiveness, async {}),
+    )
+    .await
+    .expect("directory source failure must be bounded");
+    assert_failed_v3_startup(&unreadable, &before, &data_path, &config.runtime_dir);
+    fs::remove_dir(&source_path).unwrap();
+
+    let incompatible_source = Connection::open(&source_path).unwrap();
+    incompatible_source
+        .execute_batch(
+            "CREATE TABLE migration(id TEXT PRIMARY KEY,time_completed INTEGER NOT NULL);
+             INSERT INTO migration VALUES ('20260510033149_session_usage',1);
+             CREATE TABLE session(id TEXT PRIMARY KEY);",
+        )
+        .unwrap();
+    drop(incompatible_source);
+    let incompatible = tokio::time::timeout(
+        Duration::from_secs(3),
+        run_daemon_until_shutdown_with_liveness(config.clone(), AbsentLiveness, async {}),
+    )
+    .await
+    .expect("incompatible source failure must be bounded");
+    assert_failed_v3_startup(&incompatible, &before, &data_path, &config.runtime_dir);
+    fs::remove_file(&source_path).unwrap();
+
+    let conversion_source = create_parent_source(&source_path);
+    conversion_source
+        .execute("UPDATE session SET parent_id = X'FF' WHERE id='child'", [])
+        .unwrap();
+    drop(conversion_source);
+    let conversion_failing = tokio::time::timeout(
+        Duration::from_secs(3),
+        run_daemon_until_shutdown_with_liveness(config.clone(), AbsentLiveness, async {}),
+    )
+    .await
+    .expect("conversion failure must be bounded");
+    assert_failed_v3_startup(
+        &conversion_failing,
+        &before,
+        &data_path,
+        &config.runtime_dir,
+    );
+    fs::remove_file(&source_path).unwrap();
+
+    let source = create_parent_source(&source_path);
+    let recovered = tokio::time::timeout(
+        Duration::from_secs(3),
+        run_daemon_until_shutdown_with_liveness(config.clone(), AbsentLiveness, async {}),
+    )
+    .await
+    .expect("successful source repair must be bounded");
+    assert!(recovered.is_ok(), "recovered startup failed: {recovered:?}");
+    drop(source);
+
+    let db = Connection::open_with_flags(&data_path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    assert_eq!(
+        db.query_row("SELECT MAX(version) FROM schema_migration", [], |row| row
+            .get::<_, i64>(
+            0
+        ))
+        .unwrap(),
+        4
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT parent_session_id FROM intent_session WHERE session_id='child'",
+            [],
+            |row| row.get::<_, Option<String>>(0),
+        )
+        .unwrap(),
+        Some("root".into())
+    );
+    let repaired_intent = db
+        .query_row(
+            "SELECT intent.status, intent.priority, intent.profile, intent.cwd, intent.title,
+                    intent.restore_eligible, binding.event_seq
+             FROM intent_session AS intent JOIN binding USING(session_id) WHERE intent.session_id='child'",
+            [],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?, row.get::<_, String>(4)?, row.get::<_, i64>(5)?, row.get::<_, i64>(6)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        repaired_intent,
+        (
+            "reopen".into(),
+            7,
+            "work".into(),
+            "/child".into(),
+            "Child".into(),
+            1,
+            9
+        )
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT COUNT(*) FROM import_marker WHERE name='parent-relationships-v4'",
+            [],
+            |row| row.get::<_, i64>(0)
+        )
+        .unwrap(),
+        1
+    );
+    drop(db);
+    fs::remove_file(&source_path).unwrap();
+
+    let (shutdown, daemon) = start_managed_daemon_with_liveness(config.clone(), AbsentLiveness);
+    let socket_path = config.runtime_dir.join("reconciler.sock");
+    wait_for_socket(&socket_path).await;
+    let status = transact_request(
+        &socket_path,
+        "{\"v\":1,\"kind\":\"request\",\"request_id\":\"550e8400-e29b-41d4-a716-446655440000\",\"op\":\"status\",\"args\":{}}\n",
+    )
+    .await;
+    assert!(status.ok);
+    let listing = transact_request(
+        &socket_path,
+        "{\"v\":1,\"kind\":\"request\",\"request_id\":\"550e8400-e29b-41d4-a716-446655440001\",\"op\":\"list\",\"args\":{\"project\":null}}\n",
+    )
+    .await;
+    assert!(listing.ok);
+    let rows = listing.data.as_array().unwrap();
+    assert!(rows.iter().any(|row| row["session_id"] == "root"));
+    assert!(rows.iter().all(|row| row["session_id"] != "child"));
+    let db = Connection::open_with_flags(&data_path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    assert_eq!(
+        db.query_row(
+            "SELECT intent.status, intent.priority, intent.profile, intent.cwd, intent.title,
+                    intent.restore_eligible, binding.event_seq
+             FROM intent_session AS intent JOIN binding USING(session_id) WHERE intent.session_id='child'",
+            [],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?, row.get::<_, String>(4)?, row.get::<_, i64>(5)?, row.get::<_, i64>(6)?)),
+        )
+        .unwrap(),
+        repaired_intent
+    );
+    drop(db);
+    shutdown.send(()).unwrap();
+    daemon.await.unwrap().unwrap();
 }
 
 struct FakeClock(Timestamp);

@@ -6,6 +6,46 @@ Define sole ownership of durable intent, validated bindings, reconciliation, and
 
 ## Requirements
 
+### Requirement: Historical Parent-Edge Repair and Root Surfaces
+
+Schema-v4 migration MUST preserve a durable parent edge in `intent_session` and
+repair existing schema-v3 rows from a read-only, WAL-visible persisted OpenCode
+`session` source. The source snapshot MUST be completely read, schema-validated,
+and conversion-validated before destination migration begins. One reconciler
+`BEGIN IMMEDIATE` transaction MUST then perform the v4 DDL/index changes, exact
+`session.id`→`parent_id` updates (including non-null parents absent from the
+source), marker write, and schema-version write. Existing intent/display/live
+fields MUST remain intact. Missing, unreadable, locked, incompatible, or failed
+source reads MUST leave the destination exactly v3 and block actor readiness;
+DDL/data/marker failure MUST roll back to v3. A complete v4 startup MUST not
+require the source again. Empty title or project MUST never classify a row as a
+child or root.
+
+All list, paged-list, priority, restore, jump, and other root-like surfaces MUST
+use the durable parent edge consistently. A row with `parent_session_id IS NULL`
+is a visible root even when its title/project is empty; every non-null parent
+edge is hidden, including titled children and children whose parent is absent.
+
+#### Scenario: Keep an untitled root and hide migrated children
+- GIVEN an empty-title root, an empty-title child, and a titled child whose
+  persisted parent edge points to an absent parent
+- WHEN `st -a` obtains the all-session root listing
+- THEN only the root is returned and the fallback label is used only for that
+  legitimate root
+
+#### Scenario: Repair exact historical edges atomically
+- GIVEN a schema-v3 database with historical rows and a readable persisted
+  OpenCode source
+- WHEN schema-v4 repair runs
+- THEN every matching row receives the source `parent_id`, existing intent and
+  display metadata remain unchanged, and a repeated run is a no-op
+
+#### Scenario: Retry after source failure
+- GIVEN a schema-v3 database and an unavailable or incompatible source
+- WHEN repair runs
+- THEN no parent edge or completion marker is written and a later full retry can
+  repair the complete graph
+
 ### Requirement: Durable Intent and Historical Metadata
 
 The reconciler MUST solely write its database and projection, separate durable intent from observations, and retain intent after liveness loss. Import MUST preserve exact durable fields: priority, archive/stash/reopen state, profile, cwd, and restore workspace/monitor preferences. It MAY also import historical `title` and `project` solely for CLI listing/filtering; accepted raw `session.created` or `session.updated` metadata MAY refresh them. `title` and `project` MUST NOT establish liveness, semantics, or restore eligibility. It MUST NOT import legacy tracker `terminal_open`, timestamps, semantic state, live facts, or window/PID data.

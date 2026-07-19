@@ -275,6 +275,28 @@ valid. Wall-clock changes cannot age a binding.
 
 ## SQLite, Migration, and Snapshot Contracts
 
+### Corrective schema-v4 parent repair
+
+`intent_session.parent_session_id` is the durable historical listing edge. For
+an existing v3 database with intent rows, startup first opens the persisted
+OpenCode SQLite source read-only, validates its schema, and pages a complete
+`(id,parent_id)` snapshot with WAL visibility and a bounded busy timeout. Only
+after that snapshot succeeds does one destination `BEGIN IMMEDIATE` transaction
+add the v4 index, stage the snapshot, update exact matching parent edges, write
+the repair marker, and insert schema version 4. A source/read/conversion,
+DDL/write, or marker failure leaves the destination at byte/schema/data/version
+v3; actor restore and IPC readiness are not reached. A completed v4 database
+does not reopen the source. Fresh empty databases create v4 directly, while
+fresh/import backfill writes source parent metadata in its own authoritative
+import transaction. It sets null parents explicitly, preserving legitimate
+untitled roots while hiding titled, empty, orphaned, historical, and inactive
+children. Existing intent/display/live fields are never rewritten.
+
+All root-like SQL projections use `intent_session.parent_session_id IS NULL`,
+not title/project heuristics or materialized-child joins. Event reduction keeps
+updating this same durable edge for `session.created` and `session.updated`
+without changing liveness, restore eligibility, or semantic freshness.
+
 The actor enables `foreign_keys=ON`, WAL, and a 5s busy timeout. Versioned,
 transactional migrations create these tables (timestamps ending `_unix_ms` are
 diagnostic/listing wall time only):
