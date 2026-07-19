@@ -18,11 +18,21 @@ trap 'rm -f "$LAUNCH_FILE"' EXIT
 sessions-track --launch-file "$LAUNCH_FILE" "$@" < /dev/tty
 
 if [ -s "$LAUNCH_FILE" ]; then
-  IFS=$'\t' read -r SESSION_ID CWD PROFILE < "$LAUNCH_FILE"
+  LAUNCH_LINE=$(<"$LAUNCH_FILE")
+  if [[ "$LAUNCH_LINE" != *$'\t'*$'\t'* || "$LAUNCH_LINE" == *$'\t'*$'\t'*$'\t'* || ${LAUNCH_LINE%%$'\t'*} == "" ]]; then
+    printf 'st: invalid launch data\n' >&2
+    exit 1
+  fi
+  SESSION_ID=${LAUNCH_LINE%%$'\t'*}
+  LAUNCH_FIELDS=${LAUNCH_LINE#*$'\t'}
+  CWD=${LAUNCH_FIELDS%%$'\t'*}
+  PROFILE=${LAUNCH_FIELDS#*$'\t'}
   rm -f "$LAUNCH_FILE"
-  cd "$CWD"
-  # OSC 7: tell terminal the cwd
-  printf '\033]7;file://%s%s\a' "$(hostname)" "$CWD"
+  if [ -n "$CWD" ]; then
+    cd "$CWD"
+    # OSC 7: tell terminal the cwd
+    printf '\033]7;file://%s%s\a' "$(hostname)" "$CWD"
+  fi
 
   # Ignore signals so we survive opencode's death and restore the terminal
   trap '' INT TERM
