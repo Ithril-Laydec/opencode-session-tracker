@@ -138,3 +138,76 @@ describe("hook lifecycle", () => {
     expect(events).toEqual(["start", event, "stop"])
   })
 })
+
+describe("session intent commands", () => {
+  function commandHarness(request: (operation: string, args: Record<string, unknown>) => Promise<unknown> = async () => ({})) {
+    const events: unknown[] = []
+    const publisher = { start: () => {}, publishEvent: () => {}, stop: () => {} }
+    const hooks = createSessionTrackerHooks(publisher, {
+      rpc: { request: async <T>(operation: string, args: Record<string, unknown>) => await request(operation, args) as T },
+      client: {
+        tui: {
+          showToast: async (input: unknown) => { events.push(["toast", input]) },
+          publish: async (input: unknown) => { events.push(["publish", input]) },
+        },
+      },
+    })
+    return { hooks, events }
+  }
+
+  test("registers archive-session and stash-session", async () => {
+    const { hooks } = commandHarness()
+    const config: any = {}
+    await hooks.config!(config)
+    expect(config.command).toMatchObject({
+      "archive-session": { template: "", description: "Archive current session" },
+      "stash-session": { template: "", description: "Stash current session" },
+    })
+  })
+
+  test.each([
+    ["archive-session", "closed", "Session archived ✔", "success"],
+    ["stash-session", "stash", "Session stashed 📌", "info"],
+  ])("handles %s through reconciler RPC before exiting", async (command, status, message, variant) => {
+    const requests: unknown[] = []
+    const { hooks, events } = commandHarness(async (operation, args) => { requests.push([operation, args]); return {} })
+
+    try {
+      await hooks["command.execute.before"]!({ command, sessionID: "ses_exact", arguments: "" }, { parts: [] })
+      throw new Error("expected command sentinel")
+    } catch (error) {
+      expect((error as Error).message).toBe("__session_tracker_handled__")
+    }
+
+    expect(requests).toEqual([["set_status", { session_id: "ses_exact", status }]])
+    expect(events).toEqual([
+      ["toast", { body: { message, variant } }],
+      ["publish", { body: { type: "tui.command.execute", properties: { command: "app.exit" } } }],
+    ])
+  })
+
+  test("reports an RPC failure and leaves the TUI open", async () => {
+    const { hooks, events } = commandHarness(async () => { throw new Error("daemon offline") })
+
+    try {
+      await hooks["command.execute.before"]!({ command: "archive-session", sessionID: "ses_exact", arguments: "" }, { parts: [] })
+      throw new Error("expected command sentinel")
+    } catch (error) {
+      expect((error as Error).message).toBe("__session_tracker_handled__")
+    }
+
+    expect(events).toEqual([
+      ["toast", { body: { message: "Could not archive session: daemon offline", variant: "error" } }],
+    ])
+  })
+
+  test("ignores unrelated commands including inherited object property names", async () => {
+    const requests: unknown[] = []
+    const { hooks, events } = commandHarness(async (operation, args) => { requests.push([operation, args]); return {} })
+
+    await hooks["command.execute.before"]!({ command: "constructor", sessionID: "ses_exact", arguments: "" }, { parts: [] })
+
+    expect(requests).toEqual([])
+    expect(events).toEqual([])
+  })
+})

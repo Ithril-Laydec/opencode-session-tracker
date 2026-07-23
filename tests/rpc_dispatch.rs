@@ -290,7 +290,25 @@ async fn managed_daemon_dispatches_every_rpc_dto_through_the_actor_and_socket() 
             .await,
         ),
         (
-            "set_status",
+            "set_status_closed",
+            rpc(
+                &socket,
+                "set_status",
+                serde_json::json!({"session_id": "ses-root", "status": "closed"}),
+            )
+            .await,
+        ),
+        (
+            "set_status_stash",
+            rpc(
+                &socket,
+                "set_status",
+                serde_json::json!({"session_id": "ses-root", "status": "stash"}),
+            )
+            .await,
+        ),
+        (
+            "set_status_reopen",
             rpc(
                 &socket,
                 "set_status",
@@ -388,15 +406,17 @@ async fn managed_daemon_dispatches_every_rpc_dto_through_the_actor_and_socket() 
         }
     }
     assert_eq!(replies[0].1.data[0]["session_id"], "ses-root");
-    assert_eq!(replies[3].1.data["status"], "reopen");
-    assert_eq!(replies[6].1.data[0]["priority"], 1);
-    assert_eq!(replies[6].1.data[1]["priority"], 5);
-    assert_eq!(replies[7].1.data["cwd"], "/prepared");
-    assert_eq!(replies[8].1.data, "ses-root");
-    assert_eq!(replies[9].1.data[0]["session_id"], "ses-restore");
-    assert!(replies[10].1.data["workspace"].is_null());
-    assert!(replies[11].1.data[0]["pid"].is_null());
-    assert!(replies[12].1.data["generation"].is_string());
+    assert_eq!(replies[3].1.data["status"], "closed");
+    assert_eq!(replies[4].1.data["status"], "stash");
+    assert_eq!(replies[5].1.data["status"], "reopen");
+    assert_eq!(replies[8].1.data[0]["priority"], 1);
+    assert_eq!(replies[8].1.data[1]["priority"], 5);
+    assert_eq!(replies[9].1.data["cwd"], "/prepared");
+    assert_eq!(replies[10].1.data, "ses-root");
+    assert_eq!(replies[11].1.data[0]["session_id"], "ses-restore");
+    assert!(replies[12].1.data["workspace"].is_null());
+    assert!(replies[13].1.data[0]["pid"].is_null());
+    assert!(replies[14].1.data["generation"].is_string());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

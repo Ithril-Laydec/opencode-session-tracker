@@ -2,6 +2,7 @@ import { readFileSync } from "node:fs"
 import { createConnection } from "node:net"
 import { join } from "node:path"
 import type { Plugin } from "@opencode-ai/plugin"
+import { UnixReconcilerRpcClient, type ReconcilerRpcClient } from "./bin/lib/rpc"
 
 export const MAX_PUBLISHER_MESSAGE_BYTES = 65_536
 export const PUBLISHER_DEADLINES = { connectMs: 100, writeMs: 100 } as const
@@ -14,9 +15,66 @@ export interface PublisherTransport {
 
 export type PublisherController = { start(): void; publishEvent(event: unknown): void; stop(): void }
 
-export function createSessionTrackerHooks(publisher: PublisherController) {
+type SessionCommandClient = {
+  tui: {
+    showToast(input: { body: { message: string; variant: "success" | "info" | "error" } }): Promise<unknown>
+    publish(input: { body: { type: "tui.command.execute"; properties: { command: "app.exit" } } }): Promise<unknown>
+  }
+}
+
+type SessionCommandDependencies = { rpc: ReconcilerRpcClient; client: SessionCommandClient }
+
+const COMMAND_HANDLED = "__session_tracker_handled__"
+const SESSION_COMMANDS = {
+  "archive-session": {
+    description: "Archive current session",
+    status: "closed",
+    action: "archive",
+    message: "Session archived ✔",
+    variant: "success",
+  },
+  "stash-session": {
+    description: "Stash current session",
+    status: "stash",
+    action: "stash",
+    message: "Session stashed 📌",
+    variant: "info",
+  },
+} as const
+
+export function createSessionTrackerHooks(
+  publisher: PublisherController,
+  commands?: SessionCommandDependencies,
+) {
   publisher.start()
   return {
+    ...(commands ? {
+      config: async (config: any) => {
+        if (!config.command) config.command = {}
+        for (const [name, command] of Object.entries(SESSION_COMMANDS)) {
+          config.command[name] = { template: "", description: command.description }
+        }
+      },
+      "command.execute.before": async (input: { command: string; sessionID: string; arguments: string }, _output?: unknown) => {
+        if (!Object.hasOwn(SESSION_COMMANDS, input.command)) return
+        const intent = SESSION_COMMANDS[input.command as keyof typeof SESSION_COMMANDS]
+
+        try {
+          await commands.rpc.request("set_status", { session_id: input.sessionID, status: intent.status })
+        } catch (error) {
+          const detail = error instanceof Error ? error.message : String(error)
+          await commands.client.tui.showToast({
+            body: { message: `Could not ${intent.action} session: ${detail}`, variant: "error" },
+          })
+          throw new Error(COMMAND_HANDLED)
+        }
+        await commands.client.tui.showToast({ body: { message: intent.message, variant: intent.variant } })
+        await commands.client.tui.publish({
+          body: { type: "tui.command.execute", properties: { command: "app.exit" } },
+        })
+        throw new Error(COMMAND_HANDLED)
+      },
+    } : {}),
     event: async ({ event }: { event: unknown }) => { publisher.publishEvent(event) },
     dispose: async () => { publisher.stop() },
   }
@@ -30,6 +88,7 @@ export type SessionTrackerPluginDependencies = {
   resolveSocket?: (environment: Record<string, string | undefined>) => string | undefined
   createTransport?: (socketPath: string) => PublisherTransport
   createPublisher?: (options: SessionObservationPublisherOptions) => PublisherController
+  createRpcClient?: (socketPath: string) => ReconcilerRpcClient
 }
 
 export type SessionTrackerPluginModule = { id: "session-tracker"; server: Plugin }
@@ -43,7 +102,8 @@ export function createSessionTrackerPlugin(
   const resolveSocket = dependencies.resolveSocket ?? resolvePublisherSocket
   const createTransport = dependencies.createTransport ?? ((socketPath) => new UnixPublisherTransport(socketPath))
   const createPublisher = dependencies.createPublisher ?? createSessionObservationPublisher
-  const server: Plugin = async ({ directory }) => {
+  const createRpcClient = dependencies.createRpcClient ?? ((socketPath) => new UnixReconcilerRpcClient({ socketPath }))
+  const server: Plugin = async ({ directory, client }) => {
     const opencode = readProcess(processId)
     const kittyPid = Number(environment.KITTY_PID)
     const kitty = Number.isSafeInteger(kittyPid) && kittyPid > 0 ? readProcess(kittyPid) : undefined
@@ -54,7 +114,7 @@ export function createSessionTrackerPlugin(
       profile: environment.OC_PROFILE || "personal",
       identity: { opencode, kitty: kitty ?? null },
       transport: createTransport(socket),
-    }))
+    }), { rpc: createRpcClient(socket), client })
   }
   return { id: "session-tracker", server }
 }

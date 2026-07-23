@@ -11,6 +11,14 @@ fn rpc_request_decodes_every_consumer_operation_with_its_exact_args() {
             serde_json::json!({"session_id": "ses-1", "status": "reopen"}),
         ),
         (
+            "set_status",
+            serde_json::json!({"session_id": "ses-1", "status": "closed"}),
+        ),
+        (
+            "set_status",
+            serde_json::json!({"session_id": "ses-1", "status": "stash"}),
+        ),
+        (
             "list_priority",
             serde_json::json!({"project": null, "cwd": null}),
         ),

@@ -7,12 +7,14 @@ writes, and Polybar snapshots.
 ## Runtime model
 
 ```text
-OpenCode plugin -> bounded publisher NDJSON -> session-reconciler
+OpenCode plugin -> bounded publisher / command RPC NDJSON -> session-reconciler
 sessions-track / st -> bounded RPC NDJSON -> session-reconciler
 ```
 
-- `plugin.ts` publishes best-effort OpenCode observations and complete inventories.
-  It never writes session state or performs desktop actions.
+- `plugin.ts` publishes best-effort OpenCode observations and exposes
+  `/archive-session` and `/stash-session`. Those commands submit durable intent
+  through daemon RPC before asking OpenCode to exit; the plugin never writes
+  session state directly.
 - `sessions-track` and `st` use daemon RPC for every session query and mutation.
   A missing daemon fails closed with `sessions-track: reconciler daemon unavailable`.
 - `bin/lib/{core,ui,types,cli,rpc}.ts` preserve the CLI presentation and command
@@ -71,6 +73,8 @@ st                         # current directory
 st --all                   # all projects
 st --list --project ~/work # non-interactive RPC listing
 st close ses_abc           # RPC mutation after prefix resolution
+/archive-session           # inside OpenCode: close current session and exit
+/stash-session             # inside OpenCode: stash current session and exit
 ```
 
 `st --help` is available without a daemon. All other data operations require a
