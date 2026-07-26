@@ -1,10 +1,14 @@
 use std::{collections::HashMap, path::Path};
 
-use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Row, TransactionBehavior};
+use rusqlite::{
+    params, Connection, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior,
+};
 
 use crate::{
-    domain::{BindingId, BindingState, Color, Location, PublisherSource},
-    ipc::EventPayload,
+    domain::{
+        BindingId, BindingState, Color, DeadReason, Location, PublisherSource, DETACH_GRACE_MS,
+    },
+    ipc::{DetachReason, EventPayload},
     migration::{migrate, migrate_v3_to_v4},
     paging::PagingError,
     rpc::{
@@ -35,6 +39,7 @@ pub struct Store {
     connection: Connection,
     projection_trace: Vec<String>,
     fail_next_event: bool,
+    fail_next_handoff: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -52,11 +57,12 @@ pub struct ProjectionState {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ActiveAssociation {
+pub struct RecoverableLivenessAssociation {
     pub binding: BindingId,
     pub source: PublisherSource,
     pub profile: String,
     pub cwd: String,
+    pub state: BindingState,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -108,6 +114,7 @@ impl Store {
             "PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL;",
         )?;
         migrate_v3_to_v4(&mut connection, now_unix_ms, parent_snapshot)?;
+        migrate(&mut connection, now_unix_ms)?;
         Ok(Self::from_connection(connection))
     }
 
@@ -122,6 +129,7 @@ impl Store {
             connection,
             projection_trace: Vec::new(),
             fail_next_event: false,
+            fail_next_handoff: false,
         }
     }
 
@@ -232,13 +240,33 @@ impl Store {
             .map_err(Into::into)
     }
 
-    pub fn binding_is_revoked(&self, binding: &BindingId) -> StoreResult<bool> {
+    pub fn publisher_candidate_is_revoked(
+        &self,
+        binding: &BindingId,
+        source: &PublisherSource,
+    ) -> StoreResult<bool> {
         self.connection
             .query_row(
-                "SELECT 1 FROM binding WHERE session_id = ?1
-                 AND op_boot_id = ?2 AND op_pid = ?3 AND op_starttime_ticks = ?4
-                 AND kitty_boot_id = ?5 AND kitty_pid = ?6 AND kitty_starttime_ticks = ?7
-                 AND state = 'superseded'",
+                "SELECT
+                   (EXISTS(SELECT 1 FROM binding WHERE session_id=?1
+                     AND op_boot_id=?2 AND op_pid=?3 AND op_starttime_ticks=?4
+                     AND kitty_boot_id=?5 AND kitty_pid=?6 AND kitty_starttime_ticks=?7
+                     AND state IN ('superseded','dead'))
+                   AND NOT EXISTS(SELECT 1 FROM binding WHERE session_id=?1
+                     AND op_boot_id=?2 AND op_pid=?3 AND op_starttime_ticks=?4
+                     AND kitty_boot_id=?5 AND kitty_pid=?6 AND kitty_starttime_ticks=?7
+                     AND state IN ('active','detached')))
+                   OR
+                   (EXISTS(SELECT 1 FROM binding WHERE session_id=?1
+                     AND op_boot_id=?2 AND op_pid=?3 AND op_starttime_ticks=?4
+                     AND kitty_boot_id=?5 AND kitty_pid=?6 AND kitty_starttime_ticks=?7
+                     AND publisher_id=?8 AND publisher_generation=?9
+                     AND state IN ('superseded','dead'))
+                   AND NOT EXISTS(SELECT 1 FROM binding WHERE session_id=?1
+                     AND op_boot_id=?2 AND op_pid=?3 AND op_starttime_ticks=?4
+                     AND kitty_boot_id=?5 AND kitty_pid=?6 AND kitty_starttime_ticks=?7
+                     AND publisher_id=?8 AND publisher_generation=?9
+                     AND state IN ('active','detached')))",
                 params![
                     binding.session_id,
                     binding.opencode.boot_id,
@@ -247,20 +275,29 @@ impl Store {
                     binding.kitty.boot_id,
                     binding.kitty.pid,
                     binding.kitty.starttime_ticks,
+                    source.id,
+                    source.generation,
                 ],
-                |_| Ok(()),
+                |row| row.get(0),
             )
-            .optional()
-            .map(|row| row.is_some())
             .map_err(Into::into)
     }
 
-    pub fn activate_binding(
+    pub fn activate_validated_binding(
         &mut self,
         binding: &BindingId,
         source: &PublisherSource,
+        profile: &str,
+        cwd: &str,
+        pending_event: Option<(&EventPayload, u64, i64)>,
         now_unix_ms: i64,
-    ) -> StoreResult<()> {
+    ) -> StoreResult<EventReduction> {
+        let fail_after_copy = self.fail_next_handoff;
+        self.fail_next_handoff = false;
+        let fail_after_event = pending_event.is_some() && self.fail_next_event;
+        if pending_event.is_some() {
+            self.fail_next_event = false;
+        }
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -284,9 +321,18 @@ impl Store {
             "INSERT OR IGNORE INTO publisher_source(publisher_id, publisher_generation) VALUES (?1, ?2)",
             params![source.id, source.generation],
         )?;
+        transaction.execute(
+            "INSERT INTO intent_session(session_id, created_unix_ms, updated_unix_ms)
+             VALUES (?1, ?2, ?2) ON CONFLICT(session_id) DO NOTHING",
+            params![binding.session_id, now_unix_ms],
+        )?;
+        transaction.execute(
+            "UPDATE intent_session SET profile=?1,cwd=?2,updated_unix_ms=?3 WHERE session_id=?4",
+            params![profile, cwd, now_unix_ms, binding.session_id],
+        )?;
         let retained = transaction.execute(
             "UPDATE binding SET restore_eligible = restore_eligible
-             WHERE state = 'active' AND session_id = ?1
+             WHERE state IN ('active','detached') AND session_id = ?1
                AND op_boot_id = ?2 AND op_pid = ?3 AND op_starttime_ticks = ?4
                AND kitty_boot_id = ?5 AND kitty_pid = ?6 AND kitty_starttime_ticks = ?7
                AND publisher_id = ?8 AND publisher_generation = ?9",
@@ -302,71 +348,77 @@ impl Store {
                 source.generation,
             ],
         )?;
-        if retained == 0 {
-            transaction.execute(
-                "UPDATE binding SET state = 'superseded', restore_eligible = 0
-                 WHERE state = 'active' AND (session_id = ?1
-                    OR (op_boot_id = ?2 AND op_pid = ?3 AND op_starttime_ticks = ?4)
-                    OR (kitty_boot_id = ?5 AND kitty_pid = ?6 AND kitty_starttime_ticks = ?7))",
-                params![
-                    binding.session_id,
-                    binding.opencode.boot_id,
-                    binding.opencode.pid,
-                    binding.opencode.starttime_ticks,
-                    binding.kitty.boot_id,
-                    binding.kitty.pid,
-                    binding.kitty.starttime_ticks,
-                ],
-            )?;
-            transaction.execute(
-                "UPDATE intent_session SET restore_eligible = 0
-                 WHERE session_id IN (SELECT session_id FROM binding WHERE state = 'superseded')",
-                [],
-            )?;
-            let generation = transaction.query_row(
-                "SELECT COALESCE(MAX(association_generation), 0) + 1 FROM binding",
-                [],
-                |row| row.get::<_, i64>(0),
-            )?;
-            transaction.execute(
-                "INSERT INTO binding(session_id, op_boot_id, op_pid, op_starttime_ticks,
-                   kitty_boot_id, kitty_pid, kitty_starttime_ticks, publisher_id,
-                   publisher_generation, association_generation, state, restore_eligible)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'active', 1)",
-                params![
-                    binding.session_id,
-                    binding.opencode.boot_id,
-                    binding.opencode.pid,
-                    binding.opencode.starttime_ticks,
-                    binding.kitty.boot_id,
-                    binding.kitty.pid,
-                    binding.kitty.starttime_ticks,
-                    source.id,
-                    source.generation,
-                    generation,
-                ],
-            )?;
-            transaction.execute(
-                "UPDATE intent_session SET restore_eligible = 1, updated_unix_ms = ?1 WHERE session_id = ?2",
-                params![now_unix_ms, binding.session_id],
-            )?;
+        let mut affected_roots = Vec::new();
+        if retained != 0 {
+            if let Some((event, sequence, received_unix_ms)) = pending_event {
+                let Some(roots) = apply_event_in_transaction(
+                    &transaction,
+                    source,
+                    event,
+                    sequence,
+                    received_unix_ms,
+                    fail_after_event,
+                )?
+                else {
+                    return Ok(EventReduction {
+                        accepted: false,
+                        affected_roots,
+                    });
+                };
+                affected_roots = roots;
+            }
+        } else if let Some(roots) = handoff_validated_binding(
+            &transaction,
+            binding,
+            source,
+            now_unix_ms,
+            fail_after_copy,
+            pending_event,
+            fail_after_event,
+        )? {
+            affected_roots = roots;
+        } else {
+            if let Some((event, sequence, received_unix_ms)) = pending_event {
+                let Some(roots) = apply_event_in_transaction(
+                    &transaction,
+                    source,
+                    event,
+                    sequence,
+                    received_unix_ms,
+                    fail_after_event,
+                )?
+                else {
+                    return Ok(EventReduction {
+                        accepted: false,
+                        affected_roots,
+                    });
+                };
+                affected_roots = roots;
+            }
+            supersede_conflicts_and_insert(&transaction, binding, source, now_unix_ms)?;
         }
         transaction.commit()?;
-        Ok(())
+        Ok(EventReduction {
+            accepted: true,
+            affected_roots,
+        })
     }
 
-    pub fn active_associations(&self) -> StoreResult<Vec<ActiveAssociation>> {
+    pub fn recoverable_liveness_associations(
+        &self,
+    ) -> StoreResult<Vec<RecoverableLivenessAssociation>> {
         let mut statement = self.connection.prepare(
             "SELECT binding.session_id, binding.op_boot_id, binding.op_pid,
                     binding.op_starttime_ticks, binding.kitty_boot_id, binding.kitty_pid,
                     binding.kitty_starttime_ticks, binding.publisher_id,
-                    binding.publisher_generation, intent.profile, COALESCE(intent.cwd, '')
+                    binding.publisher_generation, intent.profile, COALESCE(intent.cwd, ''),
+                    binding.state
              FROM binding JOIN intent_session AS intent ON intent.session_id = binding.session_id
-             WHERE binding.state = 'active'",
+             WHERE binding.state IN ('active','detached')",
         )?;
         let associations = statement
             .query_map([], |row| {
-                Ok(ActiveAssociation {
+                Ok(RecoverableLivenessAssociation {
                     binding: BindingId::new(
                         row.get::<_, String>(0)?,
                         crate::domain::ProcessIdentity::new(
@@ -386,6 +438,11 @@ impl Store {
                     ),
                     profile: row.get(9)?,
                     cwd: row.get(10)?,
+                    state: match row.get::<_, String>(11)?.as_str() {
+                        "active" => BindingState::Active,
+                        "detached" => BindingState::Detached,
+                        _ => unreachable!("active association query bounds lifecycle states"),
+                    },
                 })
             })?
             .collect::<Result<Vec<_>, _>>()
@@ -393,9 +450,8 @@ impl Store {
         associations
     }
 
-    /// Reduce one accepted raw event into materialized state. The transaction
-    /// owns both the source high-water mark and the semantic mutation so a
-    /// replay cannot partially change request state.
+    /// Reduce an event from a physically validated publisher authority. Fresh
+    /// publishers remain actor-memory-only until validation.
     pub fn reduce_event(
         &mut self,
         binding: &BindingId,
@@ -409,173 +465,33 @@ impl Store {
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        // The actor is the sole caller/owner of this connection, so this
-        // admission check and the high-water/materialized writes below form
-        // one serialized ownership boundary. A source with no durable
-        // binding is a legitimate first event; once it has a binding, only
-        // its exact active identity may continue to publish.
         let source_has_binding: bool = transaction.query_row(
             "SELECT EXISTS(SELECT 1 FROM binding
              WHERE publisher_id = ?1 AND publisher_generation = ?2)",
             params![source.id, source.generation],
             |row| row.get(0),
         )?;
-        if source_has_binding {
-            let owns_active_identity: bool = transaction.query_row(
-                "SELECT EXISTS(SELECT 1 FROM binding
-                 WHERE state = 'active' AND session_id = ?1
-                   AND op_boot_id = ?2 AND op_pid = ?3 AND op_starttime_ticks = ?4
-                   AND kitty_boot_id = ?5 AND kitty_pid = ?6 AND kitty_starttime_ticks = ?7
-                   AND publisher_id = ?8 AND publisher_generation = ?9)",
-                params![
-                    binding.session_id,
-                    binding.opencode.boot_id,
-                    binding.opencode.pid,
-                    binding.opencode.starttime_ticks,
-                    binding.kitty.boot_id,
-                    binding.kitty.pid,
-                    binding.kitty.starttime_ticks,
-                    source.id,
-                    source.generation,
-                ],
-                |row| row.get(0),
-            )?;
-            if !owns_active_identity {
-                return Ok(EventReduction {
-                    accepted: false,
-                    affected_roots: Vec::new(),
-                });
-            }
-        }
-        transaction.execute(
-            "INSERT OR IGNORE INTO publisher_source(publisher_id, publisher_generation) VALUES (?1,?2)",
-            params![source.id, source.generation],
-        )?;
-        let greatest: u64 = transaction.query_row(
-            "SELECT max_accepted_seq FROM publisher_source WHERE publisher_id = ?1 AND publisher_generation = ?2",
-            params![source.id, source.generation],
-            |row| row.get(0),
-        )?;
-        if sequence <= greatest {
+        if !source_has_binding || !owns_active_authority(&transaction, binding, source)? {
             return Ok(EventReduction {
                 accepted: false,
                 affected_roots: Vec::new(),
             });
         }
-        let old_root = root_for_db(&transaction, source, &event.session_id)?;
-        transaction.execute(
-            "INSERT OR IGNORE INTO event_source(publisher_id,publisher_generation) VALUES (?1,?2)",
-            params![source.id, source.generation],
-        )?;
-
-        let payload = &event.payload;
-        let session_id = &event.session_id;
-        transaction.execute(
-            "INSERT INTO intent_session(session_id, created_unix_ms, updated_unix_ms)
-             VALUES (?1, ?2, ?2) ON CONFLICT(session_id) DO UPDATE SET updated_unix_ms = ?2",
-            params![session_id, now_unix_ms],
-        )?;
-        let session_info = if matches!(
-            event.name.as_str(),
-            "session.created" | "session.updated" | "session.deleted"
-        ) {
-            payload.get("info").unwrap_or(payload)
-        } else {
-            payload
-        };
-        let parent_value = ["parentID"].iter().find_map(|name| session_info.get(*name));
-        let parent_present = parent_value.is_some();
-        let parent = parent_value.and_then(|value| value.as_str().map(str::to_owned));
-        let title = string_field(session_info, &["title"]);
-        let project = string_field(session_info, &["directory"]);
-        let branch: Option<&str> = None;
-        if matches!(event.name.as_str(), "session.created" | "session.updated") {
-            transaction.execute(
-                "UPDATE intent_session SET parent_session_id = CASE WHEN ?1 THEN ?2 ELSE parent_session_id END,
-                   title = COALESCE(?3, title), project = COALESCE(?4, project),
-                   branch = COALESCE(?5, branch), cwd = COALESCE(?4, cwd), updated_unix_ms = ?6
-                 WHERE session_id = ?7",
-                params![parent_present, parent, title, project, branch, now_unix_ms, session_id],
-            )?;
-        }
-
-        if event.name == "session.deleted" {
-            transaction.execute(
-                "WITH RECURSIVE descendants(id) AS (
-                   SELECT ?1 UNION SELECT materialized_session.session_id FROM materialized_session
-                   JOIN descendants ON materialized_session.parent_session_id = descendants.id
-                   WHERE materialized_session.publisher_id = ?2 AND materialized_session.publisher_generation = ?3
-                 ) DELETE FROM semantic_request WHERE publisher_id = ?2 AND publisher_generation = ?3
-                   AND session_id IN descendants",
-                params![session_id, source.id, source.generation],
-            )?;
-            transaction.execute(
-                "WITH RECURSIVE descendants(id) AS (
-                   SELECT ?3 UNION SELECT materialized_session.session_id FROM materialized_session
-                   JOIN descendants ON materialized_session.parent_session_id = descendants.id
-                   WHERE materialized_session.publisher_id = ?1 AND materialized_session.publisher_generation = ?2
-                 ) DELETE FROM materialized_session WHERE publisher_id = ?1 AND publisher_generation = ?2
-                   AND session_id IN descendants",
-                params![source.id, source.generation, session_id],
-            )?;
-        } else {
-            let status = event_status(event).unwrap_or_else(|| {
-                transaction.query_row(
-                    "SELECT status FROM materialized_session WHERE publisher_id = ?1 AND publisher_generation = ?2 AND session_id = ?3",
-                    params![source.id, source.generation, session_id], |row| row.get::<_, String>(0)
-                ).unwrap_or_else(|_| "other".into())
+        let Some(affected_roots) = apply_event_in_transaction(
+            &transaction,
+            source,
+            event,
+            sequence,
+            now_unix_ms,
+            fail_after_mutation,
+        )?
+        else {
+            return Ok(EventReduction {
+                accepted: false,
+                affected_roots: Vec::new(),
             });
-            transaction.execute(
-                "INSERT INTO materialized_session(publisher_id,publisher_generation,session_id,parent_session_id,status,pending_permission,pending_question,event_seq)
-                 VALUES (?1,?2,?3,?4,?5,0,0,?6)
-                 ON CONFLICT(publisher_id,publisher_generation,session_id) DO UPDATE SET
-                   parent_session_id = CASE WHEN ?7 THEN excluded.parent_session_id ELSE materialized_session.parent_session_id END,
-                   status = excluded.status, event_seq = excluded.event_seq",
-                params![source.id, source.generation, session_id, parent, status, sequence, parent_present],
-            )?;
-            if let Some((kind, request_id)) = request_change(event) {
-                if kind.1 {
-                    transaction.execute(
-                        "INSERT OR IGNORE INTO semantic_request VALUES (?1,?2,?3,?4,?5,?6)",
-                        params![
-                            source.id,
-                            source.generation,
-                            session_id,
-                            kind.0,
-                            request_id,
-                            sequence
-                        ],
-                    )?;
-                } else {
-                    transaction.execute(
-                        "DELETE FROM semantic_request WHERE publisher_id = ?1 AND publisher_generation = ?2
-                         AND session_id = ?3 AND request_kind = ?4 AND request_id = ?5",
-                        params![source.id, source.generation, session_id, kind.0, request_id],
-                    )?;
-                }
-            }
-        }
-        transaction.execute(
-            "UPDATE publisher_source SET max_accepted_seq = ?1 WHERE publisher_id = ?2 AND publisher_generation = ?3",
-            params![sequence, source.id, source.generation],
-        )?;
-        transaction.execute(
-            "UPDATE binding SET event_seq = ?1 WHERE publisher_id = ?2 AND publisher_generation = ?3",
-            params![sequence, source.id, source.generation],
-        )?;
-        if fail_after_mutation {
-            return Err(StoreError::Sql(rusqlite::Error::InvalidQuery));
-        }
+        };
         transaction.commit()?;
-        let new_root = root_for_db(&self.connection, source, &event.session_id)?;
-        let mut affected_roots = Vec::new();
-        for root in [old_root, new_root] {
-            if let Some(root) = root.or_else(|| Some(event.session_id.clone())) {
-                if !affected_roots.contains(&root) {
-                    affected_roots.push(root);
-                }
-            }
-        }
         Ok(EventReduction {
             accepted: true,
             affected_roots,
@@ -592,11 +508,13 @@ impl Store {
             .map_err(Into::into)
     }
 
-    pub fn deactivate_event_binding(
+    pub fn detach_event_binding(
         &mut self,
         binding: &BindingId,
         source: &PublisherSource,
         sequence: u64,
+        now_unix_ms: i64,
+        reason: DetachReason,
     ) -> StoreResult<bool> {
         let transaction = self
             .connection
@@ -628,13 +546,18 @@ impl Store {
             return Ok(false);
         }
         transaction.execute(
-            "UPDATE binding SET state='dead', restore_eligible=0 WHERE state='active' AND session_id=?1
+            "UPDATE binding SET state='detached', detached_at_unix_ms=?4,
+                    detach_deadline_unix_ms=?5, detach_reason=?6
+             WHERE state='active' AND session_id=?1
              AND publisher_id=?2 AND publisher_generation=?3",
-            params![binding.session_id, source.id, source.generation],
-        )?;
-        transaction.execute(
-            "UPDATE intent_session SET restore_eligible=0 WHERE session_id=?1",
-            [binding.session_id.as_str()],
+            params![
+                binding.session_id,
+                source.id,
+                source.generation,
+                now_unix_ms,
+                now_unix_ms.saturating_add(DETACH_GRACE_MS),
+                reason.as_str()
+            ],
         )?;
         transaction.execute(
             "UPDATE publisher_source SET max_accepted_seq=?1 WHERE publisher_id=?2 AND publisher_generation=?3",
@@ -642,6 +565,44 @@ impl Store {
         )?;
         transaction.commit()?;
         Ok(true)
+    }
+
+    pub fn binding_is_projectable(
+        &self,
+        binding: &BindingId,
+        now_unix_ms: i64,
+    ) -> StoreResult<bool> {
+        self.connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM binding WHERE session_id=?1
+                 AND op_boot_id=?2 AND op_pid=?3 AND op_starttime_ticks=?4
+                 AND kitty_boot_id=?5 AND kitty_pid=?6 AND kitty_starttime_ticks=?7
+                 AND (state='active' OR (state='detached' AND ?8 < detach_deadline_unix_ms)))",
+                params![
+                    binding.session_id,
+                    binding.opencode.boot_id,
+                    binding.opencode.pid,
+                    binding.opencode.starttime_ticks,
+                    binding.kitty.boot_id,
+                    binding.kitty.pid,
+                    binding.kitty.starttime_ticks,
+                    now_unix_ms,
+                ],
+                |row| row.get(0),
+            )
+            .map_err(Into::into)
+    }
+
+    pub fn expired_detached_roots(&self, now_unix_ms: i64) -> StoreResult<Vec<String>> {
+        let mut statement = self.connection.prepare(
+            "SELECT session_id FROM binding
+             WHERE state='detached' AND detach_deadline_unix_ms <= ?1",
+        )?;
+        let roots = statement
+            .query_map([now_unix_ms], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(Into::into);
+        roots
     }
 
     pub fn event_color(
@@ -711,6 +672,10 @@ impl Store {
         self.fail_next_event = true;
     }
 
+    pub fn fail_next_handoff(&mut self) {
+        self.fail_next_handoff = true;
+    }
+
     pub fn set_binding_location(
         &mut self,
         binding: &BindingId,
@@ -720,7 +685,7 @@ impl Store {
             "UPDATE binding SET workspace = ?1, monitor = ?2,
                 x11_window = COALESCE(?3, x11_window),
                 i3_mark = COALESCE(?4, i3_mark)
-             WHERE state = 'active' AND session_id = ?5 AND op_boot_id = ?6 AND op_pid = ?7
+             WHERE state IN ('active','detached') AND session_id = ?5 AND op_boot_id = ?6 AND op_pid = ?7
                AND op_starttime_ticks = ?8 AND kitty_boot_id = ?9 AND kitty_pid = ?10
                AND kitty_starttime_ticks = ?11",
             params![
@@ -740,22 +705,20 @@ impl Store {
         Ok(())
     }
 
-    pub fn set_binding_state(
+    pub fn set_binding_dead(
         &mut self,
         binding: &BindingId,
-        state: BindingState,
+        now_unix_ms: i64,
+        reason: DeadReason,
     ) -> StoreResult<()> {
-        let state = match state {
-            BindingState::Active => "active",
-            BindingState::Superseded => "superseded",
-            BindingState::Dead => "dead",
-        };
         self.connection.execute(
-            "UPDATE binding SET state = ?1 WHERE session_id = ?2 AND op_boot_id = ?3
-             AND op_pid = ?4 AND op_starttime_ticks = ?5 AND kitty_boot_id = ?6
-             AND kitty_pid = ?7 AND kitty_starttime_ticks = ?8 AND state = 'active'",
+            "UPDATE binding SET state='dead', dead_at_unix_ms=?1, dead_reason=?2
+             WHERE session_id=?3 AND op_boot_id=?4 AND op_pid=?5
+               AND op_starttime_ticks=?6 AND kitty_boot_id=?7 AND kitty_pid=?8
+               AND kitty_starttime_ticks=?9 AND state IN ('active','detached')",
             params![
-                state,
+                now_unix_ms,
+                reason.as_str(),
                 binding.session_id,
                 binding.opencode.boot_id,
                 binding.opencode.pid,
@@ -1213,6 +1176,372 @@ impl Store {
     }
 }
 
+fn owns_active_authority(
+    transaction: &Transaction<'_>,
+    binding: &BindingId,
+    source: &PublisherSource,
+) -> StoreResult<bool> {
+    transaction
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM binding
+             WHERE state = 'active' AND session_id = ?1
+               AND op_boot_id = ?2 AND op_pid = ?3 AND op_starttime_ticks = ?4
+               AND kitty_boot_id = ?5 AND kitty_pid = ?6 AND kitty_starttime_ticks = ?7
+               AND publisher_id = ?8 AND publisher_generation = ?9)",
+            params![
+                binding.session_id,
+                binding.opencode.boot_id,
+                binding.opencode.pid,
+                binding.opencode.starttime_ticks,
+                binding.kitty.boot_id,
+                binding.kitty.pid,
+                binding.kitty.starttime_ticks,
+                source.id,
+                source.generation,
+            ],
+            |row| row.get(0),
+        )
+        .map_err(Into::into)
+}
+
+fn apply_event_in_transaction(
+    transaction: &Transaction<'_>,
+    source: &PublisherSource,
+    event: &EventPayload,
+    sequence: u64,
+    now_unix_ms: i64,
+    fail_after_mutation: bool,
+) -> StoreResult<Option<Vec<String>>> {
+    transaction.execute(
+        "INSERT OR IGNORE INTO publisher_source(publisher_id, publisher_generation) VALUES (?1,?2)",
+        params![source.id, source.generation],
+    )?;
+    let greatest: u64 = transaction.query_row(
+        "SELECT max_accepted_seq FROM publisher_source WHERE publisher_id = ?1 AND publisher_generation = ?2",
+        params![source.id, source.generation],
+        |row| row.get(0),
+    )?;
+    if sequence <= greatest {
+        return Ok(None);
+    }
+    transaction.execute(
+        "INSERT OR IGNORE INTO event_source(publisher_id,publisher_generation) VALUES (?1,?2)",
+        params![source.id, source.generation],
+    )?;
+    let old_root = root_for_db(transaction, source, &event.session_id)?;
+    let payload = &event.payload;
+    let session_id = &event.session_id;
+    transaction.execute(
+        "INSERT INTO intent_session(session_id, created_unix_ms, updated_unix_ms)
+         VALUES (?1, ?2, ?2) ON CONFLICT(session_id) DO UPDATE SET updated_unix_ms = ?2",
+        params![session_id, now_unix_ms],
+    )?;
+    let session_info = if matches!(
+        event.name.as_str(),
+        "session.created" | "session.updated" | "session.deleted"
+    ) {
+        payload.get("info").unwrap_or(payload)
+    } else {
+        payload
+    };
+    let parent_value = ["parentID"].iter().find_map(|name| session_info.get(*name));
+    let parent_present = parent_value.is_some();
+    let parent = parent_value.and_then(|value| value.as_str().map(str::to_owned));
+    let title = string_field(session_info, &["title"]);
+    let project = string_field(session_info, &["directory"]);
+    let branch: Option<&str> = None;
+    if matches!(event.name.as_str(), "session.created" | "session.updated") {
+        transaction.execute(
+            "UPDATE intent_session SET parent_session_id = CASE WHEN ?1 THEN ?2 ELSE parent_session_id END,
+               title = COALESCE(?3, title), project = COALESCE(?4, project),
+               branch = COALESCE(?5, branch), cwd = COALESCE(?4, cwd), updated_unix_ms = ?6
+             WHERE session_id = ?7",
+            params![parent_present, parent, title, project, branch, now_unix_ms, session_id],
+        )?;
+    }
+
+    if event.name == "session.deleted" {
+        transaction.execute(
+            "WITH RECURSIVE descendants(id) AS (
+               SELECT ?1 UNION SELECT materialized_session.session_id FROM materialized_session
+               JOIN descendants ON materialized_session.parent_session_id = descendants.id
+               WHERE materialized_session.publisher_id = ?2 AND materialized_session.publisher_generation = ?3
+             ) DELETE FROM semantic_request WHERE publisher_id = ?2 AND publisher_generation = ?3
+               AND session_id IN descendants",
+            params![session_id, source.id, source.generation],
+        )?;
+        transaction.execute(
+            "WITH RECURSIVE descendants(id) AS (
+               SELECT ?3 UNION SELECT materialized_session.session_id FROM materialized_session
+               JOIN descendants ON materialized_session.parent_session_id = descendants.id
+               WHERE materialized_session.publisher_id = ?1 AND materialized_session.publisher_generation = ?2
+             ) DELETE FROM materialized_session WHERE publisher_id = ?1 AND publisher_generation = ?2
+               AND session_id IN descendants",
+            params![source.id, source.generation, session_id],
+        )?;
+    } else {
+        let status = event_status(event).unwrap_or_else(|| {
+            transaction
+                .query_row(
+                    "SELECT status FROM materialized_session WHERE publisher_id = ?1 AND publisher_generation = ?2 AND session_id = ?3",
+                    params![source.id, source.generation, session_id],
+                    |row| row.get::<_, String>(0),
+                )
+                .unwrap_or_else(|_| "other".into())
+        });
+        transaction.execute(
+            "INSERT INTO materialized_session(publisher_id,publisher_generation,session_id,parent_session_id,status,pending_permission,pending_question,event_seq)
+             VALUES (?1,?2,?3,?4,?5,0,0,?6)
+             ON CONFLICT(publisher_id,publisher_generation,session_id) DO UPDATE SET
+               parent_session_id = CASE WHEN ?7 THEN excluded.parent_session_id ELSE materialized_session.parent_session_id END,
+               status = excluded.status, event_seq = excluded.event_seq",
+            params![source.id, source.generation, session_id, parent, status, sequence, parent_present],
+        )?;
+        if let Some((kind, request_id)) = request_change(event) {
+            if kind.1 {
+                transaction.execute(
+                    "INSERT OR IGNORE INTO semantic_request VALUES (?1,?2,?3,?4,?5,?6)",
+                    params![
+                        source.id,
+                        source.generation,
+                        session_id,
+                        kind.0,
+                        request_id,
+                        sequence
+                    ],
+                )?;
+            } else {
+                transaction.execute(
+                    "DELETE FROM semantic_request WHERE publisher_id = ?1 AND publisher_generation = ?2
+                     AND session_id = ?3 AND request_kind = ?4 AND request_id = ?5",
+                    params![source.id, source.generation, session_id, kind.0, request_id],
+                )?;
+            }
+        }
+    }
+    transaction.execute(
+        "UPDATE publisher_source SET max_accepted_seq = ?1 WHERE publisher_id = ?2 AND publisher_generation = ?3",
+        params![sequence, source.id, source.generation],
+    )?;
+    transaction.execute(
+        "UPDATE binding SET event_seq = ?1 WHERE publisher_id = ?2 AND publisher_generation = ?3",
+        params![sequence, source.id, source.generation],
+    )?;
+    if fail_after_mutation {
+        return Err(StoreError::Sql(rusqlite::Error::InvalidQuery));
+    }
+    let new_root = root_for_db(transaction, source, &event.session_id)?;
+    let mut affected_roots = Vec::new();
+    for root in [old_root, new_root] {
+        if let Some(root) = root.or_else(|| Some(event.session_id.clone())) {
+            if !affected_roots.contains(&root) {
+                affected_roots.push(root);
+            }
+        }
+    }
+    Ok(Some(affected_roots))
+}
+
+fn handoff_validated_binding(
+    transaction: &Transaction<'_>,
+    binding: &BindingId,
+    source: &PublisherSource,
+    now_unix_ms: i64,
+    fail_after_copy: bool,
+    pending_event: Option<(&EventPayload, u64, i64)>,
+    fail_after_event: bool,
+) -> StoreResult<Option<Vec<String>>> {
+    let previous = transaction
+        .query_row(
+            "SELECT publisher_id,publisher_generation,restore_eligible
+             FROM binding WHERE state IN ('active','detached') AND session_id=?1
+               AND op_boot_id=?2 AND op_pid=?3 AND op_starttime_ticks=?4
+               AND kitty_boot_id=?5 AND kitty_pid=?6 AND kitty_starttime_ticks=?7
+               AND NOT (publisher_id=?8 AND publisher_generation=?9)
+             ORDER BY binding_id DESC LIMIT 1",
+            params![
+                binding.session_id,
+                binding.opencode.boot_id,
+                binding.opencode.pid,
+                binding.opencode.starttime_ticks,
+                binding.kitty.boot_id,
+                binding.kitty.pid,
+                binding.kitty.starttime_ticks,
+                source.id,
+                source.generation,
+            ],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, bool>(2)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((old_id, old_generation, restore_eligible)) = previous else {
+        return Ok(None);
+    };
+
+    transaction.execute(
+        "INSERT OR IGNORE INTO materialized_session(
+            publisher_id,publisher_generation,session_id,parent_session_id,status,
+            pending_permission,pending_question,title,project,branch,cost,event_seq)
+         SELECT ?1,?2,session_id,parent_session_id,status,pending_permission,
+                pending_question,title,project,branch,cost,event_seq
+         FROM materialized_session WHERE publisher_id=?3 AND publisher_generation=?4",
+        params![source.id, source.generation, old_id, old_generation],
+    )?;
+    transaction.execute(
+        "INSERT OR IGNORE INTO semantic_request(
+            publisher_id,publisher_generation,session_id,request_kind,request_id,accepted_seq)
+         SELECT ?1,?2,session_id,request_kind,request_id,accepted_seq
+         FROM semantic_request WHERE publisher_id=?3 AND publisher_generation=?4",
+        params![source.id, source.generation, old_id, old_generation],
+    )?;
+    let affected_roots = if let Some((event, sequence, received_unix_ms)) = pending_event {
+        apply_event_in_transaction(
+            transaction,
+            source,
+            event,
+            sequence,
+            received_unix_ms,
+            fail_after_event,
+        )?
+        .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    if fail_after_copy {
+        return Err(StoreError::Sql(rusqlite::Error::InvalidQuery));
+    }
+
+    transaction.execute(
+        "UPDATE binding SET state='superseded',restore_eligible=0,
+            replaced_at_unix_ms=?1,replacement_reason='publisher_handoff'
+         WHERE state IN ('active','detached') AND session_id=?2
+           AND op_boot_id=?3 AND op_pid=?4 AND op_starttime_ticks=?5
+           AND kitty_boot_id=?6 AND kitty_pid=?7 AND kitty_starttime_ticks=?8
+           AND publisher_id=?9 AND publisher_generation=?10",
+        params![
+            now_unix_ms,
+            binding.session_id,
+            binding.opencode.boot_id,
+            binding.opencode.pid,
+            binding.opencode.starttime_ticks,
+            binding.kitty.boot_id,
+            binding.kitty.pid,
+            binding.kitty.starttime_ticks,
+            old_id,
+            old_generation,
+        ],
+    )?;
+    let generation = transaction.query_row(
+        "SELECT COALESCE(MAX(association_generation),0)+1 FROM binding",
+        [],
+        |row| row.get::<_, i64>(0),
+    )?;
+    transaction.execute(
+        "INSERT INTO binding(session_id,op_boot_id,op_pid,op_starttime_ticks,
+            kitty_boot_id,kitty_pid,kitty_starttime_ticks,publisher_id,
+            publisher_generation,association_generation,state,restore_eligible,event_seq,
+            replaced_at_unix_ms,replacement_reason)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,'active',?11,
+            (SELECT max_accepted_seq FROM publisher_source
+             WHERE publisher_id=?8 AND publisher_generation=?9),
+            ?12,'publisher_handoff')",
+        params![
+            binding.session_id,
+            binding.opencode.boot_id,
+            binding.opencode.pid,
+            binding.opencode.starttime_ticks,
+            binding.kitty.boot_id,
+            binding.kitty.pid,
+            binding.kitty.starttime_ticks,
+            source.id,
+            source.generation,
+            generation,
+            restore_eligible,
+            now_unix_ms,
+        ],
+    )?;
+    transaction.execute(
+        "DELETE FROM semantic_request WHERE publisher_id=?1 AND publisher_generation=?2",
+        params![old_id, old_generation],
+    )?;
+    transaction.execute(
+        "DELETE FROM materialized_session WHERE publisher_id=?1 AND publisher_generation=?2",
+        params![old_id, old_generation],
+    )?;
+    transaction.execute(
+        "DELETE FROM event_source WHERE publisher_id=?1 AND publisher_generation=?2",
+        params![old_id, old_generation],
+    )?;
+    transaction.execute(
+        "UPDATE intent_session SET restore_eligible=?1,updated_unix_ms=?2 WHERE session_id=?3",
+        params![restore_eligible, now_unix_ms, binding.session_id],
+    )?;
+    Ok(Some(affected_roots))
+}
+
+fn supersede_conflicts_and_insert(
+    transaction: &Transaction<'_>,
+    binding: &BindingId,
+    source: &PublisherSource,
+    now_unix_ms: i64,
+) -> StoreResult<()> {
+    transaction.execute(
+        "UPDATE binding SET state='superseded',restore_eligible=0
+         WHERE state IN ('active','detached') AND (session_id=?1
+           OR (op_boot_id=?2 AND op_pid=?3 AND op_starttime_ticks=?4)
+           OR (kitty_boot_id=?5 AND kitty_pid=?6 AND kitty_starttime_ticks=?7))",
+        params![
+            binding.session_id,
+            binding.opencode.boot_id,
+            binding.opencode.pid,
+            binding.opencode.starttime_ticks,
+            binding.kitty.boot_id,
+            binding.kitty.pid,
+            binding.kitty.starttime_ticks,
+        ],
+    )?;
+    transaction.execute(
+        "UPDATE intent_session SET restore_eligible=0
+         WHERE session_id IN (SELECT session_id FROM binding WHERE state='superseded')",
+        [],
+    )?;
+    let generation = transaction.query_row(
+        "SELECT COALESCE(MAX(association_generation),0)+1 FROM binding",
+        [],
+        |row| row.get::<_, i64>(0),
+    )?;
+    transaction.execute(
+        "INSERT INTO binding(session_id,op_boot_id,op_pid,op_starttime_ticks,
+            kitty_boot_id,kitty_pid,kitty_starttime_ticks,publisher_id,
+            publisher_generation,association_generation,state,restore_eligible,event_seq)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,'active',1,
+            (SELECT max_accepted_seq FROM publisher_source
+             WHERE publisher_id=?8 AND publisher_generation=?9))",
+        params![
+            binding.session_id,
+            binding.opencode.boot_id,
+            binding.opencode.pid,
+            binding.opencode.starttime_ticks,
+            binding.kitty.boot_id,
+            binding.kitty.pid,
+            binding.kitty.starttime_ticks,
+            source.id,
+            source.generation,
+            generation,
+        ],
+    )?;
+    transaction.execute(
+        "UPDATE intent_session SET restore_eligible=1,updated_unix_ms=?1 WHERE session_id=?2",
+        params![now_unix_ms, binding.session_id],
+    )?;
+    Ok(())
+}
+
 fn session_row_from(row: &Row<'_>) -> rusqlite::Result<SessionRow> {
     let status = intent_status_from_database(&row.get::<_, String>(6)?)?;
     let semantic_status = row.get::<_, Option<String>>(12)?;
@@ -1399,7 +1728,14 @@ mod tests {
         )
         .unwrap();
         db.execute(
-            "INSERT INTO binding(binding_id, session_id, op_boot_id, op_pid, op_starttime_ticks, kitty_boot_id, kitty_pid, kitty_starttime_ticks, publisher_id, publisher_generation, association_generation, state, restore_eligible, event_seq, workspace) VALUES (?1, ?2, 'boot', ?1, ?1, 'boot', ?3, ?1, 'publisher', 'generation', ?1, ?4, 1, 1, ?5)",
+            "INSERT INTO binding(binding_id, session_id, op_boot_id, op_pid, op_starttime_ticks,
+                kitty_boot_id, kitty_pid, kitty_starttime_ticks, publisher_id,
+                publisher_generation, association_generation, state, restore_eligible,
+                event_seq, workspace, dead_at_unix_ms, dead_reason)
+             VALUES (?1, ?2, 'boot', ?1, ?1, 'boot', ?3, ?1, 'publisher',
+                'generation', ?1, ?4, 1, 1, ?5,
+                CASE WHEN ?4='dead' THEN 1 END,
+                CASE WHEN ?4='dead' THEN 'collector_absent' END)",
             params![binding_id, session_id, kitty_pid, binding_state, workspace],
         )
         .unwrap();
@@ -1437,9 +1773,12 @@ mod tests {
         db.execute(
             "INSERT INTO binding(binding_id, session_id, op_boot_id, op_pid, op_starttime_ticks,
                 kitty_boot_id, kitty_pid, kitty_starttime_ticks, publisher_id,
-                publisher_generation, association_generation, state, restore_eligible)
+                publisher_generation, association_generation, state, restore_eligible,
+                dead_at_unix_ms, dead_reason)
              VALUES (?1, ?2, 'restore-boot', ?1, ?1, 'restore-boot', ?3, ?1,
-                'restore-publisher', 'generation', ?1, ?4, ?5)",
+                'restore-publisher', 'generation', ?1, ?4, ?5,
+                CASE WHEN ?4='dead' THEN 1 END,
+                CASE WHEN ?4='dead' THEN 'collector_absent' END)",
             params![binding_id, session_id, kitty_pid, state, restore_eligible],
         )
         .unwrap();
@@ -1977,7 +2316,7 @@ mod tests {
     }
 
     #[test]
-    fn event_admission_allows_first_pending_active_and_new_generation_but_rejects_old_bindings() {
+    fn event_reduction_requires_validated_active_authority() {
         fn event() -> EventPayload {
             EventPayload {
                 name: "session.status".into(),
@@ -2000,16 +2339,18 @@ mod tests {
         let mut pending = Store::in_memory(0).unwrap();
         let pending_binding = binding(1);
         assert!(
-            pending
+            !pending
                 .reduce_event(&pending_binding, &source, &event(), 1, 0)
                 .unwrap()
                 .accepted
         );
-        assert!(
+        assert_eq!(
             pending
-                .reduce_event(&pending_binding, &source, &event(), 2, 1)
-                .unwrap()
-                .accepted
+                .test_connection()
+                .query_row("SELECT COUNT(*) FROM publisher_source", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            0
         );
 
         let mut active = Store::in_memory(0).unwrap();
@@ -2064,7 +2405,7 @@ mod tests {
         );
         let next_source = PublisherSource::new("publisher", "generation-b");
         assert!(
-            new_generation
+            !new_generation
                 .reduce_event(&binding(1), &next_source, &event(), 1, 0)
                 .unwrap()
                 .accepted
@@ -2080,6 +2421,10 @@ mod tests {
             ProcessIdentity::new("boot", 101, 1),
         );
         let source = PublisherSource::new("publisher", "generation");
+        store.ensure_session("ses-root", 0).unwrap();
+        add_binding(
+            &store, 1, "ses-root", "active", None, "idle", false, false, 3,
+        );
         let event = EventPayload {
             name: "session.status".into(),
             session_id: "ses-root".into(),
@@ -2089,13 +2434,13 @@ mod tests {
             }),
         };
         store.fail_next_event_reduction();
-        assert!(store.reduce_event(&binding, &source, &event, 1, 0).is_err());
+        assert!(store.reduce_event(&binding, &source, &event, 2, 0).is_err());
         let db = store.test_connection();
         assert_eq!(
             db.query_row("SELECT COUNT(*) FROM publisher_source", [], |row| row
                 .get::<_, u64>(0))
                 .unwrap(),
-            0
+            1
         );
         assert_eq!(
             db.query_row("SELECT COUNT(*) FROM event_source", [], |row| row
@@ -2109,7 +2454,7 @@ mod tests {
                 0
             ))
             .unwrap(),
-            0
+            1
         );
     }
 }

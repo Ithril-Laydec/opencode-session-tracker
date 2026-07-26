@@ -38,6 +38,7 @@ impl Color {
     }
 }
 const LIVENESS_TIMEOUT_SECONDS: u64 = 30;
+pub const DETACH_GRACE_MS: i64 = 5_000;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct BindingId {
@@ -63,8 +64,24 @@ impl BindingId {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BindingState {
     Active,
+    Detached,
     Superseded,
     Dead,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DeadReason {
+    CollectorAbsent,
+    LivenessTimeout,
+}
+
+impl DeadReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::CollectorAbsent => "collector_absent",
+            Self::LivenessTimeout => "liveness_timeout",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -151,17 +168,24 @@ impl DomainReducer {
         owner: PublisherSource,
         now: u64,
     ) -> ActivationResult {
-        if self.is_revoked_association(&id) {
+        if self.is_revoked_association(&id)
+            && !self.bindings.iter().any(|binding| {
+                binding.id == id
+                    && matches!(binding.state, BindingState::Active | BindingState::Detached)
+            })
+        {
             return ActivationResult::Revoked;
         }
         if let Some(binding) = self.bindings.iter_mut().find(|binding| {
-            binding.id == id && binding.owner == owner && binding.state == BindingState::Active
+            binding.id == id
+                && binding.owner == owner
+                && matches!(binding.state, BindingState::Active | BindingState::Detached)
         }) {
             binding.last_liveness_ok = now;
             return ActivationResult::Accepted;
         }
         for binding in &mut self.bindings {
-            if binding.state == BindingState::Active
+            if matches!(binding.state, BindingState::Active | BindingState::Detached)
                 && (binding.id.kitty == id.kitty
                     || binding.id.opencode == id.opencode
                     || binding.id.session_id == id.session_id)
@@ -187,6 +211,16 @@ impl DomainReducer {
             .rev()
             .find(|binding| binding.id == *id)
             .map(|binding| binding.state)
+    }
+
+    pub fn restore_detached(&mut self, id: &BindingId, owner: &PublisherSource) -> bool {
+        let Some(binding) = self.bindings.iter_mut().rev().find(|binding| {
+            binding.id == *id && binding.owner == *owner && binding.state == BindingState::Active
+        }) else {
+            return false;
+        };
+        binding.state = BindingState::Detached;
+        true
     }
 
     pub fn report_liveness(&mut self, id: &BindingId, now: u64, is_live: bool) {
@@ -216,7 +250,7 @@ impl DomainReducer {
 
     pub fn expire_liveness(&mut self, now: u64) {
         for binding in &mut self.bindings {
-            if binding.state == BindingState::Active
+            if matches!(binding.state, BindingState::Active | BindingState::Detached)
                 && now.saturating_sub(binding.last_liveness_ok) >= LIVENESS_TIMEOUT_SECONDS
             {
                 binding.state = BindingState::Dead;
@@ -305,7 +339,7 @@ impl DomainReducer {
         if self.accept_sequence(source, sequence) != ObservationResult::Accepted {
             return ObservationResult::Duplicate;
         }
-        self.bindings[binding_index].restore_eligible = false;
+        self.bindings[binding_index].state = BindingState::Detached;
         ObservationResult::Accepted
     }
 
@@ -329,10 +363,10 @@ impl DomainReducer {
     }
 
     fn active_binding_mut(&mut self, id: &BindingId) -> Option<&mut Binding> {
-        self.bindings
-            .iter_mut()
-            .rev()
-            .find(|binding| binding.id == *id && binding.state == BindingState::Active)
+        self.bindings.iter_mut().rev().find(|binding| {
+            binding.id == *id
+                && matches!(binding.state, BindingState::Active | BindingState::Detached)
+        })
     }
 
     fn owned_active_binding_index(
@@ -569,7 +603,8 @@ mod tests {
             reducer.goodbye(&y, y_owner.clone(), 2),
             ObservationResult::Accepted
         );
-        assert!(!reducer.restore_eligible(&y));
+        assert_eq!(reducer.state(&y), Some(BindingState::Detached));
+        assert!(reducer.restore_eligible(&y));
         assert_eq!(
             reducer.update_location(
                 &x,

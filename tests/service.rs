@@ -18,7 +18,7 @@ use session_reconciler::{
     ipc::{ProcessDto, PublisherEnvelope, PublisherIdentity, PublisherKind},
     rpc::{ReplyEnvelope, RpcOperation},
     service::{
-        command_channel, reconcile_liveness, run_daemon_until_shutdown,
+        command_channel, dispatch_publisher, reconcile_liveness, run_daemon_until_shutdown,
         run_daemon_until_shutdown_with_liveness, run_until_shutdown, Clock, LivenessSource,
         QueueResult, ReconciliationSchedule, ServiceError, SnapshotPublishOutcome,
         SnapshotPublisher, SnapshotRetryState, SnapshotWriter, ACTOR_QUEUE_CAPACITY,
@@ -428,7 +428,7 @@ async fn v3_startup_fails_closed_without_source_then_retries_the_whole_migration
             0
         ))
         .unwrap(),
-        4
+        5
     );
     assert_eq!(
         db.query_row(
@@ -550,7 +550,7 @@ fn publisher(kind: PublisherKind, sequence: u64, payload: serde_json::Value) -> 
         },
         opencode: ProcessDto {
             boot_id: "550e8400-e29b-41d4-a716-446655440003".into(),
-            pid: 10,
+            pid: std::process::id(),
             starttime_ticks: 100,
         },
         kitty: Some(ProcessDto {
@@ -568,7 +568,11 @@ fn publisher(kind: PublisherKind, sequence: u64, payload: serde_json::Value) -> 
 fn binding() -> BindingId {
     BindingId::new(
         "ses-root",
-        ProcessIdentity::new("550e8400-e29b-41d4-a716-446655440003", 10, 100),
+        ProcessIdentity::new(
+            "550e8400-e29b-41d4-a716-446655440003",
+            std::process::id(),
+            100,
+        ),
         ProcessIdentity::new("550e8400-e29b-41d4-a716-446655440003", 20, 200),
     )
 }
@@ -576,7 +580,11 @@ fn binding() -> BindingId {
 fn alternate_binding() -> BindingId {
     BindingId::new(
         "ses-root",
-        ProcessIdentity::new("550e8400-e29b-41d4-a716-446655440003", 11, 101),
+        ProcessIdentity::new(
+            "550e8400-e29b-41d4-a716-446655440003",
+            std::process::id(),
+            101,
+        ),
         ProcessIdentity::new("550e8400-e29b-41d4-a716-446655440003", 21, 201),
     )
 }
@@ -913,8 +921,9 @@ async fn wait_for_socket(socket_path: &Path) {
 }
 
 #[test]
-fn bounded_actor_queue_drops_publishers_but_rejects_requests_when_full() {
+fn production_bridge_submission_records_a_bounded_drop_when_actor_queue_is_full() {
     let (sender, _receiver) = command_channel();
+    let metrics = RuntimeMetrics::default();
 
     for _ in 0..ACTOR_QUEUE_CAPACITY {
         assert_eq!(
@@ -923,7 +932,32 @@ fn bounded_actor_queue_drops_publishers_but_rejects_requests_when_full() {
         );
     }
 
-    assert_eq!(sender.submit_publisher(Command::Tick), QueueResult::Dropped);
+    let reply = dispatch_publisher(
+        &sender,
+        &metrics,
+        publisher(
+            PublisherKind::Event,
+            1,
+            self_contained_event("session.status"),
+        ),
+    );
+    assert!(reply.ok);
+    let mut actor = Actor::new_with_metrics(Store::in_memory(0).unwrap(), "generation", metrics);
+    let (reply_sender, reply_receiver) = std::sync::mpsc::channel();
+    actor
+        .handle(
+            Command::Rpc {
+                request_id: "status".into(),
+                operation: RpcOperation::Status {},
+                reply: reply_sender,
+            },
+            Timestamp {
+                monotonic_seconds: 0,
+                unix_ms: 0,
+            },
+        )
+        .unwrap();
+    assert_eq!(reply_receiver.recv().unwrap().data["dropped_messages"], 1);
     assert_eq!(sender.submit_request(Command::Tick), QueueResult::QueueFull);
 }
 
@@ -1324,22 +1358,67 @@ async fn managed_daemon_drops_invalid_publishers_and_keeps_valid_events_fatal_se
         status.ok && status.data["accepted_messages"] == 2
     })
     .await;
-    tokio::time::timeout(Duration::from_secs(2), async {
-        loop {
-            if read_snapshot(&snapshot_path)["slots"]
-                .as_object()
-                .unwrap()
-                .is_empty()
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("valid goodbye must remove the projected slot within the bounded poll");
+    assert!(read_snapshot(&snapshot_path)["slots"]
+        .as_object()
+        .unwrap()
+        .contains_key("3"));
 
     shutdown.send(()).unwrap();
+    daemon.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn unix_peer_pid_rejects_forged_publisher_before_state_and_matching_peer_proceeds() {
+    let runtime = TempDir::new();
+    let config = managed_config(&runtime);
+    let socket_path = config.runtime_dir.join("reconciler.sock");
+    let data_path = config.data_path.clone();
+    let (shutdown, daemon) = start_managed_daemon(config);
+    wait_for_socket(&socket_path).await;
+    let initial = wait_for_daemon_status(
+        &socket_path,
+        "{\"v\":1,\"kind\":\"request\",\"request_id\":\"550e8400-e29b-41d4-a716-446655440000\",\"op\":\"status\",\"args\":{}}\n",
+    )
+    .await;
+    let initial_state = materialized_counts(&data_path);
+
+    let mut forged = publisher(
+        PublisherKind::Event,
+        1,
+        self_contained_event("permission.asked"),
+    );
+    forged.publisher.id = "550e8400-e29b-41d4-a716-446655440020".into();
+    forged.publisher.generation = "550e8400-e29b-41d4-a716-446655440021".into();
+    forged.opencode.pid = std::process::id() + 1;
+    transact_publisher(&socket_path, forged).await;
+    let rejected = wait_for_status(&socket_path, |status| {
+        status.data["dropped_invalid_publisher"] == 1
+    })
+    .await;
+    assert_eq!(
+        rejected.data["accepted_messages"],
+        initial.data["accepted_messages"]
+    );
+    assert_eq!(materialized_counts(&data_path), initial_state);
+
+    transact_publisher(
+        &socket_path,
+        publisher(
+            PublisherKind::Event,
+            1,
+            self_contained_event("permission.asked"),
+        ),
+    )
+    .await;
+    wait_for_fingerprint(&data_path, |state| {
+        state.table_counts[2] == 1 && state.table_counts[4] == 1 && state.table_counts[5] == 1
+    })
+    .await;
+    let accepted =
+        wait_for_status(&socket_path, |status| status.data["accepted_messages"] == 1).await;
+    assert_eq!(accepted.data["dropped_invalid_publisher"], 1);
+
+    let _ = shutdown.send(());
     daemon.await.unwrap().unwrap();
 }
 
@@ -1382,11 +1461,36 @@ async fn service_still_reports_unexpected_publisher_actor_failures() {
     let snapshot_path = runtime.path().join("polybar-snapshot.json");
     let mut actor = Actor::new(Store::in_memory(0).unwrap(), "generation-invalid-publisher");
     let (sender, receiver) = command_channel();
+    actor
+        .handle(
+            Command::Publisher(publisher(
+                PublisherKind::Event,
+                1,
+                self_contained_event("session.status"),
+            )),
+            Timestamp {
+                monotonic_seconds: 0,
+                unix_ms: 0,
+            },
+        )
+        .unwrap();
+    actor
+        .handle(
+            Command::Liveness {
+                binding: binding(),
+                outcome: CollectorOutcome::Live(Location::new(3, "DP-1")),
+            },
+            Timestamp {
+                monotonic_seconds: 1,
+                unix_ms: 1_000,
+            },
+        )
+        .unwrap();
     actor.fail_next_event_reduction();
     assert_eq!(
         sender.submit_publisher(Command::Publisher(publisher(
             PublisherKind::Event,
-            1,
+            2,
             serde_json::json!({
                 "name": "session.status",
                 "session_id": "ses-root",
@@ -1552,7 +1656,7 @@ async fn scheduled_liveness_promotes_a_pending_event_only_after_a_live_collector
     .await
     .unwrap();
 
-    assert_eq!(actor.active_bindings(), vec![binding()]);
+    assert_eq!(actor.physically_active_bindings(), vec![binding()]);
     actor
         .handle(
             Command::Publisher(publisher(
@@ -1654,10 +1758,23 @@ fn snapshot_retry_state_uses_the_required_one_two_five_then_sixty_second_backoff
 }
 
 #[test]
-fn status_surfaces_snapshot_failure_metrics_and_retry_state() {
+fn status_surfaces_measured_snapshot_bridge_drop_and_collector_failure_metrics() {
     let metrics = RuntimeMetrics::default();
     metrics.record_snapshot_failure();
+    metrics.record_bridge_drop();
     let mut actor = Actor::new_with_metrics(Store::in_memory(0).unwrap(), "generation", metrics);
+    actor
+        .handle(
+            Command::Liveness {
+                binding: binding(),
+                outcome: CollectorOutcome::TransientError,
+            },
+            Timestamp {
+                monotonic_seconds: 0,
+                unix_ms: 0,
+            },
+        )
+        .unwrap();
     let (sender, receiver) = std::sync::mpsc::channel();
 
     actor
@@ -1677,6 +1794,8 @@ fn status_surfaces_snapshot_failure_metrics_and_retry_state() {
     let reply = receiver.recv().unwrap();
     assert_eq!(reply.data["snapshot_failures"], 1);
     assert_eq!(reply.data["snapshot_retry_pending"], true);
+    assert_eq!(reply.data["dropped_messages"], 1);
+    assert_eq!(reply.data["collector_failures"], 1);
 }
 
 #[test]

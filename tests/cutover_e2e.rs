@@ -107,11 +107,11 @@ fn seed_dead_restore_candidate(path: &Path) {
                 session_id, op_boot_id, op_pid, op_starttime_ticks,
                 kitty_boot_id, kitty_pid, kitty_starttime_ticks,
                 publisher_id, publisher_generation, association_generation,
-                state, restore_eligible, workspace, monitor
+                state, restore_eligible, workspace, monitor, dead_at_unix_ms, dead_reason
              ) VALUES (
                 'ses-legacy', 'restore-boot', 1, 1, 'restore-boot', 2, 2,
                 'restore-publisher', 'restore-generation', 1,
-                'dead', 1, 13, 'DP-1'
+                'dead', 1, 13, 'DP-1', 1, 'collector_absent'
              );",
         )
         .unwrap();

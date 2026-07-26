@@ -8,7 +8,10 @@ use std::{
 };
 
 use session_reconciler::{
-    ipc::{IpcConfig, IpcServer, ProcessDto, PublisherEnvelope, PublisherIdentity, PublisherKind},
+    ipc::{
+        FixedPeerCredentials, IpcConfig, IpcServer, ProcessDto, PublisherEnvelope,
+        PublisherIdentity, PublisherKind,
+    },
     rpc::ReplyEnvelope,
 };
 
@@ -36,6 +39,7 @@ impl Drop for TempSocket {
 }
 
 fn event(name: &str, session: &str, sequence: u64) -> serde_json::Value {
+    let opencode_pid = std::process::id();
     let payload = match name {
         "session.created" | "session.updated" | "session.deleted" => serde_json::json!({
             "info": {"id":session,"projectID":"project","directory":"/project","title":"title","version":"1","time":{"created":1,"updated":2}}
@@ -62,10 +66,65 @@ fn event(name: &str, session: &str, sequence: u64) -> serde_json::Value {
     serde_json::json!({
         "v":1,"kind":"event","request_id":"550e8400-e29b-41d4-a716-446655440000",
         "publisher":{"id":"550e8400-e29b-41d4-a716-446655440001","generation":"550e8400-e29b-41d4-a716-446655440002","seq":sequence},
-        "opencode":{"boot_id":"550e8400-e29b-41d4-a716-446655440003","pid":10,"starttime_ticks":100},
+        "opencode":{"boot_id":"550e8400-e29b-41d4-a716-446655440003","pid":opencode_pid,"starttime_ticks":100},
         "kitty":{"boot_id":"550e8400-e29b-41d4-a716-446655440003","pid":20,"starttime_ticks":200},"session_id":session,"profile":"personal","cwd":"/project",
         "payload":{"name":name,"session_id":session,"payload":payload}
     })
+}
+
+#[test]
+fn unix_peer_pid_must_match_claimed_opencode_pid_before_publisher_handoff() {
+    let temporary = TempSocket::new();
+    let socket = temporary.socket();
+    let server = IpcServer::bind(IpcConfig::for_runtime(&temporary.0)).unwrap();
+    let peer_pid = std::process::id();
+    let thread = thread::spawn(move || {
+        let mut accepted_pids = Vec::new();
+        for _ in 0..2 {
+            server
+                .serve_publisher_with(&mut (), |message| {
+                    accepted_pids.push(message.opencode.pid);
+                    ReplyEnvelope::accepted(message.request_id, serde_json::json!({}))
+                })
+                .unwrap();
+        }
+        (accepted_pids, server.take_invalid_publisher_messages())
+    });
+
+    let mut forged = event("session.status", "ses_forged", 1);
+    forged["opencode"]["pid"] = serde_json::json!(peer_pid + 1);
+    send_oneway(&socket, forged);
+    send_oneway(&socket, event("session.status", "ses_owned", 1));
+
+    assert_eq!(thread.join().unwrap(), (vec![peer_pid], 1));
+}
+
+#[test]
+fn explicit_peer_credential_fixture_drives_the_same_publisher_gate() {
+    let temporary = TempSocket::new();
+    let socket = temporary.socket();
+    let server = IpcServer::bind(IpcConfig::for_runtime(&temporary.0)).unwrap();
+    let thread = thread::spawn(move || {
+        let mut accepted = false;
+        server
+            .serve_message_with_requests_using(
+                &mut (),
+                &FixedPeerCredentials::new(42),
+                |message| {
+                    accepted = true;
+                    ReplyEnvelope::accepted(message.request_id, serde_json::json!({}))
+                },
+                |_| unreachable!(),
+            )
+            .unwrap();
+        (accepted, server.take_invalid_publisher_messages())
+    });
+
+    let mut message = event("session.status", "ses_fixture", 1);
+    message["opencode"]["pid"] = serde_json::json!(42);
+    send_oneway(&socket, message);
+
+    assert_eq!(thread.join().unwrap(), (true, 0));
 }
 
 fn send_oneway(socket: &Path, value: serde_json::Value) {
@@ -148,6 +207,71 @@ fn malformed_event_drops_once_without_reserving_and_corrected_sequence_proceeds(
     send_oneway(&socket, malformed);
     send_oneway(&socket, event("session.status", "ses_oneway", 1));
     assert_eq!(thread.join().unwrap(), vec![1]);
+}
+
+#[test]
+fn detach_and_legacy_goodbye_are_admitted_but_unknown_kinds_are_rejected_before_handoff() {
+    let temporary = TempSocket::new();
+    let socket = temporary.socket();
+    let server = IpcServer::bind(IpcConfig::for_runtime(&temporary.0)).unwrap();
+    let thread = thread::spawn(move || {
+        let mut accepted = Vec::new();
+        for _ in 0..4 {
+            server
+                .serve_publisher_with(&mut (), |message| {
+                    accepted.push(message.kind);
+                    ReplyEnvelope::accepted(message.request_id, serde_json::json!({}))
+                })
+                .unwrap();
+        }
+        (accepted, server.take_invalid_publisher_messages())
+    });
+
+    let mut detach = event("session.idle", "ses_detach", 1);
+    detach["kind"] = serde_json::json!("detach");
+    detach["payload"] = serde_json::json!({"reason":"generic_dispose"});
+    send_oneway(&socket, detach);
+
+    let mut goodbye = event("session.idle", "ses_detach", 2);
+    goodbye["kind"] = serde_json::json!("goodbye");
+    goodbye["payload"] = serde_json::json!({"disable_restore":true});
+    send_oneway(&socket, goodbye);
+
+    let mut deprecated_false = event("session.idle", "ses_detach", 3);
+    deprecated_false["kind"] = serde_json::json!("goodbye");
+    deprecated_false["payload"] = serde_json::json!({"disable_restore":false});
+    send_oneway(&socket, deprecated_false);
+
+    let mut future = event("session.idle", "ses_detach", 4);
+    future["kind"] = serde_json::json!("future_detach_v2");
+    future["payload"] = serde_json::json!({});
+    send_oneway(&socket, future);
+
+    let (accepted, invalid) = thread.join().unwrap();
+    assert_eq!(
+        accepted,
+        vec![
+            PublisherKind::Detach,
+            PublisherKind::Goodbye,
+            PublisherKind::Goodbye
+        ]
+    );
+    assert_eq!(invalid, 1);
+}
+
+#[test]
+fn shared_typescript_detach_golden_decodes_and_validates_at_the_rust_boundary() {
+    let envelope: PublisherEnvelope =
+        serde_json::from_str(include_str!("fixtures/detach-v1.ndjson")).unwrap();
+
+    assert_eq!(envelope.kind, PublisherKind::Detach);
+    assert_eq!(envelope.publisher.seq, 2);
+    assert_eq!(envelope.session_id, "ses_golden");
+    assert_eq!(
+        envelope.payload,
+        serde_json::json!({"reason":"generic_dispose"})
+    );
+    envelope.validate().unwrap();
 }
 
 #[test]

@@ -188,6 +188,18 @@ impl CommandSender {
         }
     }
 
+    pub fn submit_publisher_observed(
+        &self,
+        command: Command,
+        metrics: &RuntimeMetrics,
+    ) -> QueueResult {
+        let result = self.submit_publisher(command);
+        if result == QueueResult::Dropped {
+            metrics.record_bridge_drop();
+        }
+        result
+    }
+
     pub fn submit_request(&self, command: Command) -> QueueResult {
         match self.sender.try_send(command) {
             Ok(()) => QueueResult::Accepted,
@@ -516,7 +528,7 @@ fn spawn_publisher_bridge(
         while running.load(Ordering::Acquire) {
             match ipc.serve_message_with_requests(
                 &mut (),
-                |message| dispatch_publisher(&sender, message),
+                |message| dispatch_publisher(&sender, &metrics, message),
                 |request| dispatch_rpc(&sender, request),
             ) {
                 Ok(()) => {
@@ -533,12 +545,13 @@ fn spawn_publisher_bridge(
     })
 }
 
-fn dispatch_publisher(
+pub fn dispatch_publisher(
     sender: &CommandSender,
+    metrics: &RuntimeMetrics,
     message: crate::ipc::PublisherEnvelope,
 ) -> ReplyEnvelope {
     let request_id = message.request_id.clone();
-    let _ = sender.submit_publisher(Command::Publisher(message));
+    let _ = sender.submit_publisher_observed(Command::Publisher(message), metrics);
     // This value is never written for publisher traffic; the shared listener
     // uses it only to retain the callback's existing type.
     ReplyEnvelope::accepted(request_id, serde_json::json!({}))

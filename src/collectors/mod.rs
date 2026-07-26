@@ -80,7 +80,10 @@ pub fn apply_liveness(
 ) -> StoreResult<()> {
     match report {
         CollectorOutcome::Live(location) => {
-            if reducer.state(binding) == Some(BindingState::Active) {
+            if matches!(
+                reducer.state(binding),
+                Some(BindingState::Active | BindingState::Detached)
+            ) {
                 match i3::observe_location(
                     reducer.location(binding).as_ref(),
                     CollectorOutcome::Live(location),

@@ -119,7 +119,7 @@ export function createSessionTrackerPlugin(
   return { id: "session-tracker", server }
 }
 
-type PublisherKind = "event" | "goodbye"
+type PublisherKind = "event" | "detach"
 type PublisherMessage = {
   v: 1
   kind: PublisherKind
@@ -236,9 +236,9 @@ export class SessionObservationPublisher {
     this.stopped = true
     this.queue.length = 0
     if (this.lastSessionId) {
-      // Drop queued events immediately. A goodbye is the sole deterministic
-      // shutdown message and may follow an already in-flight write naturally.
-      this.queue.push(this.message("goodbye", this.lastSessionId, { disable_restore: true }))
+      // Drop queued events immediately. Detach is nonterminal and may follow
+      // an already in-flight write naturally.
+      this.queue.push(this.message("detach", this.lastSessionId, { reason: "generic_dispose" }))
       this.startDrain()
     }
   }

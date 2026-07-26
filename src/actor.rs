@@ -13,10 +13,10 @@ use sha2::{Digest, Sha256};
 use crate::{
     collectors::{apply_liveness, CollectorOutcome},
     domain::{
-        ActivationResult, BindingId, BindingState, Color, DomainReducer, Location,
+        ActivationResult, BindingId, BindingState, Color, DeadReason, DomainReducer, Location,
         ObservationResult, ProcessIdentity, PublisherSource,
     },
-    ipc::{GoodbyePayload, PublisherEnvelope, PublisherKind},
+    ipc::{DetachPayload, DetachReason, GoodbyePayload, PublisherEnvelope, PublisherKind},
     paging::{PageFilters, PageOperation, PageRegistry, PageRows, PagingError},
     rpc::{
         paging_v1_capabilities, ReplyEnvelope, RpcOperation, StatusCapabilities, StatusData,
@@ -25,6 +25,8 @@ use crate::{
     snapshot::{Slot, Snapshot},
     store::{Store, StoreError},
 };
+
+const MAX_PENDING_PUBLISHERS: usize = 1_024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Timestamp {
@@ -42,6 +44,8 @@ struct RuntimeMetricsInner {
     publisher_accepted: AtomicU64,
     publisher_rejected: AtomicU64,
     dropped_invalid_publisher: AtomicU64,
+    dropped_messages: AtomicU64,
+    collector_failures: AtomicU64,
     ipc_reply_failures: AtomicU64,
     snapshot_failures: AtomicU64,
     snapshot_retry_pending: AtomicBool,
@@ -76,6 +80,24 @@ impl RuntimeMetrics {
 
     pub fn dropped_invalid_publisher(&self) -> u64 {
         self.inner.dropped_invalid_publisher.load(Ordering::Relaxed)
+    }
+
+    pub fn record_bridge_drop(&self) {
+        self.inner.dropped_messages.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn dropped_messages(&self) -> u64 {
+        self.inner.dropped_messages.load(Ordering::Relaxed)
+    }
+
+    pub fn record_collector_failure(&self) {
+        self.inner
+            .collector_failures
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn collector_failures(&self) -> u64 {
+        self.inner.collector_failures.load(Ordering::Relaxed)
     }
 
     pub fn record_ipc_reply_failures(&self, failures: u64) {
@@ -125,7 +147,7 @@ pub enum Command {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct ActiveSource {
+struct ProjectablePublisher {
     binding: BindingId,
     source: PublisherSource,
 }
@@ -149,7 +171,7 @@ pub struct Actor {
     daemon_generation: String,
     bindings: Vec<BindingId>,
     pending: Vec<PendingAssociation>,
-    active_sources: Vec<ActiveSource>,
+    projectable_publishers: Vec<ProjectablePublisher>,
     dirty_roots: Vec<String>,
     root_slots: BTreeMap<String, (String, Slot)>,
     projection_initialized: bool,
@@ -163,6 +185,15 @@ struct PendingAssociation {
     source: PublisherSource,
     profile: String,
     cwd: String,
+    durable_state: Option<BindingState>,
+    event: Option<PendingEvent>,
+}
+
+#[derive(Clone)]
+struct PendingEvent {
+    payload: crate::ipc::EventPayload,
+    sequence: u64,
+    received_unix_ms: i64,
 }
 
 impl Actor {
@@ -181,7 +212,7 @@ impl Actor {
             daemon_generation: daemon_generation.into(),
             bindings: Vec::new(),
             pending: Vec::new(),
-            active_sources: Vec::new(),
+            projectable_publishers: Vec::new(),
             dirty_roots: Vec::new(),
             root_slots: BTreeMap::new(),
             projection_initialized: false,
@@ -200,13 +231,15 @@ impl Actor {
         metrics: RuntimeMetrics,
     ) -> Result<Self, ActorError> {
         let pending = store
-            .active_associations()?
+            .recoverable_liveness_associations()?
             .into_iter()
             .map(|association| PendingAssociation {
                 binding: association.binding,
                 source: association.source,
                 profile: association.profile,
                 cwd: association.cwd,
+                durable_state: Some(association.state),
+                event: None,
             })
             .collect();
         Ok(Self {
@@ -215,7 +248,7 @@ impl Actor {
             daemon_generation: daemon_generation.into(),
             bindings: Vec::new(),
             pending,
-            active_sources: Vec::new(),
+            projectable_publishers: Vec::new(),
             dirty_roots: Vec::new(),
             root_slots: BTreeMap::new(),
             projection_initialized: false,
@@ -228,6 +261,9 @@ impl Actor {
         match command {
             Command::Publisher(message) => self.handle_publisher(message, now),
             Command::Liveness { binding, outcome } => {
+                if outcome == CollectorOutcome::TransientError {
+                    self.metrics.record_collector_failure();
+                }
                 if let Some(index) = self
                     .pending
                     .iter()
@@ -252,14 +288,18 @@ impl Actor {
                     CollectorOutcome::Absent
                         if self.reducer.state(&binding) == Some(BindingState::Dead) =>
                     {
-                        self.store.set_binding_state(&binding, BindingState::Dead)?;
+                        self.store.set_binding_dead(
+                            &binding,
+                            now.unix_ms,
+                            DeadReason::CollectorAbsent,
+                        )?;
                     }
                     CollectorOutcome::Live(_)
                     | CollectorOutcome::Absent
                     | CollectorOutcome::TransientError => {}
                 }
                 if self.reducer.state(&binding) == Some(BindingState::Dead) {
-                    self.active_sources
+                    self.projectable_publishers
                         .retain(|active| active.binding != binding);
                 }
                 self.dirty_roots.push(binding.session_id.clone());
@@ -267,10 +307,16 @@ impl Actor {
             }
             Command::Tick => {
                 self.paging.purge(now.monotonic_seconds);
+                self.dirty_roots
+                    .extend(self.store.expired_detached_roots(now.unix_ms)?);
                 self.reducer.expire_liveness(now.monotonic_seconds);
                 for binding in &self.bindings {
                     if self.reducer.state(binding) == Some(BindingState::Dead) {
-                        self.store.set_binding_state(binding, BindingState::Dead)?;
+                        self.store.set_binding_dead(
+                            binding,
+                            now.unix_ms,
+                            DeadReason::LivenessTimeout,
+                        )?;
                         self.dirty_roots.push(binding.session_id.clone());
                     }
                 }
@@ -292,10 +338,12 @@ impl Actor {
     }
 
     pub fn projection(&mut self, now: Timestamp) -> Result<Snapshot, ActorError> {
+        self.dirty_roots
+            .extend(self.store.expired_detached_roots(now.unix_ms)?);
         if !self.projection_initialized {
             self.root_slots.clear();
             self.dirty_roots = self
-                .active_sources
+                .projectable_publishers
                 .iter()
                 .map(|source| source.binding.session_id.clone())
                 .collect();
@@ -305,13 +353,19 @@ impl Actor {
         for root in dirty {
             self.root_slots.remove(&root);
             let Some(active_source) = self
-                .active_sources
+                .projectable_publishers
                 .iter()
                 .find(|source| source.binding.session_id == root)
             else {
                 continue;
             };
-            if self.reducer.state(&active_source.binding) != Some(BindingState::Active) {
+            if !matches!(
+                self.reducer.state(&active_source.binding),
+                Some(BindingState::Active | BindingState::Detached)
+            ) || !self
+                .store
+                .binding_is_projectable(&active_source.binding, now.unix_ms)?
+            {
                 continue;
             }
             let Some(location) = self.reducer.location(&active_source.binding) else {
@@ -487,11 +541,11 @@ impl Actor {
                 generation: self.daemon_generation.clone(),
                 revision: self.store.projection_state()?.revision,
                 accepted_messages: self.metrics.publisher_accepted(),
-                dropped_messages: 0,
+                dropped_messages: self.metrics.dropped_messages(),
                 rejected_messages: self.metrics.publisher_rejected(),
                 dropped_invalid_publisher: self.metrics.dropped_invalid_publisher(),
                 pending_publishers: self.pending.len() as u64,
-                collector_failures: 0,
+                collector_failures: self.metrics.collector_failures(),
                 ipc_reply_failures: self.metrics.ipc_reply_failures(),
                 snapshot_failures: self.metrics.snapshot_failures(),
                 snapshot_retry_pending: self.metrics.snapshot_retry_pending(),
@@ -603,7 +657,11 @@ impl Actor {
         self.store.fail_next_event_reduction();
     }
 
-    pub fn active_bindings(&self) -> Vec<BindingId> {
+    pub fn fail_next_handoff(&mut self) {
+        self.store.fail_next_handoff();
+    }
+
+    pub fn physically_active_bindings(&self) -> Vec<BindingId> {
         self.bindings
             .iter()
             .filter(|binding| self.reducer.state(binding) == Some(BindingState::Active))
@@ -612,7 +670,17 @@ impl Actor {
     }
 
     pub fn liveness_candidates(&self) -> Vec<BindingId> {
-        let mut candidates = self.active_bindings();
+        let mut candidates = self
+            .bindings
+            .iter()
+            .filter(|binding| {
+                matches!(
+                    self.reducer.state(binding),
+                    Some(BindingState::Active | BindingState::Detached)
+                )
+            })
+            .cloned()
+            .collect::<Vec<_>>();
         for pending in &self.pending {
             if !candidates.contains(&pending.binding) {
                 candidates.push(pending.binding.clone());
@@ -660,6 +728,40 @@ impl Actor {
                 {
                     return Err(ActorError::StaleSource);
                 }
+                let owns_validated_authority = self
+                    .projectable_publishers
+                    .iter()
+                    .any(|active| active.binding == binding && active.source == source);
+                if !owns_validated_authority {
+                    if self
+                        .store
+                        .publisher_candidate_is_revoked(&binding, &source)?
+                    {
+                        return Err(ActorError::StaleSource);
+                    }
+                    if self.pending.iter().any(|pending| {
+                        pending.binding == binding
+                            && pending.source == source
+                            && pending.event.is_some()
+                    }) {
+                        return Err(ActorError::StaleSource);
+                    }
+                    if !self.remember_pending(PendingAssociation {
+                        binding,
+                        source,
+                        profile: message.profile,
+                        cwd: message.cwd,
+                        durable_state: None,
+                        event: Some(PendingEvent {
+                            payload: event,
+                            sequence: message.publisher.seq,
+                            received_unix_ms: now.unix_ms,
+                        }),
+                    }) {
+                        return Err(ActorError::StaleSource);
+                    }
+                    return Ok(());
+                }
                 let reduction = self.store.reduce_event(
                     &binding,
                     &source,
@@ -670,12 +772,6 @@ impl Actor {
                 if !reduction.accepted {
                     return Err(ActorError::StaleSource);
                 }
-                self.remember_pending(PendingAssociation {
-                    binding: binding.clone(),
-                    source: source.clone(),
-                    profile: message.profile.clone(),
-                    cwd: message.cwd.clone(),
-                });
                 debug_assert_eq!(
                     self.reducer
                         .record_event_sequence(source.clone(), message.publisher.seq),
@@ -683,9 +779,15 @@ impl Actor {
                 );
                 self.dirty_roots.extend(reduction.affected_roots);
             }
-            PublisherKind::Goodbye => {
-                let _: GoodbyePayload =
-                    decode_payload(&message.payload, "invalid goodbye payload")?;
+            PublisherKind::Detach | PublisherKind::Goodbye => {
+                let reason = if message.kind == PublisherKind::Detach {
+                    decode_payload::<DetachPayload>(&message.payload, "invalid detach payload")?
+                        .reason
+                } else {
+                    let _: GoodbyePayload =
+                        decode_payload(&message.payload, "invalid goodbye payload")?;
+                    DetachReason::LegacyGoodbye
+                };
                 if !self.store.is_event_source(&source)?
                     || !self
                         .reducer
@@ -693,10 +795,13 @@ impl Actor {
                 {
                     return Err(ActorError::StaleSource);
                 }
-                if !self
-                    .store
-                    .deactivate_event_binding(&binding, &source, message.publisher.seq)?
-                {
+                if !self.store.detach_event_binding(
+                    &binding,
+                    &source,
+                    message.publisher.seq,
+                    now.unix_ms,
+                    reason,
+                )? {
                     return Err(ActorError::StaleSource);
                 }
                 debug_assert_eq!(
@@ -704,26 +809,29 @@ impl Actor {
                         .goodbye(&binding, source.clone(), message.publisher.seq),
                     ObservationResult::Accepted
                 );
-                self.reducer
-                    .report_liveness(&binding, now.monotonic_seconds, false);
-                self.active_sources.retain(|active| active.source != source);
-                self.root_slots.remove(&binding.session_id);
                 self.dirty_roots.push(binding.session_id);
             }
         }
         Ok(())
     }
 
-    fn remember_pending(&mut self, association: PendingAssociation) {
+    fn remember_pending(&mut self, mut association: PendingAssociation) -> bool {
         self.pending.retain(|pending| {
-            pending.binding != association.binding || pending.source == association.source
+            pending.binding != association.binding
+                || pending.source == association.source
+                || pending.durable_state.is_some()
         });
         if let Some(existing) = self.pending.iter_mut().find(|pending| {
             pending.binding == association.binding && pending.source == association.source
         }) {
+            association.durable_state = association.durable_state.or(existing.durable_state);
             *existing = association;
+            true
+        } else if self.pending.len() >= MAX_PENDING_PUBLISHERS {
+            false
         } else {
             self.pending.push(association);
+            true
         }
     }
 
@@ -737,16 +845,57 @@ impl Actor {
             CollectorOutcome::TransientError => Ok(()),
             CollectorOutcome::Absent => {
                 let association = self.pending.remove(index);
-                self.store
-                    .set_binding_state(&association.binding, BindingState::Dead)?;
-                self.active_sources
+                let durable_authority_exists = association.durable_state.is_some()
+                    || self.pending.iter().any(|pending| {
+                        pending.binding == association.binding && pending.durable_state.is_some()
+                    })
+                    || self.bindings.iter().any(|binding| {
+                        binding == &association.binding
+                            && matches!(
+                                self.reducer.state(binding),
+                                Some(BindingState::Active | BindingState::Detached)
+                            )
+                    });
+                if durable_authority_exists {
+                    self.store.set_binding_dead(
+                        &association.binding,
+                        now.unix_ms,
+                        DeadReason::CollectorAbsent,
+                    )?;
+                    self.reducer.report_liveness(
+                        &association.binding,
+                        now.monotonic_seconds,
+                        false,
+                    );
+                }
+                self.pending
+                    .retain(|pending| pending.binding != association.binding);
+                self.projectable_publishers
                     .retain(|active| active.binding != association.binding);
                 self.dirty_roots.push(association.binding.session_id);
                 Ok(())
             }
             CollectorOutcome::Live(location) => {
                 let association = self.pending[index].clone();
-                if self.store.binding_is_revoked(&association.binding)? {
+                if self
+                    .store
+                    .publisher_candidate_is_revoked(&association.binding, &association.source)?
+                {
+                    self.pending.remove(index);
+                    return Err(ActorError::StaleSource);
+                }
+                let reduction = self.store.activate_validated_binding(
+                    &association.binding,
+                    &association.source,
+                    &association.profile,
+                    &association.cwd,
+                    association
+                        .event
+                        .as_ref()
+                        .map(|event| (&event.payload, event.sequence, event.received_unix_ms)),
+                    now.unix_ms,
+                )?;
+                if !reduction.accepted {
                     self.pending.remove(index);
                     return Err(ActorError::StaleSource);
                 }
@@ -759,19 +908,11 @@ impl Actor {
                     self.pending.remove(index);
                     return Err(ActorError::StaleSource);
                 }
-                self.store
-                    .ensure_session(&association.binding.session_id, now.unix_ms)?;
-                self.store.set_session_context(
-                    &association.binding.session_id,
-                    &association.profile,
-                    &association.cwd,
-                    now.unix_ms,
-                )?;
-                self.store.activate_binding(
-                    &association.binding,
-                    &association.source,
-                    now.unix_ms,
-                )?;
+                if association.durable_state == Some(BindingState::Detached) {
+                    debug_assert!(self
+                        .reducer
+                        .restore_detached(&association.binding, &association.source));
+                }
                 apply_liveness(
                     &mut self.reducer,
                     &mut self.store,
@@ -782,23 +923,34 @@ impl Actor {
                 )?;
                 self.store
                     .set_binding_location(&association.binding, &location)?;
-                let active = ActiveSource {
+                if let Some(event) = &association.event {
+                    debug_assert_eq!(
+                        self.reducer
+                            .record_event_sequence(association.source.clone(), event.sequence),
+                        ObservationResult::Accepted
+                    );
+                    self.dirty_roots.extend(reduction.affected_roots);
+                }
+                let active = ProjectablePublisher {
                     binding: association.binding.clone(),
                     source: association.source.clone(),
                 };
                 if !self.bindings.contains(&association.binding) {
-                    self.bindings.push(association.binding);
+                    self.bindings.push(association.binding.clone());
                 }
                 if let Some(existing) = self
-                    .active_sources
+                    .projectable_publishers
                     .iter_mut()
                     .find(|existing| existing.binding == active.binding)
                 {
                     *existing = active;
                 } else {
-                    self.active_sources.push(active);
+                    self.projectable_publishers.push(active);
                 }
-                self.pending.remove(index);
+                self.dirty_roots
+                    .push(association.binding.session_id.clone());
+                self.pending
+                    .retain(|pending| pending.binding != association.binding);
                 Ok(())
             }
         }
@@ -1174,7 +1326,9 @@ mod tests {
         let source = PublisherSource::new(PUBLISHER_ID, PUBLISHER_GENERATION);
         let mut store = Store::in_memory(0).unwrap();
         store.ensure_session(HISTORY_PARENT, 0).unwrap();
-        store.activate_binding(&binding, &source, 0).unwrap();
+        store
+            .activate_validated_binding(&binding, &source, "personal", "/project", None, 0)
+            .unwrap();
         let mut actor = Actor::restore(store, "generation-current-revoked").unwrap();
 
         assert_eq!(actor.liveness_candidates(), vec![binding.clone()]);
@@ -1324,7 +1478,7 @@ mod tests {
         let mut actor = Actor::restore(store, "generation-a").unwrap();
         actor.handle(Command::Tick, actor_before_history).unwrap();
 
-        assert!(actor.active_bindings().is_empty());
+        assert!(actor.physically_active_bindings().is_empty());
         assert!(actor.liveness_candidates().is_empty());
         assert!(actor.list_priority(None, None).unwrap().is_empty());
         assert!(actor.restore_candidates().unwrap().is_empty());
@@ -1398,7 +1552,7 @@ mod tests {
 
         assert_eq!(
             actor
-                .active_bindings()
+                .physically_active_bindings()
                 .iter()
                 .map(|binding| binding.session_id.as_str())
                 .collect::<Vec<_>>(),

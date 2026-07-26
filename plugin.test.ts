@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test"
+import { readFileSync } from "node:fs"
 import {
   createSessionObservationPublisher,
   createSessionTrackerHooks,
@@ -72,17 +73,19 @@ describe("fire-and-forget publisher", () => {
     await publisher.flush()
   })
 
-  test("does one goodbye attempt and ignores events after stop", async () => {
+  test("does exactly one nonterminal detach attempt and ignores events after stop", async () => {
     const sent: any[] = []
     const publisher = publisherFor(sent)
     publisher.start()
     publisher.publishEvent({ type: "session.idle", properties: { sessionID: "ses_stop" } })
     await publisher.flush()
     publisher.stop()
+    publisher.stop()
     await publisher.flush()
     publisher.publishEvent({ type: "session.idle", properties: { sessionID: "ses_stop" } })
     await publisher.flush()
-    expect(sent.map((message) => message.kind)).toEqual(["event", "goodbye"])
+    expect(sent.map((message) => message.kind)).toEqual(["event", "detach"])
+    expect(sent[1].payload).toEqual({ reason: "generic_dispose" })
   })
 
   test("drops queued events immediately on stop while allowing only the in-flight write to finish", async () => {
@@ -98,10 +101,54 @@ describe("fire-and-forget publisher", () => {
     expect(Date.now() - started).toBeLessThan(100)
     release()
     await publisher.flush()
-    expect(sent.map((message) => message.kind)).toEqual(["event", "goodbye"])
+    expect(sent.map((message) => message.kind)).toEqual(["event", "detach"])
     publisher.publishEvent({ type: "session.idle", properties: { sessionID: "ses_shutdown" } })
     await publisher.flush()
     expect(sent).toHaveLength(2)
+  })
+
+  test("detach remains a one-attempt lossy notification", async () => {
+    const sent: any[] = []
+    let attempts = 0
+    const publisher = publisherFor(sent, async () => { attempts++; throw new Error("offline") })
+    publisher.start()
+    publisher.publishEvent({ type: "session.idle", properties: { sessionID: "ses_lossy_detach" } })
+    await publisher.flush()
+
+    publisher.stop()
+    await publisher.flush()
+
+    expect(attempts).toBe(2)
+    expect(sent.map((message) => message.kind)).toEqual(["event", "detach"])
+    expect(publisher.stats().transportFailures).toBe(2)
+  })
+
+  test("encodes the shared protocol-v1 detach golden frame", async () => {
+    const sent: any[] = []
+    const uuids = [
+      "550e8400-e29b-41d4-a716-446655440001",
+      "550e8400-e29b-41d4-a716-446655440002",
+      "550e8400-e29b-41d4-a716-446655440003",
+      "550e8400-e29b-41d4-a716-446655440004",
+    ]
+    const publisher = createSessionObservationPublisher({
+      cwd: "/project",
+      profile: "personal",
+      identity: {
+        opencode: { boot_id: "550e8400-e29b-41d4-a716-446655440005", pid: 10, starttime_ticks: 100 },
+        kitty: { boot_id: "550e8400-e29b-41d4-a716-446655440005", pid: 20, starttime_ticks: 200 },
+      },
+      randomUuid: () => uuids.shift()!,
+      transport: { send: async (line) => { sent.push(JSON.parse(line)) } },
+    })
+    publisher.start()
+    publisher.publishEvent({ type: "session.idle", properties: { sessionID: "ses_golden" } })
+    await publisher.flush()
+    publisher.stop()
+    await publisher.flush()
+
+    const golden = JSON.parse(readFileSync(new URL("./tests/fixtures/detach-v1.ndjson", import.meta.url), "utf8"))
+    expect(sent[1]).toEqual(golden)
   })
 
   test("preserves the exact ten-event source-backed matrix", async () => {

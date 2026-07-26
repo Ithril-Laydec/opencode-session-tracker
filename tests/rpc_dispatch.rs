@@ -11,7 +11,7 @@ use std::{
     time::Duration,
 };
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OpenFlags};
 use session_reconciler::{
     collectors::CollectorOutcome,
     config::{Config, Schedule},
@@ -109,11 +109,11 @@ fn seed_restore_candidate(path: &Path) {
                 session_id, op_boot_id, op_pid, op_starttime_ticks,
                 kitty_boot_id, kitty_pid, kitty_starttime_ticks,
                 publisher_id, publisher_generation, association_generation,
-                state, restore_eligible, workspace, monitor
+                 state, restore_eligible, workspace, monitor, dead_at_unix_ms, dead_reason
              ) VALUES (
                 'ses-restore', 'restore-boot', 1, 1, 'restore-boot', 2, 2,
                 'restore-publisher', 'restore-generation', 1,
-                'dead', 1, 7, 'DP-2'
+                 'dead', 1, 7, 'DP-2', 1, 'collector_absent'
              )",
             [],
         )
@@ -174,7 +174,7 @@ fn publisher(kind: PublisherKind, sequence: u64, payload: serde_json::Value) -> 
         },
         opencode: ProcessDto {
             boot_id: "550e8400-e29b-41d4-a716-446655440003".into(),
-            pid: 10,
+            pid: std::process::id(),
             starttime_ticks: 100,
         },
         kitty: Some(ProcessDto {
@@ -219,7 +219,7 @@ async fn wait_for_session_detail(socket: &Path) -> ReplyEnvelope {
         }
     })
     .await
-    .expect("actor must validate the hello association")
+    .expect("actor must validate the pending event association")
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -396,14 +396,7 @@ async fn managed_daemon_dispatches_every_rpc_dto_through_the_actor_and_socket() 
     assert!(event_created.ok);
     assert!(event_status.ok);
     for (operation, reply) in &replies {
-        if *operation == "jump_candidate" {
-            assert_eq!(
-                reply.error.as_ref().map(|error| error.code.as_str()),
-                Some("NOT_FOUND")
-            );
-        } else {
-            assert!(reply.ok, "{operation}: {reply:?}");
-        }
+        assert!(reply.ok, "{operation}: {reply:?}");
     }
     assert_eq!(replies[0].1.data[0]["session_id"], "ses-root");
     assert_eq!(replies[3].1.data["status"], "closed");
@@ -414,15 +407,16 @@ async fn managed_daemon_dispatches_every_rpc_dto_through_the_actor_and_socket() 
     assert_eq!(replies[9].1.data["cwd"], "/prepared");
     assert_eq!(replies[10].1.data, "ses-root");
     assert_eq!(replies[11].1.data[0]["session_id"], "ses-restore");
-    assert!(replies[12].1.data["workspace"].is_null());
-    assert!(replies[13].1.data[0]["pid"].is_null());
+    assert_eq!(replies[12].1.data["workspace"], 13);
+    assert_eq!(replies[13].1.data[0]["pid"], 20);
     assert!(replies[14].1.data["generation"].is_string());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn publisher_materializes_before_liveness_and_projects_after_validation() {
+async fn publisher_stays_memory_only_before_liveness_and_projects_after_validation() {
     let temporary = TempDir::new();
     let config = config(&temporary);
+    let data_path = config.data_path.clone();
     let live = Arc::new(AtomicBool::new(false));
     let socket = config.runtime_dir.join("reconciler.sock");
     let (shutdown, stopped) = tokio::sync::oneshot::channel();
@@ -449,6 +443,25 @@ async fn publisher_materializes_before_liveness_and_projects_after_validation() 
     .unwrap();
     let first = transact(&socket, event.clone()).await;
     assert!(first.ok);
+    let pending = rpc(&socket, "status", serde_json::json!({})).await;
+    assert_eq!(pending.data["pending_publishers"], 1);
+    let db = Connection::open_with_flags(&data_path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    for table in [
+        "publisher_source",
+        "event_source",
+        "materialized_session",
+        "semantic_request",
+        "binding",
+    ] {
+        assert_eq!(
+            db.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| row
+                .get::<_, i64>(0))
+                .unwrap(),
+            0,
+            "unvalidated publisher persisted {table}"
+        );
+    }
+    drop(db);
 
     live.store(true, Ordering::Release);
     tokio::time::sleep(Duration::from_millis(1_100)).await;

@@ -334,10 +334,11 @@ fn seed_paging_database(path: &Path) {
                 session_id, op_boot_id, op_pid, op_starttime_ticks,
                 kitty_boot_id, kitty_pid, kitty_starttime_ticks,
                 publisher_id, publisher_generation, association_generation,
-                state, restore_eligible, event_seq
+                 state, restore_eligible, event_seq, dead_at_unix_ms, dead_reason
              ) VALUES (
                 'ses-restore', 'restore-boot', 30, 300, 'restore-boot', 40, 400,
-                'restore-publisher', 'restore-generation', 2, 'dead', 1, 0
+                 'restore-publisher', 'restore-generation', 2, 'dead', 1, 0,
+                 1, 'collector_absent'
              );",
         )
         .unwrap();
@@ -434,8 +435,8 @@ fn seed_migrated_root_page_database(path: &Path) {
         .unwrap();
     transaction
         .execute(
-            "INSERT INTO binding(session_id,op_boot_id,op_pid,op_starttime_ticks,kitty_boot_id,kitty_pid,kitty_starttime_ticks,publisher_id,publisher_generation,association_generation,state,restore_eligible,event_seq)
-             VALUES ('restore-root','boot',900,900,'boot',1900,900,'restore-publisher','generation',900,'dead',1,1)",
+            "INSERT INTO binding(session_id,op_boot_id,op_pid,op_starttime_ticks,kitty_boot_id,kitty_pid,kitty_starttime_ticks,publisher_id,publisher_generation,association_generation,state,restore_eligible,event_seq,dead_at_unix_ms,dead_reason)
+             VALUES ('restore-root','boot',900,900,'boot',1900,900,'restore-publisher','generation',900,'dead',1,1,1,'collector_absent')",
             [],
         )
         .unwrap();
@@ -853,10 +854,12 @@ fn seed_large_collection(path: &Path, collection: LargeCollection) {
                         session_id, op_boot_id, op_pid, op_starttime_ticks,
                         kitty_boot_id, kitty_pid, kitty_starttime_ticks,
                         publisher_id, publisher_generation, association_generation,
-                        state, restore_eligible, event_seq
+                        state, restore_eligible, event_seq, dead_at_unix_ms, dead_reason
                      ) VALUES (
                         ?1, 'large-boot', ?2, ?2, 'large-boot', ?3, ?2,
-                        'large-publisher', 'large-generation', ?2, ?4, ?5, 1
+                        'large-publisher', 'large-generation', ?2, ?4, ?5, 1,
+                        CASE WHEN ?4='dead' THEN 1 END,
+                        CASE WHEN ?4='dead' THEN 'collector_absent' END
                      )",
                     params![session_id, process, kitty, state, binding_restore],
                 )
@@ -898,7 +901,8 @@ fn mutate_large_collection(path: &Path, collection: LargeCollection) {
             [&session_id],
         ),
         LargeCollection::ActiveKittyTargets => database.execute(
-            "UPDATE binding SET state = 'dead' WHERE session_id = ?1",
+            "UPDATE binding SET state = 'dead',dead_at_unix_ms=1,
+                    dead_reason='collector_absent' WHERE session_id = ?1",
             [&session_id],
         ),
     }

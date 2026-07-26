@@ -1,6 +1,6 @@
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
 
-const VERSION: i64 = 4;
+const VERSION: i64 = 5;
 
 const V1_DDL: &str = "
 CREATE TABLE schema_migration(version INTEGER PRIMARY KEY, applied_unix_ms INTEGER NOT NULL);
@@ -59,8 +59,92 @@ CREATE TABLE IF NOT EXISTS event_source(publisher_id TEXT NOT NULL, publisher_ge
 const V4_DDL: &str =
     "CREATE INDEX IF NOT EXISTS ix_intent_parent ON intent_session(parent_session_id);";
 
+const V5_DDL: &str = "
+DROP INDEX IF EXISTS ux_active_session;
+DROP INDEX IF EXISTS ux_active_opencode;
+DROP INDEX IF EXISTS ux_active_kitty;
+DROP INDEX IF EXISTS ux_active_x11;
+DROP INDEX IF EXISTS ix_binding_state;
+DROP INDEX IF EXISTS ix_binding_workspace;
+ALTER TABLE binding RENAME TO binding_v4;
+CREATE TABLE binding(
+  binding_id INTEGER PRIMARY KEY,
+  session_id TEXT NOT NULL REFERENCES intent_session(session_id),
+  op_boot_id TEXT NOT NULL, op_pid INTEGER NOT NULL, op_starttime_ticks INTEGER NOT NULL,
+  kitty_boot_id TEXT NOT NULL, kitty_pid INTEGER NOT NULL, kitty_starttime_ticks INTEGER NOT NULL,
+  publisher_id TEXT NOT NULL, publisher_generation TEXT NOT NULL,
+  association_generation INTEGER NOT NULL CHECK(association_generation > 0),
+  state TEXT NOT NULL CHECK(state IN ('active','detached','superseded','dead')),
+  restore_eligible INTEGER NOT NULL CHECK(restore_eligible IN (0,1)),
+  event_seq INTEGER NOT NULL DEFAULT 0 CHECK(event_seq >= 0),
+  x11_window INTEGER, i3_mark TEXT, workspace INTEGER, monitor TEXT,
+  detached_at_unix_ms INTEGER, detach_deadline_unix_ms INTEGER,
+  detach_reason TEXT CHECK(detach_reason IS NULL OR detach_reason IN ('generic_dispose','legacy_goodbye')),
+  replaced_at_unix_ms INTEGER,
+  replacement_reason TEXT CHECK(replacement_reason IS NULL OR replacement_reason IN ('publisher_handoff')),
+  dead_at_unix_ms INTEGER,
+  dead_reason TEXT CHECK(dead_reason IS NULL OR dead_reason IN ('collector_absent','liveness_timeout','legacy_migration')),
+  CHECK((detached_at_unix_ms IS NULL) = (detach_deadline_unix_ms IS NULL)),
+  CHECK((detached_at_unix_ms IS NULL) = (detach_reason IS NULL)),
+  CHECK(detach_deadline_unix_ms IS NULL OR detach_deadline_unix_ms >= detached_at_unix_ms),
+  CHECK((replaced_at_unix_ms IS NULL) = (replacement_reason IS NULL)),
+  CHECK((dead_at_unix_ms IS NULL) = (dead_reason IS NULL)),
+  CHECK(state != 'detached' OR detached_at_unix_ms IS NOT NULL),
+  CHECK(state != 'dead' OR dead_at_unix_ms IS NOT NULL),
+  FOREIGN KEY(op_boot_id,op_pid,op_starttime_ticks)
+    REFERENCES opencode_incarnation(boot_id,pid,starttime_ticks),
+  FOREIGN KEY(kitty_boot_id,kitty_pid,kitty_starttime_ticks)
+    REFERENCES kitty_incarnation(boot_id,pid,starttime_ticks),
+  FOREIGN KEY(publisher_id,publisher_generation)
+    REFERENCES publisher_source(publisher_id,publisher_generation)
+);
+INSERT INTO binding(
+  binding_id,session_id,op_boot_id,op_pid,op_starttime_ticks,
+  kitty_boot_id,kitty_pid,kitty_starttime_ticks,publisher_id,publisher_generation,
+  association_generation,state,restore_eligible,event_seq,x11_window,i3_mark,workspace,monitor,
+  dead_at_unix_ms,dead_reason
+)
+SELECT binding_id,session_id,op_boot_id,op_pid,op_starttime_ticks,
+       kitty_boot_id,kitty_pid,kitty_starttime_ticks,publisher_id,publisher_generation,
+       association_generation,state,restore_eligible,event_seq,x11_window,i3_mark,workspace,monitor,
+       CASE WHEN state='dead' THEN (SELECT applied_unix_ms FROM v5_migration_context) END,
+       CASE WHEN state='dead' THEN 'legacy_migration' END
+FROM binding_v4;
+DROP TABLE binding_v4;
+CREATE UNIQUE INDEX ux_active_session ON binding(session_id) WHERE state IN ('active','detached');
+CREATE UNIQUE INDEX ux_active_opencode ON binding(op_boot_id,op_pid,op_starttime_ticks) WHERE state IN ('active','detached');
+CREATE UNIQUE INDEX ux_active_kitty ON binding(kitty_boot_id,kitty_pid,kitty_starttime_ticks) WHERE state IN ('active','detached');
+CREATE UNIQUE INDEX ux_active_x11 ON binding(x11_window) WHERE state IN ('active','detached') AND x11_window IS NOT NULL;
+CREATE INDEX ix_binding_state ON binding(state);
+CREATE INDEX ix_binding_workspace ON binding(workspace) WHERE state IN ('active','detached');
+";
+
 pub fn migrate(connection: &mut Connection, applied_unix_ms: i64) -> rusqlite::Result<()> {
     migrate_internal(connection, applied_unix_ms, false)
+}
+
+fn apply_v5(transaction: &Transaction<'_>, applied_unix_ms: i64) -> rusqlite::Result<()> {
+    transaction.execute_batch(
+        "CREATE TEMP TABLE v5_migration_context(applied_unix_ms INTEGER NOT NULL);",
+    )?;
+    transaction.execute(
+        "INSERT INTO v5_migration_context(applied_unix_ms) VALUES (?1)",
+        [applied_unix_ms],
+    )?;
+    transaction.execute_batch(V5_DDL)?;
+    transaction.execute_batch("DROP TABLE v5_migration_context;")
+}
+
+fn apply_and_record_v5(
+    transaction: &Transaction<'_>,
+    applied_unix_ms: i64,
+) -> rusqlite::Result<()> {
+    apply_v5(transaction, applied_unix_ms)?;
+    transaction.execute(
+        "INSERT INTO schema_migration(version, applied_unix_ms) VALUES (5, ?1)",
+        [applied_unix_ms],
+    )?;
+    Ok(())
 }
 
 /// Completes the v3→v4 parent repair only after the authoritative source has
@@ -75,6 +159,9 @@ pub fn migrate_v3_to_v4(
     })?;
     if version == VERSION {
         return Ok(());
+    }
+    if version == 4 {
+        return migrate_internal(connection, applied_unix_ms, false);
     }
     if version != 3 {
         return Err(rusqlite::Error::InvalidQuery);
@@ -177,6 +264,7 @@ fn migrate_internal(
             "INSERT INTO schema_migration(version, applied_unix_ms) VALUES (4, ?1)",
             [applied_unix_ms],
         )?;
+        apply_and_record_v5(&transaction, applied_unix_ms)?;
         return transaction.commit();
     }
 
@@ -214,6 +302,7 @@ fn migrate_internal(
                 "INSERT INTO schema_migration(version, applied_unix_ms) VALUES (4, ?1)",
                 [applied_unix_ms],
             )?;
+            apply_and_record_v5(&transaction, applied_unix_ms)?;
             transaction.commit()
         }
         Some(2) => {
@@ -230,6 +319,7 @@ fn migrate_internal(
                 "INSERT INTO schema_migration(version, applied_unix_ms) VALUES (4, ?1)",
                 [applied_unix_ms],
             )?;
+            apply_and_record_v5(&transaction, applied_unix_ms)?;
             transaction.commit()
         }
         Some(3) => {
@@ -240,6 +330,13 @@ fn migrate_internal(
                 "INSERT INTO schema_migration(version, applied_unix_ms) VALUES (4, ?1)",
                 [applied_unix_ms],
             )?;
+            apply_and_record_v5(&transaction, applied_unix_ms)?;
+            transaction.commit()
+        }
+        Some(4) => {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            apply_and_record_v5(&transaction, applied_unix_ms)?;
             transaction.commit()
         }
         Some(VERSION) => Ok(()),
@@ -387,6 +484,146 @@ mod tests {
     }
 
     #[test]
+    fn v4_to_v5_preserves_bindings_and_adds_bounded_lifecycle_evidence_idempotently() {
+        let mut db = v3_parent_fixture();
+        migrate_v3_to_v4(&mut db, 10, &[("root".into(), None)]).unwrap();
+        db.execute_batch(
+            "INSERT INTO intent_session(session_id,created_unix_ms,updated_unix_ms)
+                 VALUES ('legacy-dead',1,2),('legacy-superseded',1,2);
+             INSERT INTO publisher_source VALUES
+                 ('dead-publisher','generation',4),
+                 ('superseded-publisher','generation',5);
+             INSERT INTO event_source VALUES
+                 ('dead-publisher','generation'),
+                 ('superseded-publisher','generation');
+             INSERT INTO opencode_incarnation VALUES
+                 ('boot',3,3,'opencode'),('boot',5,5,'opencode');
+             INSERT INTO kitty_incarnation VALUES
+                 ('boot',4,4,'kitty'),('boot',6,6,'kitty');
+             INSERT INTO binding(session_id,op_boot_id,op_pid,op_starttime_ticks,
+                 kitty_boot_id,kitty_pid,kitty_starttime_ticks,publisher_id,
+                 publisher_generation,association_generation,state,restore_eligible,event_seq)
+               VALUES
+                 ('legacy-dead','boot',3,3,'boot',4,4,'dead-publisher','generation',2,'dead',1,4),
+                 ('legacy-superseded','boot',5,5,'boot',6,6,'superseded-publisher','generation',3,'superseded',0,5);",
+        )
+        .unwrap();
+
+        migrate(&mut db, 20).unwrap();
+        migrate(&mut db, 30).unwrap();
+
+        assert_eq!(
+            db.prepare("SELECT version FROM schema_migration ORDER BY version")
+                .unwrap()
+                .query_map([], |row| row.get::<_, i64>(0))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap(),
+            vec![1, 2, 3, 4, 5]
+        );
+        assert_eq!(
+            db.prepare(
+                "SELECT session_id,state,dead_at_unix_ms,dead_reason
+                 FROM binding ORDER BY binding_id",
+            )
+            .unwrap()
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<i64>>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                ))
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap(),
+            vec![
+                ("root".into(), "active".into(), None, None),
+                (
+                    "legacy-dead".into(),
+                    "dead".into(),
+                    Some(20),
+                    Some("legacy_migration".into()),
+                ),
+                ("legacy-superseded".into(), "superseded".into(), None, None),
+            ]
+        );
+        assert_eq!(
+            db.query_row(
+                "SELECT state,event_seq,detached_at_unix_ms,detach_deadline_unix_ms,
+                        detach_reason,replaced_at_unix_ms,replacement_reason,
+                        dead_at_unix_ms,dead_reason
+                 FROM binding WHERE session_id='root'",
+                [],
+                |row| Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, Option<i64>>(2)?,
+                    row.get::<_, Option<i64>>(3)?,
+                    row.get::<_, Option<String>>(4)?,
+                    row.get::<_, Option<i64>>(5)?,
+                    row.get::<_, Option<String>>(6)?,
+                    row.get::<_, Option<i64>>(7)?,
+                    row.get::<_, Option<String>>(8)?,
+                )),
+            )
+            .unwrap(),
+            ("active".into(), 9, None, None, None, None, None, None, None)
+        );
+        db.execute(
+            "UPDATE binding SET state='detached',detached_at_unix_ms=100,
+                    detach_deadline_unix_ms=5100,detach_reason='generic_dispose'
+             WHERE session_id='root'",
+            [],
+        )
+        .unwrap();
+        assert!(db
+            .execute(
+                "UPDATE binding SET detach_reason='unbounded-text' WHERE session_id='root'",
+                [],
+            )
+            .is_err());
+        assert!(db
+            .execute(
+                "INSERT INTO binding(session_id,op_boot_id,op_pid,op_starttime_ticks,
+                    kitty_boot_id,kitty_pid,kitty_starttime_ticks,publisher_id,
+                    publisher_generation,association_generation,state,restore_eligible,event_seq)
+                 VALUES ('root','boot',1,1,'boot',2,2,'publisher','generation',2,'active',1,10)",
+                [],
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn v4_to_v5_failure_rolls_back_schema_and_version_for_full_retry() {
+        let mut db = v3_parent_fixture();
+        migrate_v3_to_v4(&mut db, 10, &[("root".into(), None)]).unwrap();
+        db.execute_batch("ALTER TABLE binding RENAME COLUMN event_seq TO incompatible_seq;")
+            .unwrap();
+
+        assert!(migrate(&mut db, 20).is_err());
+        assert_eq!(
+            db.query_row("SELECT MAX(version) FROM schema_migration", [], |row| row
+                .get::<_, i64>(
+                0
+            ))
+            .unwrap(),
+            4
+        );
+        assert!(db
+            .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='binding'")
+            .unwrap()
+            .exists([])
+            .unwrap());
+        assert!(!db
+            .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='binding_v4'")
+            .unwrap()
+            .exists([])
+            .unwrap());
+    }
+
+    #[test]
     fn v3_parent_repair_commits_schema_data_marker_and_version_together() {
         let mut db = v3_parent_fixture();
         let snapshot = vec![
@@ -489,7 +726,7 @@ mod tests {
                 0
             ))
             .unwrap(),
-            4
+            5
         );
     }
 
@@ -612,7 +849,7 @@ mod tests {
             db.query_row("SELECT COUNT(*) FROM schema_migration", [], |row| row
                 .get::<_, i64>(0))
                 .unwrap(),
-            4
+            5
         );
         for column in [
             "parent_session_id",
@@ -683,7 +920,7 @@ mod tests {
                 .unwrap()
                 .collect::<Result<Vec<_>, _>>()
                 .unwrap(),
-            vec![1, 2, 3, 4]
+            vec![1, 2, 3, 4, 5]
         );
         assert_eq!(
             db.prepare(
@@ -735,7 +972,7 @@ mod tests {
                 0
             ))
             .unwrap(),
-            4
+            5
         );
         assert_eq!(
             db.query_row(
@@ -778,7 +1015,7 @@ mod tests {
                 0
             ))
             .unwrap(),
-            4
+            5
         );
         for (table, expected) in [
             ("materialized_session", true),
@@ -929,7 +1166,7 @@ mod tests {
                 0
             ))
             .unwrap(),
-            4
+            5
         );
     }
 
@@ -1171,7 +1408,7 @@ mod tests {
                 0
             ))
             .unwrap(),
-            4
+            5
         );
         assert_eq!(
             db.query_row(

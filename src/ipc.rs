@@ -17,6 +17,9 @@ use std::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+#[cfg(target_os = "linux")]
+use nix::sys::socket::{getsockopt, sockopt::PeerCredentials};
+
 use crate::rpc::{ProtocolError, ReplyEnvelope, RpcOperation, RpcRequest, MAX_REPLY_BYTES};
 
 pub const MAX_LINE_BYTES: usize = 65_536;
@@ -41,6 +44,7 @@ pub struct ProcessDto {
 pub enum PublisherKind {
     Hello,
     Event,
+    Detach,
     Goodbye,
 }
 
@@ -73,6 +77,28 @@ pub struct GoodbyePayload {
     pub disable_restore: bool,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DetachReason {
+    GenericDispose,
+    LegacyGoodbye,
+}
+
+impl DetachReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::GenericDispose => "generic_dispose",
+            Self::LegacyGoodbye => "legacy_goodbye",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DetachPayload {
+    pub reason: DetachReason,
+}
+
 impl PublisherEnvelope {
     pub fn validate(&self) -> Result<(), ProtocolError> {
         if matches!(self.kind, PublisherKind::Hello) {
@@ -97,8 +123,10 @@ impl PublisherEnvelope {
         if let Some(kitty) = &self.kitty {
             validate_process(kitty)?;
         }
-        if matches!(self.kind, PublisherKind::Event | PublisherKind::Goodbye)
-            && self.kitty.is_none()
+        if matches!(
+            self.kind,
+            PublisherKind::Event | PublisherKind::Detach | PublisherKind::Goodbye
+        ) && self.kitty.is_none()
         {
             return Err(ProtocolError::invalid(
                 "event and goodbye require a Kitty incarnation",
@@ -116,15 +144,17 @@ impl PublisherEnvelope {
                     }
                     validate_event_shape(&event, &self.session_id)
                 }),
+            PublisherKind::Detach => serde_json::from_value::<DetachPayload>(self.payload.clone())
+                .map_err(|_| ProtocolError::invalid("invalid detach payload"))
+                .and_then(|detach| {
+                    (detach.reason == DetachReason::GenericDispose)
+                        .then_some(())
+                        .ok_or_else(|| ProtocolError::invalid("invalid publisher detach reason"))
+                }),
             PublisherKind::Goodbye => {
                 serde_json::from_value::<GoodbyePayload>(self.payload.clone())
-                    .map_err(|_| ProtocolError::invalid("goodbye must disable restore"))
-                    .and_then(|goodbye| {
-                        goodbye
-                            .disable_restore
-                            .then_some(())
-                            .ok_or_else(|| ProtocolError::invalid("goodbye must disable restore"))
-                    })
+                    .map_err(|_| ProtocolError::invalid("invalid legacy goodbye payload"))
+                    .map(|_| ())
             }
         }
     }
@@ -416,6 +446,51 @@ pub struct IpcServer {
     invalid_publisher_messages: AtomicU64,
 }
 
+pub trait PeerCredentialSource {
+    fn peer_pid(&self, stream: &UnixStream) -> io::Result<u32>;
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LinuxPeerCredentials;
+
+impl PeerCredentialSource for LinuxPeerCredentials {
+    fn peer_pid(&self, stream: &UnixStream) -> io::Result<u32> {
+        #[cfg(target_os = "linux")]
+        {
+            let credentials = getsockopt(stream, PeerCredentials)
+                .map_err(|error| io::Error::from_raw_os_error(error as i32))?;
+            u32::try_from(credentials.pid()).map_err(|_| {
+                io::Error::new(io::ErrorKind::PermissionDenied, "Unix peer PID is invalid")
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = stream;
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Unix peer PID authentication requires Linux",
+            ))
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct FixedPeerCredentials {
+    pid: u32,
+}
+
+impl FixedPeerCredentials {
+    pub fn new(pid: u32) -> Self {
+        Self { pid }
+    }
+}
+
+impl PeerCredentialSource for FixedPeerCredentials {
+    fn peer_pid(&self, _stream: &UnixStream) -> io::Result<u32> {
+        Ok(self.pid)
+    }
+}
+
 pub trait SocketConnector {
     fn connect(&self, socket_path: &Path) -> io::Result<UnixStream>;
 }
@@ -618,7 +693,22 @@ impl IpcServer {
 
     pub fn serve_message_with_requests(
         &self,
+        state: &mut (),
+        accept_publisher: impl FnMut(PublisherEnvelope) -> ReplyEnvelope,
+        accept_request: impl FnMut(RpcRequest) -> ReplyEnvelope,
+    ) -> io::Result<()> {
+        self.serve_message_with_requests_using(
+            state,
+            &LinuxPeerCredentials,
+            accept_publisher,
+            accept_request,
+        )
+    }
+
+    pub fn serve_message_with_requests_using(
+        &self,
         _state: &mut (),
+        peer_credentials: &impl PeerCredentialSource,
         mut accept_publisher: impl FnMut(PublisherEnvelope) -> ReplyEnvelope,
         mut accept_request: impl FnMut(RpcRequest) -> ReplyEnvelope,
     ) -> io::Result<()> {
@@ -654,11 +744,23 @@ impl IpcServer {
                             publisher_message = true;
                             let request_id = message.request_id.clone();
                             match message.validate() {
-                                Ok(()) => {
+                                Ok(())
+                                    if peer_credentials.peer_pid(&stream)?
+                                        == message.opencode.pid =>
+                                {
                                     // Publisher traffic is one-way. The callback's
                                     // result is retained only for compatibility with
                                     // the RPC-shaped test seam and is never written.
                                     accept_publisher(message)
+                                }
+                                Ok(()) => {
+                                    self.invalid_publisher_messages
+                                        .fetch_add(1, Ordering::Relaxed);
+                                    ReplyEnvelope::rejected(
+                                        request_id,
+                                        "INVALID_MESSAGE",
+                                        "publisher OpenCode PID does not match Unix peer",
+                                    )
                                 }
                                 Err(error) => {
                                     self.invalid_publisher_messages
