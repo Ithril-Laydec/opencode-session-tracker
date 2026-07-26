@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test"
 import { readFileSync } from "node:fs"
 import {
   createSessionObservationPublisher,
+  createSessionTrackerPlugin,
   createSessionTrackerHooks,
   OPENCODE_1_18_EVENT_NAMES,
 } from "./publisher"
@@ -18,7 +19,89 @@ function publisherFor(sent: any[], send: (line: string) => Promise<unknown> = as
   })
 }
 
+async function pluginFor(argv: readonly string[], sent: any[], send: (line: string) => Promise<unknown> = async () => undefined) {
+  let publisher!: ReturnType<typeof createSessionObservationPublisher>
+  const plugin = createSessionTrackerPlugin({
+    argv, processId: 101, environment: {},
+    readProcess: () => identity.opencode,
+    resolveSocket: () => "/tmp/test.sock",
+    createTransport: () => ({ send: async (line) => { sent.push(JSON.parse(line)); return send(line) } }),
+    createPublisher: (options) => (publisher = createSessionObservationPublisher(options)),
+    createRpcClient: () => ({ request: async <T>() => ({}) as T }),
+  })
+  const hooks = await plugin.server({ directory: "/project", client: { tui: {} } } as any)
+  return { hooks: hooks as any, publisher }
+}
+
 describe("fire-and-forget publisher", () => {
+  test.each(["ses_startup", "ses_with_underscore", "ses_with-hyphen"])("publishes one synthetic idle event for known session %s", async (sessionId) => {
+    const sent: any[] = []
+    const { publisher } = await pluginFor(["opencode", "--session", sessionId], sent)
+    await publisher.flush()
+    expect(sent).toHaveLength(1)
+    expect(sent[0]).toMatchObject({ v: 1, kind: "event", session_id: sessionId, publisher: { seq: 1 } })
+    expect(sent[0].payload).toEqual({ name: "session.idle", session_id: sessionId, payload: { sessionID: sessionId } })
+  })
+
+  test("ignores session arguments after the option delimiter", async () => {
+    const sent: any[] = []
+    const { publisher } = await pluginFor(["opencode", "--", "runtime", "--session", "ses_passthrough"], sent)
+    await publisher.flush()
+    expect(sent).toHaveLength(0)
+  })
+
+  test("publishes nothing at startup without a known session", async () => {
+    const sent: any[] = []
+    const { publisher } = await pluginFor(["opencode"], sent)
+    await publisher.flush()
+    expect(sent).toHaveLength(0)
+  })
+
+  test("publishes once across repeated starts and detaches without later events", async () => {
+    const sent: any[] = []
+    const { publisher } = await pluginFor(["opencode", "--session", "ses_once"], sent)
+    publisher.start()
+    publisher.stop()
+    await publisher.flush()
+    expect(sent.map(({ kind, publisher }) => [kind, publisher.seq])).toEqual([["event", 1], ["detach", 2]])
+  })
+
+  test("starts nonblocking with one lossy transport attempt", async () => {
+    const sent: any[] = []
+    let attempts = 0
+    let release!: () => void
+    const pending = new Promise<void>((resolve) => { release = resolve })
+    const started = Date.now()
+    const { publisher } = await pluginFor(["opencode", "--session", "ses_pending"], sent, async () => { attempts++; return pending })
+    expect(Date.now() - started).toBeLessThan(100)
+    expect(attempts).toBe(1)
+    release()
+    await publisher.flush()
+  })
+
+  test.each([
+    ["missing", ["opencode", "--session"]],
+    ["non-session", ["opencode", "--session", "project"]],
+    ["malformed", ["opencode", "--session", "   "]],
+    ["ambiguous", ["opencode", "--session", "ses_one", "--session", "ses_two"]],
+  ])("publishes nothing for %s session argv", async (_name, argv) => {
+    const sent: any[] = []
+    const { publisher } = await pluginFor(argv, sent)
+    await publisher.flush()
+    expect(sent).toHaveLength(0)
+  })
+
+  test("continues startup sequence for later events and dispose detach", async () => {
+    const sent: any[] = []
+    const { hooks, publisher } = await pluginFor(["opencode", "--session", "ses_flow"], sent)
+    await publisher.flush()
+    await hooks.event!({ event: { type: "session.status", properties: { sessionID: "ses_flow", status: { type: "busy" } } } } as any)
+    await publisher.flush()
+    await hooks.dispose!()
+    await publisher.flush()
+    expect(sent.map(({ kind, session_id, publisher }) => [kind, session_id, publisher.seq])).toEqual([["event", "ses_flow", 1], ["event", "ses_flow", 2], ["detach", "ses_flow", 3]])
+  })
+
   test("returns from the hook while transport is still pending", async () => {
     const sent: any[] = []
     let release!: () => void
@@ -82,6 +165,7 @@ describe("fire-and-forget publisher", () => {
     publisher.stop()
     publisher.stop()
     await publisher.flush()
+    publisher.start()
     publisher.publishEvent({ type: "session.idle", properties: { sessionID: "ses_stop" } })
     await publisher.flush()
     expect(sent.map((message) => message.kind)).toEqual(["event", "detach"])

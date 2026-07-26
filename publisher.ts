@@ -93,6 +93,16 @@ export type SessionTrackerPluginDependencies = {
 
 export type SessionTrackerPluginModule = { id: "session-tracker"; server: Plugin }
 
+function startupSessionId(argv: readonly string[]): string | undefined {
+  const values: string[] = []
+  for (let index = 0; index < argv.length; index++) {
+    if (argv[index] === "--") break
+    if (argv[index].startsWith("--session=")) return
+    if (argv[index] === "--session") values.push(argv[++index] ?? "")
+  }
+  return values.length === 1 && branded(values[0], "ses_") ? values[0] : undefined
+}
+
 export function createSessionTrackerPlugin(
   dependencies: SessionTrackerPluginDependencies = {},
 ): SessionTrackerPluginModule {
@@ -103,6 +113,7 @@ export function createSessionTrackerPlugin(
   const createTransport = dependencies.createTransport ?? ((socketPath) => new UnixPublisherTransport(socketPath))
   const createPublisher = dependencies.createPublisher ?? createSessionObservationPublisher
   const createRpcClient = dependencies.createRpcClient ?? ((socketPath) => new UnixReconcilerRpcClient({ socketPath }))
+  const sessionId = startupSessionId(dependencies.argv ?? process.argv)
   const server: Plugin = async ({ directory, client }) => {
     const opencode = readProcess(processId)
     const kittyPid = Number(environment.KITTY_PID)
@@ -114,6 +125,7 @@ export function createSessionTrackerPlugin(
       profile: environment.OC_PROFILE || "personal",
       identity: { opencode, kitty: kitty ?? null },
       transport: createTransport(socket),
+      sessionId,
     }), { rpc: createRpcClient(socket), client })
   }
   return { id: "session-tracker", server }
@@ -228,7 +240,16 @@ export class SessionObservationPublisher {
     this.queueCapacity = options.queueCapacity ?? 128
   }
 
-  start(): void { if (!this.started && !this.stopped) this.started = true }
+  start(): void {
+    if (this.started || this.stopped) return
+    this.started = true
+    if (this.options.sessionId) {
+      this.lastSessionId = this.options.sessionId
+      this.enqueue(this.message("event", this.options.sessionId, {
+        name: "session.idle", session_id: this.options.sessionId, payload: { sessionID: this.options.sessionId },
+      }))
+    }
+  }
 
   stop(): void {
     if (!this.started) return
