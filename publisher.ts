@@ -97,8 +97,8 @@ function startupSessionId(argv: readonly string[]): string | undefined {
   const values: string[] = []
   for (let index = 0; index < argv.length; index++) {
     if (argv[index] === "--") break
-    if (argv[index].startsWith("--session=")) return
-    if (argv[index] === "--session") values.push(argv[++index] ?? "")
+    if (argv[index].startsWith("--session=") || argv[index].startsWith("-s=")) return
+    if (argv[index] === "--session" || argv[index] === "-s") values.push(argv[++index] ?? "")
   }
   return values.length === 1 && branded(values[0], "ses_") ? values[0] : undefined
 }

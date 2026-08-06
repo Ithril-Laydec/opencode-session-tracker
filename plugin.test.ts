@@ -43,9 +43,16 @@ describe("fire-and-forget publisher", () => {
     expect(sent[0].payload).toEqual({ name: "session.idle", session_id: sessionId, payload: { sessionID: sessionId } })
   })
 
-  test("ignores session arguments after the option delimiter", async () => {
+  test("publishes one synthetic idle event for the short session flag", async () => {
     const sent: any[] = []
-    const { publisher } = await pluginFor(["opencode", "--", "runtime", "--session", "ses_passthrough"], sent)
+    const { publisher } = await pluginFor(["opencode", "-s", "ses_short"], sent)
+    await publisher.flush()
+    expect(sent.map(({ session_id }) => session_id)).toEqual(["ses_short"])
+  })
+
+  test.each(["--session", "-s"])("ignores %s after the option delimiter", async (flag) => {
+    const sent: any[] = []
+    const { publisher } = await pluginFor(["opencode", "--", "runtime", flag, "ses_passthrough"], sent)
     await publisher.flush()
     expect(sent).toHaveLength(0)
   })
@@ -84,6 +91,9 @@ describe("fire-and-forget publisher", () => {
     ["non-session", ["opencode", "--session", "project"]],
     ["malformed", ["opencode", "--session", "   "]],
     ["ambiguous", ["opencode", "--session", "ses_one", "--session", "ses_two"]],
+    ["missing short", ["opencode", "-s"]],
+    ["mixed alias ambiguity", ["opencode", "-s", "ses_one", "--session", "ses_two"]],
+    ["short equals form", ["opencode", "-s=ses_unsupported"]],
   ])("publishes nothing for %s session argv", async (_name, argv) => {
     const sent: any[] = []
     const { publisher } = await pluginFor(argv, sent)
