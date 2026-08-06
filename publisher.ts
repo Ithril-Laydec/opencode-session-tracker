@@ -121,6 +121,7 @@ export function createSessionTrackerPlugin(
   const createRpcClient = dependencies.createRpcClient ?? ((socketPath) => new UnixReconcilerRpcClient({ socketPath }))
   const sessionId = startupSessionId(dependencies.argv ?? process.argv)
   const server: Plugin = async ({ directory, client }) => {
+    if (environment.DISABLE_SESSION_TRACKER === "1") return {}
     const opencode = readProcess(processId)
     const kittyPid = Number(environment.KITTY_PID)
     const kitty = Number.isSafeInteger(kittyPid) && kittyPid > 0 ? readProcess(kittyPid) : undefined

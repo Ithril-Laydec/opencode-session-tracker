@@ -308,6 +308,42 @@ describe("fire-and-forget publisher", () => {
 })
 
 describe("hook lifecycle", () => {
+  test("disables all hooks and initialization when DISABLE_SESSION_TRACKER is 1", async () => {
+    const effects: string[] = []
+    const plugin = createSessionTrackerPlugin({
+      processId: 101,
+      environment: { DISABLE_SESSION_TRACKER: "1" },
+      readProcess: () => { effects.push("read process"); return identity.opencode },
+      resolveSocket: () => { effects.push("resolve socket"); return "/tmp/test.sock" },
+      createTransport: () => { effects.push("create transport"); return { send: async () => {} } },
+      createPublisher: () => { effects.push("create publisher"); return { start: () => {}, publishEvent: () => {}, stop: () => {} } },
+      createRpcClient: () => { effects.push("create RPC client"); return { request: async <T>() => ({}) as T } },
+    })
+
+    const hooks = await plugin.server({ directory: "/project", client: { tui: {} } } as any)
+
+    expect(hooks).toEqual({})
+    expect(effects).toEqual([])
+  })
+
+  test("initializes hooks when DISABLE_SESSION_TRACKER is not enabled", async () => {
+    const effects: string[] = []
+    const plugin = createSessionTrackerPlugin({
+      processId: 101,
+      environment: {},
+      readProcess: () => { effects.push("read process"); return identity.opencode },
+      resolveSocket: () => { effects.push("resolve socket"); return "/tmp/test.sock" },
+      createTransport: () => { effects.push("create transport"); return { send: async () => {} } },
+      createPublisher: () => { effects.push("create publisher"); return { start: () => effects.push("start publisher"), publishEvent: () => {}, stop: () => {} } },
+      createRpcClient: () => { effects.push("create RPC client"); return { request: async <T>() => ({}) as T } },
+    })
+
+    const hooks = await plugin.server({ directory: "/project", client: { tui: {} } } as any)
+
+    expect(hooks).toHaveProperty("event")
+    expect(effects).toEqual(["read process", "resolve socket", "create transport", "create publisher", "create RPC client", "start publisher"])
+  })
+
   test("does not await the publisher transport", async () => {
     const events: unknown[] = []
     const hooks = createSessionTrackerHooks({ start: () => events.push("start"), publishEvent: (event) => events.push(event), stop: () => events.push("stop") })
