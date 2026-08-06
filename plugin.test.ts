@@ -6,6 +6,7 @@ import {
   createSessionTrackerHooks,
   OPENCODE_1_18_EVENT_NAMES,
 } from "./publisher"
+import { RpcResponseError } from "./bin/lib/rpc"
 
 const identity = {
   opencode: { boot_id: "00000000-0000-4000-8000-000000000001", pid: 101, starttime_ticks: 11 },
@@ -137,6 +138,43 @@ describe("fire-and-forget publisher", () => {
     expect(sent[0].payload).toEqual({
       name: "permission.replied", session_id: "ses_one",
       payload: { sessionID: "ses_one", requestID: "per_one", reply: "reject" },
+    })
+  })
+
+  test("turns a user message update into one sanitized busy event", async () => {
+    const sent: any[] = []
+    const publisher = publisherFor(sent)
+    publisher.start()
+    publisher.publishEvent({
+      type: "message.updated",
+      properties: { info: { sessionID: "ses_new", role: "user", id: "msg_secret" }, content: "secret" },
+    })
+    await publisher.flush()
+    expect(sent).toHaveLength(1)
+    expect(sent[0].payload).toEqual({
+      name: "session.status", session_id: "ses_new",
+      payload: { sessionID: "ses_new", status: { type: "busy" } },
+    })
+    expect(JSON.stringify(sent[0])).not.toContain("secret")
+  })
+
+  test("turns only completed assistant message updates into idle events", async () => {
+    const sent: any[] = []
+    const publisher = publisherFor(sent)
+    publisher.start()
+    for (const info of [
+      { sessionID: "ses_new", role: "assistant", time: { completed: 123 } },
+      { sessionID: "ses_new", role: "assistant", time: {} },
+      { sessionID: "ses_new", role: "assistant", time: { completed: Infinity } },
+      { sessionID: "bad", role: "assistant", time: { completed: 123 } },
+      { sessionID: "ses_new", role: "system", time: { completed: 123 } },
+      null,
+    ]) publisher.publishEvent({ type: "message.updated", properties: { info } })
+    publisher.publishEvent({ type: "message.part.updated", properties: { info: { sessionID: "ses_new", role: "user" } } })
+    await publisher.flush()
+    expect(sent).toHaveLength(1)
+    expect(sent[0].payload).toEqual({
+      name: "session.idle", session_id: "ses_new", payload: { sessionID: "ses_new" },
     })
   })
 
@@ -285,6 +323,7 @@ describe("session intent commands", () => {
     const events: unknown[] = []
     const publisher = { start: () => {}, publishEvent: () => {}, stop: () => {} }
     const hooks = createSessionTrackerHooks(publisher, {
+      directory: "/project",
       rpc: { request: async <T>(operation: string, args: Record<string, unknown>) => await request(operation, args) as T },
       client: {
         tui: {
@@ -340,6 +379,62 @@ describe("session intent commands", () => {
     expect(events).toEqual([
       ["toast", { body: { message: "Could not archive session: daemon offline", variant: "error" } }],
     ])
+  })
+
+  test.each([
+    ["archive-session", "closed"],
+    ["stash-session", "stash"],
+  ])("creates a missing %s intent before retrying status once", async (command, status) => {
+    const requests: unknown[] = []
+    let first = true
+    const { hooks, events } = commandHarness(async (operation, args) => {
+      requests.push([operation, args])
+      if (first) { first = false; throw new RpcResponseError("NOT_FOUND", "missing") }
+      return {}
+    })
+    try {
+      await hooks["command.execute.before"]!({ command, sessionID: "ses_new", arguments: "" }, { parts: [] })
+    } catch (error) {
+      expect((error as Error).message).toBe("__session_tracker_handled__")
+    }
+    expect(requests).toEqual([
+      ["set_status", { session_id: "ses_new", status }],
+      ["prepare_launch", { session_id: "ses_new", cwd: "/project" }],
+      ["set_status", { session_id: "ses_new", status }],
+    ])
+    expect(events.at(-1)).toEqual(["publish", { body: { type: "tui.command.execute", properties: { command: "app.exit" } } }])
+  })
+
+  test("does not prepare an intent for non-NOT_FOUND RPC errors", async () => {
+    const requests: unknown[] = []
+    const { hooks, events } = commandHarness(async (operation, args) => {
+      requests.push([operation, args])
+      throw new RpcResponseError("PRIORITY_CONFLICT", "priority conflict")
+    })
+    try {
+      await hooks["command.execute.before"]!({ command: "archive-session", sessionID: "ses_new", arguments: "" }, {})
+    } catch (error) {
+      expect((error as Error).message).toBe("__session_tracker_handled__")
+    }
+    expect(requests).toEqual([["set_status", { session_id: "ses_new", status: "closed" }]])
+    expect(events).toEqual([["toast", { body: { message: "Could not archive session: priority conflict", variant: "error" } }]])
+  })
+
+  test("surfaces one failed fallback retry without looping", async () => {
+    const requests: unknown[] = []
+    const { hooks, events } = commandHarness(async (operation, args) => {
+      requests.push([operation, args])
+      if (requests.length === 1) throw new RpcResponseError("NOT_FOUND", "missing")
+      if (requests.length === 3) throw new RpcResponseError("NOT_FOUND", "still missing")
+      return {}
+    })
+    try {
+      await hooks["command.execute.before"]!({ command: "stash-session", sessionID: "ses_new", arguments: "" }, {})
+    } catch (error) {
+      expect((error as Error).message).toBe("__session_tracker_handled__")
+    }
+    expect(requests.map((request: any) => request[0])).toEqual(["set_status", "prepare_launch", "set_status"])
+    expect(events).toEqual([["toast", { body: { message: "Could not stash session: still missing", variant: "error" } }]])
   })
 
   test("ignores unrelated commands including inherited object property names", async () => {

@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs"
 import { createConnection } from "node:net"
 import { join } from "node:path"
 import type { Plugin } from "@opencode-ai/plugin"
-import { UnixReconcilerRpcClient, type ReconcilerRpcClient } from "./bin/lib/rpc"
+import { RpcResponseError, UnixReconcilerRpcClient, type ReconcilerRpcClient } from "./bin/lib/rpc"
 
 export const MAX_PUBLISHER_MESSAGE_BYTES = 65_536
 export const PUBLISHER_DEADLINES = { connectMs: 100, writeMs: 100 } as const
@@ -22,7 +22,7 @@ type SessionCommandClient = {
   }
 }
 
-type SessionCommandDependencies = { rpc: ReconcilerRpcClient; client: SessionCommandClient }
+type SessionCommandDependencies = { rpc: ReconcilerRpcClient; client: SessionCommandClient; directory: string }
 
 const COMMAND_HANDLED = "__session_tracker_handled__"
 const SESSION_COMMANDS = {
@@ -60,7 +60,13 @@ export function createSessionTrackerHooks(
         const intent = SESSION_COMMANDS[input.command as keyof typeof SESSION_COMMANDS]
 
         try {
-          await commands.rpc.request("set_status", { session_id: input.sessionID, status: intent.status })
+          try {
+            await commands.rpc.request("set_status", { session_id: input.sessionID, status: intent.status })
+          } catch (error) {
+            if (!(error instanceof RpcResponseError) || error.code !== "NOT_FOUND") throw error
+            await commands.rpc.request("prepare_launch", { session_id: input.sessionID, cwd: commands.directory })
+            await commands.rpc.request("set_status", { session_id: input.sessionID, status: intent.status })
+          }
         } catch (error) {
           const detail = error instanceof Error ? error.message : String(error)
           await commands.client.tui.showToast({
@@ -126,7 +132,7 @@ export function createSessionTrackerPlugin(
       identity: { opencode, kitty: kitty ?? null },
       transport: createTransport(socket),
       sessionId,
-    }), { rpc: createRpcClient(socket), client })
+    }), { rpc: createRpcClient(socket), client, directory })
   }
   return { id: "session-tracker", server }
 }
@@ -163,6 +169,18 @@ export const OPENCODE_1_18_EVENT_NAMES = [
 ] as const
 
 function eventHint(event: any): { name: string; sessionId: string; payload: Record<string, unknown> } | undefined {
+  if (event?.type === "message.updated") {
+    const info = event?.properties?.info
+    if (!info || typeof info !== "object" || Array.isArray(info) || !branded(info.sessionID, "ses_")) return
+    if (info.role === "user") return {
+      name: "session.status", sessionId: info.sessionID,
+      payload: { sessionID: info.sessionID, status: { type: "busy" } },
+    }
+    if (info.role === "assistant" && Number.isSafeInteger(info.time?.completed)) return {
+      name: "session.idle", sessionId: info.sessionID, payload: { sessionID: info.sessionID },
+    }
+    return
+  }
   if (!OPENCODE_1_18_EVENT_NAMES.includes(event?.type)) return
   const properties = event?.properties
   const sessionId = stringField(properties?.sessionID ?? properties?.info?.id)
