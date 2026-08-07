@@ -3,6 +3,7 @@ use std::{collections::HashMap, path::Path};
 use rusqlite::{
     params, Connection, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior,
 };
+use sha2::{Digest, Sha256};
 
 use crate::{
     domain::{
@@ -13,7 +14,8 @@ use crate::{
     paging::PagingError,
     rpc::{
         ActiveKittyTarget, EffectiveState, IntentStatus, JumpCandidate, PrepareLaunchData,
-        PriorityExpectation, RestoreCandidate, SessionRow,
+        PriorityExpectation, RepairRootBackfillTimestampsData, RestoreCandidate, SessionRow,
+        ROOT_BACKFILL_REPAIR_MANIFEST_SHA256,
     },
 };
 
@@ -27,6 +29,7 @@ pub enum StoreError {
     PriorityConflict,
     InvalidArgument,
     Paging(PagingError),
+    AdministrativeRepair(String),
 }
 
 impl From<rusqlite::Error> for StoreError {
@@ -70,6 +73,14 @@ pub struct EventReduction {
     pub accepted: bool,
     pub affected_roots: Vec<String>,
 }
+
+const ROOT_BACKFILL_REPAIR_MARKER: &str = "repair-root-backfill-timestamps-v1";
+const ROOT_BACKFILL_REPAIR_SOURCE: &str = "administrative:repair_root_backfill_timestamps_v1;canonical=session_id<TAB>source_created<TAB>source_updated<LF>;order=bytewise";
+const ROOT_BACKFILL_CLUSTER_START: i64 = 1_786_102_392_603;
+const ROOT_BACKFILL_CLUSTER_END: i64 = 1_786_102_394_213;
+const ROOT_BACKFILL_EXPECTED_COUNT: i64 = 107;
+const ROOT_BACKFILL_MANIFEST_BYTES: &[u8] = include_bytes!("root_backfill_manifest_v1.tsv");
+const ROOT_BACKFILL_MANIFEST: &str = include_str!("root_backfill_manifest_v1.tsv");
 
 impl Store {
     pub fn open(path: impl AsRef<Path>, now_unix_ms: i64) -> StoreResult<Self> {
@@ -1063,6 +1074,145 @@ impl Store {
             .map_err(Into::into)
     }
 
+    pub fn repair_root_backfill_timestamps_v1(
+        &mut self,
+        completed_unix_ms: i64,
+    ) -> StoreResult<RepairRootBackfillTimestampsData> {
+        let embedded_hash = format!("{:x}", Sha256::digest(ROOT_BACKFILL_MANIFEST_BYTES));
+        if embedded_hash != ROOT_BACKFILL_REPAIR_MANIFEST_SHA256 {
+            return Err(StoreError::AdministrativeRepair(
+                "embedded repair manifest fingerprint does not match the compiled expectation"
+                    .into(),
+            ));
+        }
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        install_root_backfill_manifest(&transaction)?;
+        let marker = transaction
+            .query_row(
+                "SELECT source_path, source_sha256 FROM import_marker WHERE name = ?1",
+                [ROOT_BACKFILL_REPAIR_MARKER],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+            )
+            .optional()?;
+
+        if let Some((source_path, expected_hash)) = marker {
+            let (count, actual_hash) = repaired_root_backfill_fingerprint(&transaction)?;
+            if source_path != ROOT_BACKFILL_REPAIR_SOURCE
+                || expected_hash.as_deref() != Some(ROOT_BACKFILL_REPAIR_MANIFEST_SHA256)
+                || actual_hash != ROOT_BACKFILL_REPAIR_MANIFEST_SHA256
+                || count != ROOT_BACKFILL_EXPECTED_COUNT
+            {
+                return Err(StoreError::AdministrativeRepair(
+                    "repair marker exists but repaired rows do not match its durable state".into(),
+                ));
+            }
+            transaction.execute_batch("DROP TABLE admin_root_backfill_manifest")?;
+            transaction.commit()?;
+            return Ok(RepairRootBackfillTimestampsData {
+                outcome: "already_applied".into(),
+                repaired_count: 0,
+            });
+        }
+
+        let (count, target_hash) = guarded_root_backfill_fingerprint(&transaction)?;
+        if count != ROOT_BACKFILL_EXPECTED_COUNT
+            || target_hash != ROOT_BACKFILL_REPAIR_MANIFEST_SHA256
+        {
+            return Err(StoreError::AdministrativeRepair(format!(
+                "expected exact manifest of {ROOT_BACKFILL_EXPECTED_COUNT} guarded rows, found {count} with fingerprint {target_hash}"
+            )));
+        }
+        let protected_before = protected_state_snapshot(&transaction)?;
+        let updated = transaction.execute(
+            "UPDATE intent_session
+             SET created_unix_ms = source_created_unix_ms,
+                 updated_unix_ms = source_updated_unix_ms
+             WHERE session_id IN (SELECT session_id FROM admin_root_backfill_manifest)
+               AND parent_session_id IS NULL
+               AND typeof(source_created_unix_ms) = 'integer'
+               AND typeof(source_updated_unix_ms) = 'integer'
+               AND typeof(created_unix_ms) = 'integer'
+               AND typeof(updated_unix_ms) = 'integer'
+               AND source_created_unix_ms >= 0
+               AND source_updated_unix_ms >= source_created_unix_ms
+               AND created_unix_ms = updated_unix_ms
+               AND created_unix_ms BETWEEN ?1 AND ?2
+               AND EXISTS (SELECT 1 FROM admin_root_backfill_manifest AS manifest
+                           WHERE manifest.session_id = intent_session.session_id
+                             AND manifest.source_created_unix_ms = intent_session.source_created_unix_ms
+                             AND manifest.source_updated_unix_ms = intent_session.source_updated_unix_ms)
+               AND NOT EXISTS (SELECT 1 FROM binding WHERE binding.session_id = intent_session.session_id)",
+            [ROOT_BACKFILL_CLUSTER_START, ROOT_BACKFILL_CLUSTER_END],
+        )?;
+        if updated != ROOT_BACKFILL_EXPECTED_COUNT as usize {
+            return Err(StoreError::AdministrativeRepair(format!(
+                "expected exactly {ROOT_BACKFILL_EXPECTED_COUNT} timestamp updates, applied {updated}"
+            )));
+        }
+        let (destination_count, destination_hash) =
+            destination_root_backfill_fingerprint(&transaction)?;
+        if destination_count != ROOT_BACKFILL_EXPECTED_COUNT
+            || destination_hash != ROOT_BACKFILL_REPAIR_MANIFEST_SHA256
+        {
+            return Err(StoreError::AdministrativeRepair(
+                "timestamp destination fingerprint does not match the repair manifest".into(),
+            ));
+        }
+        if protected_state_snapshot(&transaction)? != protected_before {
+            return Err(StoreError::AdministrativeRepair(
+                "protected durable state changed during timestamp repair".into(),
+            ));
+        }
+        let marker_inserted = transaction.execute(
+            "INSERT INTO import_marker(name, source_path, source_sha256, completed_unix_ms)
+             VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![
+                ROOT_BACKFILL_REPAIR_MARKER,
+                ROOT_BACKFILL_REPAIR_SOURCE,
+                target_hash,
+                completed_unix_ms,
+            ],
+        )?;
+        if marker_inserted != 1 {
+            return Err(StoreError::AdministrativeRepair(
+                "repair marker insert did not affect exactly one row".into(),
+            ));
+        }
+        let marker = transaction
+            .query_row(
+                "SELECT source_path, source_sha256, completed_unix_ms
+                 FROM import_marker WHERE name = ?1",
+                [ROOT_BACKFILL_REPAIR_MARKER],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        if marker
+            != Some((
+                ROOT_BACKFILL_REPAIR_SOURCE.to_owned(),
+                Some(ROOT_BACKFILL_REPAIR_MANIFEST_SHA256.to_owned()),
+                completed_unix_ms,
+            ))
+        {
+            return Err(StoreError::AdministrativeRepair(
+                "repair marker contents do not match the completed transaction".into(),
+            ));
+        }
+        transaction.execute_batch("DROP TABLE admin_root_backfill_manifest")?;
+        transaction.commit()?;
+        Ok(RepairRootBackfillTimestampsData {
+            outcome: "applied".into(),
+            repaired_count: ROOT_BACKFILL_EXPECTED_COUNT as u64,
+        })
+    }
+
     pub fn continue_for_cwd(&self, cwd: &str) -> StoreResult<String> {
         self.connection
             .query_row(
@@ -1202,6 +1352,301 @@ fn owns_active_authority(
             |row| row.get(0),
         )
         .map_err(Into::into)
+}
+
+fn guarded_root_backfill_fingerprint(transaction: &Transaction<'_>) -> StoreResult<(i64, String)> {
+    fingerprint_rows(
+        transaction,
+        "intent_session.parent_session_id IS NULL
+         AND typeof(intent_session.source_created_unix_ms) = 'integer'
+         AND typeof(intent_session.source_updated_unix_ms) = 'integer'
+         AND typeof(intent_session.created_unix_ms) = 'integer'
+         AND typeof(intent_session.updated_unix_ms) = 'integer'
+         AND intent_session.source_created_unix_ms >= 0
+         AND intent_session.source_updated_unix_ms >= intent_session.source_created_unix_ms
+         AND intent_session.created_unix_ms = intent_session.updated_unix_ms
+         AND intent_session.created_unix_ms BETWEEN ?1 AND ?2
+         AND NOT EXISTS (SELECT 1 FROM binding WHERE binding.session_id = intent_session.session_id)",
+         true,
+         false,
+    )
+}
+
+fn repaired_root_backfill_fingerprint(transaction: &Transaction<'_>) -> StoreResult<(i64, String)> {
+    fingerprint_rows(
+        transaction,
+        "typeof(intent_session.source_created_unix_ms) = 'integer'
+         AND typeof(intent_session.source_updated_unix_ms) = 'integer'
+         AND typeof(intent_session.created_unix_ms) = 'integer'
+         AND typeof(intent_session.updated_unix_ms) = 'integer'
+         AND intent_session.source_created_unix_ms = manifest.source_created_unix_ms
+         AND intent_session.source_updated_unix_ms = manifest.source_updated_unix_ms
+         AND intent_session.created_unix_ms = manifest.source_created_unix_ms
+         AND intent_session.updated_unix_ms = manifest.source_updated_unix_ms",
+        false,
+        true,
+    )
+}
+
+fn destination_root_backfill_fingerprint(
+    transaction: &Transaction<'_>,
+) -> StoreResult<(i64, String)> {
+    let mut statement = transaction.prepare(
+        "SELECT intent_session.session_id, intent_session.created_unix_ms,
+                intent_session.updated_unix_ms
+         FROM intent_session
+         JOIN admin_root_backfill_manifest AS manifest
+           ON manifest.session_id = intent_session.session_id
+         WHERE typeof(intent_session.created_unix_ms) = 'integer'
+           AND typeof(intent_session.updated_unix_ms) = 'integer'
+           AND intent_session.created_unix_ms = manifest.source_created_unix_ms
+           AND intent_session.updated_unix_ms = manifest.source_updated_unix_ms
+         ORDER BY intent_session.session_id",
+    )?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(canonical_timestamp_fingerprint(&rows))
+}
+
+fn fingerprint_rows(
+    transaction: &Transaction<'_>,
+    predicate: &str,
+    cluster_bound: bool,
+    manifest_bound: bool,
+) -> StoreResult<(i64, String)> {
+    let join = if manifest_bound {
+        "JOIN admin_root_backfill_manifest AS manifest ON manifest.session_id = intent_session.session_id"
+    } else {
+        ""
+    };
+    let sql = format!(
+        "SELECT intent_session.session_id, intent_session.source_created_unix_ms,
+                intent_session.source_updated_unix_ms
+         FROM intent_session {join}
+         WHERE {predicate} ORDER BY intent_session.session_id"
+    );
+    let mut statement = transaction.prepare(&sql)?;
+    let args: &[&dyn rusqlite::ToSql] = if cluster_bound {
+        &[&ROOT_BACKFILL_CLUSTER_START, &ROOT_BACKFILL_CLUSTER_END]
+    } else {
+        &[]
+    };
+    let rows = statement
+        .query_map(args, |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(canonical_timestamp_fingerprint(&rows))
+}
+
+fn canonical_timestamp_fingerprint(rows: &[(String, i64, i64)]) -> (i64, String) {
+    let mut hasher = Sha256::new();
+    for (id, created, updated) in rows {
+        hasher.update(id.as_bytes());
+        hasher.update(b"\t");
+        hasher.update(created.to_string().as_bytes());
+        hasher.update(b"\t");
+        hasher.update(updated.to_string().as_bytes());
+        hasher.update(b"\n");
+    }
+    (rows.len() as i64, format!("{:x}", hasher.finalize()))
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ProtectedStateSnapshot {
+    target_intents: String,
+    non_target_intents: String,
+    bindings: String,
+}
+
+fn protected_state_snapshot(transaction: &Transaction<'_>) -> StoreResult<ProtectedStateSnapshot> {
+    let target_columns = [
+        "session_id",
+        "status",
+        "priority",
+        "profile",
+        "cwd",
+        "title",
+        "project",
+        "branch",
+        "cost",
+        "preferred_restore_workspace",
+        "preferred_restore_monitor",
+        "restore_eligible",
+        "parent_session_id",
+        "source_created_unix_ms",
+        "source_updated_unix_ms",
+    ];
+    let all_intent_columns = [
+        "session_id",
+        "status",
+        "priority",
+        "profile",
+        "cwd",
+        "title",
+        "project",
+        "branch",
+        "cost",
+        "preferred_restore_workspace",
+        "preferred_restore_monitor",
+        "restore_eligible",
+        "created_unix_ms",
+        "updated_unix_ms",
+        "parent_session_id",
+        "source_created_unix_ms",
+        "source_updated_unix_ms",
+    ];
+    let binding_columns = [
+        "binding_id",
+        "session_id",
+        "op_boot_id",
+        "op_pid",
+        "op_starttime_ticks",
+        "kitty_boot_id",
+        "kitty_pid",
+        "kitty_starttime_ticks",
+        "publisher_id",
+        "publisher_generation",
+        "association_generation",
+        "state",
+        "restore_eligible",
+        "event_seq",
+        "x11_window",
+        "i3_mark",
+        "workspace",
+        "monitor",
+        "detached_at_unix_ms",
+        "detach_deadline_unix_ms",
+        "detach_reason",
+        "replaced_at_unix_ms",
+        "replacement_reason",
+        "dead_at_unix_ms",
+        "dead_reason",
+    ];
+    let target_query = typed_snapshot_query(
+        &target_columns,
+        "FROM intent_session
+         JOIN admin_root_backfill_manifest AS manifest
+           ON manifest.session_id = intent_session.session_id
+         ORDER BY intent_session.session_id",
+    );
+    let non_target_query = typed_snapshot_query(
+        &all_intent_columns,
+        "FROM intent_session
+         WHERE NOT EXISTS (SELECT 1 FROM admin_root_backfill_manifest AS manifest
+                           WHERE manifest.session_id = intent_session.session_id)
+         ORDER BY intent_session.session_id",
+    );
+    let binding_query = typed_snapshot_query(&binding_columns, "FROM binding ORDER BY binding_id");
+    Ok(ProtectedStateSnapshot {
+        target_intents: hash_typed_rows(transaction, &target_query, target_columns.len())?,
+        non_target_intents: hash_typed_rows(
+            transaction,
+            &non_target_query,
+            all_intent_columns.len(),
+        )?,
+        bindings: hash_typed_rows(transaction, &binding_query, binding_columns.len())?,
+    })
+}
+
+fn typed_snapshot_query(columns: &[&str], from_where: &str) -> String {
+    let selections = columns
+        .iter()
+        .flat_map(|column| {
+            [
+                format!("typeof(intent_session.{column})"),
+                format!("quote(intent_session.{column})"),
+            ]
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let selections = if from_where.contains("FROM binding") {
+        columns
+            .iter()
+            .flat_map(|column| {
+                [
+                    format!("typeof(binding.{column})"),
+                    format!("quote(binding.{column})"),
+                ]
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    } else {
+        selections
+    };
+    format!("SELECT {selections} {from_where}")
+}
+
+fn hash_typed_rows(
+    transaction: &Transaction<'_>,
+    query: &str,
+    field_count: usize,
+) -> StoreResult<String> {
+    let mut statement = transaction.prepare(query)?;
+    let mut rows = statement.query([])?;
+    let mut hasher = Sha256::new();
+    while let Some(row) = rows.next()? {
+        for index in 0..field_count {
+            for offset in [0, 1] {
+                let value = row.get::<_, String>(index * 2 + offset)?;
+                hasher.update(value.len().to_string().as_bytes());
+                hasher.update(b":");
+                hasher.update(value.as_bytes());
+                hasher.update(b"|");
+            }
+        }
+        hasher.update(b"\n");
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+fn install_root_backfill_manifest(transaction: &Transaction<'_>) -> StoreResult<()> {
+    transaction.execute_batch(
+        "CREATE TEMP TABLE admin_root_backfill_manifest(
+             session_id TEXT PRIMARY KEY,
+             source_created_unix_ms INTEGER NOT NULL,
+             source_updated_unix_ms INTEGER NOT NULL
+         )",
+    )?;
+    for line in ROOT_BACKFILL_MANIFEST.lines() {
+        let mut fields = line.split('\t');
+        let session_id = fields.next().ok_or(StoreError::InvalidArgument)?;
+        let source_created = fields
+            .next()
+            .and_then(|value| value.parse::<i64>().ok())
+            .ok_or(StoreError::InvalidArgument)?;
+        let source_updated = fields
+            .next()
+            .and_then(|value| value.parse::<i64>().ok())
+            .ok_or(StoreError::InvalidArgument)?;
+        if fields.next().is_some() {
+            return Err(StoreError::InvalidArgument);
+        }
+        transaction.execute(
+            "INSERT INTO admin_root_backfill_manifest VALUES (?1, ?2, ?3)",
+            params![session_id, source_created, source_updated],
+        )?;
+    }
+    if transaction.query_row(
+        "SELECT COUNT(*) FROM admin_root_backfill_manifest",
+        [],
+        |row| row.get::<_, i64>(0),
+    )? != ROOT_BACKFILL_EXPECTED_COUNT
+    {
+        return Err(StoreError::InvalidArgument);
+    }
+    Ok(())
 }
 
 fn apply_event_in_transaction(

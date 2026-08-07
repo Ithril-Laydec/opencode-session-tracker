@@ -8,6 +8,10 @@ pub type RpcReply = ReplyEnvelope;
 pub const DEFAULT_PAGE_LIMIT: u16 = 100;
 pub const MAX_PAGE_LIMIT: u16 = 250;
 pub const MAX_REPLY_BYTES: usize = 65_536;
+pub const ROOT_BACKFILL_REPAIR_MANIFEST_SHA256: &str =
+    "a37764b50d793f8c9de4b2131f6474713037ac3b67579b37d92a4402492605ff";
+pub const ROOT_BACKFILL_REPAIR_CONFIRMATION: &str =
+    "repair_root_backfill_timestamps_v1|manifest_sha256=a37764b50d793f8c9de4b2131f6474713037ac3b67579b37d92a4402492605ff";
 
 pub fn paging_v1_capabilities() -> PagingV1Capabilities {
     PagingV1Capabilities {
@@ -181,6 +185,9 @@ pub enum RpcOperation {
         cursor: Option<String>,
         limit: Option<u16>,
     },
+    RepairRootBackfillTimestampsV1 {
+        confirmation: String,
+    },
     Status {},
 }
 
@@ -229,6 +236,9 @@ impl RpcRequest {
             | RpcOperation::PrepareLaunch { session_id, .. }
             | RpcOperation::SetStatus { session_id, .. } => non_empty(session_id),
             RpcOperation::ListPriority { .. } => true,
+            RpcOperation::RepairRootBackfillTimestampsV1 { confirmation } => {
+                confirmation == ROOT_BACKFILL_REPAIR_CONFIRMATION
+            }
             RpcOperation::SwapPriority { first, second } => {
                 non_empty(&first.session_id)
                     && non_empty(&second.session_id)
@@ -277,6 +287,12 @@ pub struct PrepareLaunchData {
     pub session_id: String,
     pub cwd: String,
     pub profile: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct RepairRootBackfillTimestampsData {
+    pub outcome: String,
+    pub repaired_count: u64,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

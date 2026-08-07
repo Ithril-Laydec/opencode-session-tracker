@@ -20,7 +20,7 @@ use crate::{
     paging::{PageFilters, PageOperation, PageRegistry, PageRows, PagingError},
     rpc::{
         paging_v1_capabilities, ReplyEnvelope, RpcOperation, StatusCapabilities, StatusData,
-        DEFAULT_PAGE_LIMIT, MAX_PAGE_LIMIT, MAX_REPLY_BYTES,
+        DEFAULT_PAGE_LIMIT, MAX_PAGE_LIMIT, MAX_REPLY_BYTES, ROOT_BACKFILL_REPAIR_CONFIRMATION,
     },
     snapshot::{Slot, Snapshot},
     store::{Store, StoreError},
@@ -537,6 +537,16 @@ impl Actor {
                         .map(PageRows::ActiveKittyTargets)
                 },
             ),
+            RpcOperation::RepairRootBackfillTimestampsV1 { confirmation } => {
+                // Same-UID RPC callers can already read/write this database; this exact
+                // confirmation is an accidental-use guard, not an authentication boundary.
+                if confirmation != ROOT_BACKFILL_REPAIR_CONFIRMATION {
+                    return Err(StoreError::AdministrativeRepair(
+                        "invalid administrative repair confirmation".into(),
+                    ));
+                }
+                to_json(self.store.repair_root_backfill_timestamps_v1(now.unix_ms)?)
+            }
             RpcOperation::Status {} => to_json(StatusData {
                 generation: self.daemon_generation.clone(),
                 revision: self.store.projection_state()?.revision,
@@ -988,6 +998,9 @@ fn rpc_error_reply(request_id: String, error: StoreError) -> ReplyEnvelope {
             "CONFLICT",
             "durable state could not complete the request",
         ),
+        StoreError::AdministrativeRepair(message) => {
+            ReplyEnvelope::rejected(request_id, "CONFLICT", message)
+        }
     }
 }
 

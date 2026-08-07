@@ -534,7 +534,8 @@ impl ImportError {
                 | StoreError::SessionNotFound
                 | StoreError::PriorityConflict
                 | StoreError::InvalidArgument
-                | StoreError::Paging(_),
+                | StoreError::Paging(_)
+                | StoreError::AdministrativeRepair(_),
             )
             | Self::InvalidStatus(_) => false,
         }

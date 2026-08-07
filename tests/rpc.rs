@@ -1,4 +1,4 @@
-use session_reconciler::rpc::{RpcReply, RpcRequest};
+use session_reconciler::rpc::{RpcReply, RpcRequest, ROOT_BACKFILL_REPAIR_CONFIRMATION};
 
 #[test]
 fn rpc_request_decodes_every_consumer_operation_with_its_exact_args() {
@@ -38,6 +38,10 @@ fn rpc_request_decodes_every_consumer_operation_with_its_exact_args() {
         ("restore_candidates", serde_json::json!({})),
         ("jump_candidate", serde_json::json!({"focused_mark": null})),
         ("active_kitty_targets", serde_json::json!({})),
+        (
+            "repair_root_backfill_timestamps_v1",
+            serde_json::json!({"confirmation": ROOT_BACKFILL_REPAIR_CONFIRMATION}),
+        ),
         ("status", serde_json::json!({})),
     ];
 
@@ -95,11 +99,19 @@ fn rpc_request_rejects_unknown_envelope_fields_and_malformed_operation_args() {
             "missing required variant arg",
             request("match_prefix", serde_json::json!({})),
         ),
+        (
+            "wrong administrative confirmation",
+            request(
+                "repair_root_backfill_timestamps_v1",
+                serde_json::json!({"confirmation": "wrong"}),
+            ),
+        ),
     ];
 
     for (name, malformed) in cases {
+        let decoded = serde_json::from_value::<RpcRequest>(malformed);
         assert!(
-            serde_json::from_value::<RpcRequest>(malformed).is_err(),
+            decoded.map_or(true, |request| request.validate().is_err()),
             "{name}"
         );
     }
