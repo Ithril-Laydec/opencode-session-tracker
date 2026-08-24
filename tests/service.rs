@@ -428,7 +428,7 @@ async fn v3_startup_fails_closed_without_source_then_retries_the_whole_migration
             0
         ))
         .unwrap(),
-        5
+        6
     );
     assert_eq!(
         db.query_row(

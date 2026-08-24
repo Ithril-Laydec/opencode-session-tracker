@@ -1,6 +1,6 @@
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
 
-const VERSION: i64 = 5;
+const VERSION: i64 = 6;
 
 const V1_DDL: &str = "
 CREATE TABLE schema_migration(version INTEGER PRIMARY KEY, applied_unix_ms INTEGER NOT NULL);
@@ -147,6 +147,17 @@ fn apply_and_record_v5(
     Ok(())
 }
 
+fn apply_and_record_v6(
+    transaction: &Transaction<'_>,
+    applied_unix_ms: i64,
+) -> rusqlite::Result<()> {
+    transaction.execute(
+        "INSERT INTO schema_migration(version, applied_unix_ms) VALUES (6, ?1)",
+        [applied_unix_ms],
+    )?;
+    Ok(())
+}
+
 /// Completes the v3→v4 parent repair only after the authoritative source has
 /// been read and validated outside the destination transaction.
 pub fn migrate_v3_to_v4(
@@ -265,6 +276,7 @@ fn migrate_internal(
             [applied_unix_ms],
         )?;
         apply_and_record_v5(&transaction, applied_unix_ms)?;
+        apply_and_record_v6(&transaction, applied_unix_ms)?;
         return transaction.commit();
     }
 
@@ -303,6 +315,7 @@ fn migrate_internal(
                 [applied_unix_ms],
             )?;
             apply_and_record_v5(&transaction, applied_unix_ms)?;
+            apply_and_record_v6(&transaction, applied_unix_ms)?;
             transaction.commit()
         }
         Some(2) => {
@@ -320,6 +333,7 @@ fn migrate_internal(
                 [applied_unix_ms],
             )?;
             apply_and_record_v5(&transaction, applied_unix_ms)?;
+            apply_and_record_v6(&transaction, applied_unix_ms)?;
             transaction.commit()
         }
         Some(3) => {
@@ -331,12 +345,20 @@ fn migrate_internal(
                 [applied_unix_ms],
             )?;
             apply_and_record_v5(&transaction, applied_unix_ms)?;
+            apply_and_record_v6(&transaction, applied_unix_ms)?;
             transaction.commit()
         }
         Some(4) => {
             let transaction =
                 connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
             apply_and_record_v5(&transaction, applied_unix_ms)?;
+            apply_and_record_v6(&transaction, applied_unix_ms)?;
+            transaction.commit()
+        }
+        Some(5) => {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            apply_and_record_v6(&transaction, applied_unix_ms)?;
             transaction.commit()
         }
         Some(VERSION) => Ok(()),
@@ -519,7 +541,7 @@ mod tests {
                 .unwrap()
                 .collect::<Result<Vec<_>, _>>()
                 .unwrap(),
-            vec![1, 2, 3, 4, 5]
+            vec![1, 2, 3, 4, 5, 6]
         );
         assert_eq!(
             db.prepare(
@@ -726,7 +748,7 @@ mod tests {
                 0
             ))
             .unwrap(),
-            5
+            6
         );
     }
 
@@ -849,7 +871,7 @@ mod tests {
             db.query_row("SELECT COUNT(*) FROM schema_migration", [], |row| row
                 .get::<_, i64>(0))
                 .unwrap(),
-            5
+            6
         );
         for column in [
             "parent_session_id",
@@ -902,6 +924,75 @@ mod tests {
     }
 
     #[test]
+    fn v5_to_v6_records_compatibility_without_creating_repair_manifest() {
+        let mut db = Connection::open_in_memory().unwrap();
+        migrate(&mut db, 10).unwrap();
+        db.execute("DELETE FROM schema_migration WHERE version = 6", [])
+            .unwrap();
+
+        migrate(&mut db, 20).unwrap();
+        assert_eq!(
+            db.query_row("SELECT MAX(version) FROM schema_migration", [], |row| row
+                .get::<_, i64>(
+                0
+            ))
+            .unwrap(),
+            6
+        );
+        assert!(!db
+            .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='repair_manifest'")
+            .unwrap()
+            .exists([])
+            .unwrap());
+    }
+
+    #[test]
+    fn existing_v6_repair_manifest_is_preserved_as_legacy_state() {
+        let mut db = Connection::open_in_memory().unwrap();
+        migrate(&mut db, 10).unwrap();
+        db.execute(
+            "INSERT INTO import_marker(name,source_path,source_sha256,completed_unix_ms)
+             VALUES ('retained-repair','audit','hash',21)",
+            [],
+        )
+        .unwrap();
+        db.execute_batch(
+            "CREATE TABLE repair_manifest(
+               marker_name TEXT PRIMARY KEY REFERENCES import_marker(name),
+               canonical_payload TEXT NOT NULL,
+               manifest_sha256 TEXT NOT NULL,
+               root_count INTEGER NOT NULL,
+               edge_count INTEGER NOT NULL
+             );",
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO repair_manifest(marker_name,canonical_payload,manifest_sha256,root_count,edge_count)
+             VALUES ('retained-repair','payload','hash',4,4)",
+            [],
+        )
+        .unwrap();
+
+        migrate(&mut db, 30).unwrap();
+        migrate(&mut db, 40).unwrap();
+        assert_eq!(
+            db.query_row(
+                "SELECT canonical_payload,manifest_sha256,root_count,edge_count
+                 FROM repair_manifest WHERE marker_name='retained-repair'",
+                [],
+                |row| Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?
+                )),
+            )
+            .unwrap(),
+            ("payload".into(), "hash".into(), 4, 4)
+        );
+    }
+
+    #[test]
     fn migration_upgrades_existing_v1_databases_with_historical_metadata_columns() {
         let mut db = Connection::open_in_memory().unwrap();
         db.execute_batch(V1_DDL).unwrap();
@@ -920,7 +1011,7 @@ mod tests {
                 .unwrap()
                 .collect::<Result<Vec<_>, _>>()
                 .unwrap(),
-            vec![1, 2, 3, 4, 5]
+            vec![1, 2, 3, 4, 5, 6]
         );
         assert_eq!(
             db.prepare(
@@ -972,7 +1063,7 @@ mod tests {
                 0
             ))
             .unwrap(),
-            5
+            6
         );
         assert_eq!(
             db.query_row(
@@ -1015,7 +1106,7 @@ mod tests {
                 0
             ))
             .unwrap(),
-            5
+            6
         );
         for (table, expected) in [
             ("materialized_session", true),
@@ -1166,7 +1257,7 @@ mod tests {
                 0
             ))
             .unwrap(),
-            5
+            6
         );
     }
 
@@ -1408,7 +1499,7 @@ mod tests {
                 0
             ))
             .unwrap(),
-            5
+            6
         );
         assert_eq!(
             db.query_row(
