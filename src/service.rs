@@ -20,7 +20,7 @@ use crate::{
     actor::{Actor, ActorError, Command, RuntimeMetrics, Timestamp},
     collectors::{
         proc::{AdapterError, LinuxProc},
-        CollectorOutcome, CommandRunner, LivenessCollector,
+        CollectorOutcome, CommandOutput, CommandRunner, LivenessCollector,
     },
     config::{fresh_generation, Config},
     import::read_parent_snapshot,
@@ -248,21 +248,113 @@ impl LivenessSource for SystemLivenessSource {
 struct SystemCommandRunner;
 
 impl CommandRunner for SystemCommandRunner {
-    fn run(&self, program: &str, args: &[String]) -> Result<String, AdapterError> {
-        let output = ProcessCommand::new(program)
-            .args(args)
-            .output()
-            .map_err(|error| {
-                if error.kind() == io::ErrorKind::NotFound {
-                    AdapterError::Missing
-                } else {
-                    AdapterError::Unavailable
-                }
-            })?;
-        if !(output.status.success() || (program == "xdotool" && output.status.code() == Some(1))) {
-            return Err(AdapterError::Unavailable);
+    fn run(&self, program: &str, args: &[String]) -> Result<CommandOutput, AdapterError> {
+        run_with_desktop_environment(
+            program,
+            |name| std::env::var_os(name),
+            || {
+                let output = ProcessCommand::new(program)
+                    .args(args)
+                    .output()
+                    .map_err(|error| {
+                        if error.kind() == io::ErrorKind::NotFound {
+                            AdapterError::Missing
+                        } else {
+                            AdapterError::Unavailable
+                        }
+                    })?;
+                Ok(CommandOutput {
+                    status: output.status.code(),
+                    stdout: String::from_utf8(output.stdout)
+                        .map_err(|_| AdapterError::Unavailable)?,
+                    stderr: String::from_utf8(output.stderr)
+                        .map_err(|_| AdapterError::Unavailable)?,
+                })
+            },
+        )
+    }
+}
+
+fn run_with_desktop_environment<T>(
+    program: &str,
+    environment: impl Fn(&str) -> Option<std::ffi::OsString>,
+    command: impl FnOnce() -> Result<T, AdapterError>,
+) -> Result<T, AdapterError> {
+    if !has_required_desktop_environment(program, environment) {
+        return Err(AdapterError::Unavailable);
+    }
+    command()
+}
+
+fn has_required_desktop_environment(
+    program: &str,
+    environment: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> bool {
+    let present = |name| environment(name).is_some_and(|value| !value.is_empty());
+    match program {
+        "xdotool" => present("DISPLAY"),
+        "i3-msg" => present("I3SOCK") || present("DISPLAY"),
+        _ => true,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{has_required_desktop_environment, run_with_desktop_environment};
+    use crate::collectors::proc::AdapterError;
+    use std::cell::Cell;
+
+    #[test]
+    fn desktop_collectors_require_only_the_environment_their_command_uses() {
+        assert!(has_required_desktop_environment(
+            "xdotool",
+            |name| match name {
+                "DISPLAY" => Some(":0".into()),
+                _ => None,
+            }
+        ));
+        assert!(has_required_desktop_environment(
+            "xdotool",
+            |name| match name {
+                "DISPLAY" => Some(":0".into()),
+                "XAUTHORITY" => Some("/tmp/xauthority".into()),
+                _ => None,
+            }
+        ));
+        assert!(has_required_desktop_environment(
+            "i3-msg",
+            |name| match name {
+                "DISPLAY" => Some(":0".into()),
+                _ => None,
+            }
+        ));
+        assert!(has_required_desktop_environment(
+            "i3-msg",
+            |name| match name {
+                "I3SOCK" => Some("/tmp/i3.sock".into()),
+                _ => None,
+            }
+        ));
+    }
+
+    #[test]
+    fn desktop_preflight_rejects_missing_discovery_variables_without_invoking_the_command() {
+        for program in ["xdotool", "i3-msg"] {
+            let invoked = Cell::new(false);
+
+            assert_eq!(
+                run_with_desktop_environment(
+                    program,
+                    |_| None,
+                    || {
+                        invoked.set(true);
+                        Ok(())
+                    },
+                ),
+                Err(AdapterError::Unavailable),
+            );
+            assert!(!invoked.get(), "{program} must not be invoked");
         }
-        String::from_utf8(output.stdout).map_err(|_| AdapterError::Unavailable)
     }
 }
 

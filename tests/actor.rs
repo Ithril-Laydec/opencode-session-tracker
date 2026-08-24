@@ -622,6 +622,44 @@ fn unvalidated_first_event_is_memory_only_and_absence_leaves_no_restart_orphans(
 }
 
 #[test]
+fn transient_liveness_keeps_a_pending_publisher_for_a_later_retry_while_absence_rejects_it() {
+    let mut actor = Actor::new(Store::in_memory(0).unwrap(), "generation-a");
+    actor
+        .handle(
+            Command::Publisher(event(
+                1,
+                "permission.asked",
+                "ses-root",
+                permission_payload("per_pending", "ses-root"),
+            )),
+            time(1),
+        )
+        .unwrap();
+
+    actor
+        .handle(
+            Command::Liveness {
+                binding: binding(),
+                outcome: CollectorOutcome::TransientError,
+            },
+            time(2),
+        )
+        .unwrap();
+    assert_eq!(actor.liveness_candidates(), vec![binding()]);
+
+    actor
+        .handle(
+            Command::Liveness {
+                binding: binding(),
+                outcome: CollectorOutcome::Absent,
+            },
+            time(3),
+        )
+        .unwrap();
+    assert!(actor.liveness_candidates().is_empty());
+}
+
+#[test]
 fn repeated_absent_claimants_and_pending_replacement_keep_durable_storage_empty() {
     let path = database_path("bounded-pending");
     let mut actor = Actor::new(Store::open(&path, 0).unwrap(), "generation-a");

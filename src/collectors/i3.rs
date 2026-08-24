@@ -29,13 +29,16 @@ pub fn resolve_window_location(
     x11_window: u64,
 ) -> CollectorOutcome<Location> {
     let args = vec!["-t".into(), "get_tree".into()];
-    let tree = match runner.run("i3-msg", &args) {
-        Ok(tree) => tree,
+    let output = match runner.run("i3-msg", &args) {
+        Ok(output) => output,
         Err(AdapterError::Missing | AdapterError::Unavailable) => {
             return CollectorOutcome::TransientError
         }
     };
-    let tree = match serde_json::from_str(&tree) {
+    if output.status != Some(0) {
+        return CollectorOutcome::TransientError;
+    }
+    let tree = match serde_json::from_str(&output.stdout) {
         Ok(tree) => tree,
         Err(_) => return CollectorOutcome::TransientError,
     };

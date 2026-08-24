@@ -3,8 +3,33 @@ use crate::{
     store::{Store, StoreResult},
 };
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CommandOutput {
+    pub status: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+impl CommandOutput {
+    pub fn success(stdout: impl Into<String>) -> Self {
+        Self {
+            status: Some(0),
+            stdout: stdout.into(),
+            stderr: String::new(),
+        }
+    }
+
+    pub fn exited(status: i32, stdout: impl Into<String>, stderr: impl Into<String>) -> Self {
+        Self {
+            status: Some(status),
+            stdout: stdout.into(),
+            stderr: stderr.into(),
+        }
+    }
+}
+
 pub trait CommandRunner {
-    fn run(&self, program: &str, args: &[String]) -> Result<String, proc::AdapterError>;
+    fn run(&self, program: &str, args: &[String]) -> Result<CommandOutput, proc::AdapterError>;
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

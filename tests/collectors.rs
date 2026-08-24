@@ -5,7 +5,7 @@ use session_reconciler::{
         apply_liveness,
         i3::{observe_location, resolve_window_location, LocationObservation},
         is_liveness_due,
-        kitty::{resolve_x11_window, CommandRunner},
+        kitty::{resolve_x11_window, CommandOutput, CommandRunner},
         proc::{read_expected_process, AdapterError, ProcAdapter, ProcessKind},
         CollectorOutcome, LivenessCollector,
     },
@@ -20,11 +20,11 @@ struct FakeProc {
 }
 
 struct FakeCommands {
-    xdotool_output: Result<String, AdapterError>,
+    xdotool_output: Result<CommandOutput, AdapterError>,
 }
 
 impl CommandRunner for FakeCommands {
-    fn run(&self, program: &str, args: &[String]) -> Result<String, AdapterError> {
+    fn run(&self, program: &str, args: &[String]) -> Result<CommandOutput, AdapterError> {
         assert_eq!(program, "xdotool");
         assert_eq!(args, ["search", "--pid", "99"]);
         self.xdotool_output.clone()
@@ -120,7 +120,7 @@ fn proc_validation_rejects_a_process_from_a_different_boot() {
 #[test]
 fn kitty_resolution_parses_the_x11_window_from_fake_xdotool_output() {
     let commands = FakeCommands {
-        xdotool_output: Ok("7340123\n".into()),
+        xdotool_output: Ok(CommandOutput::success("7340123\n")),
     };
 
     assert_eq!(
@@ -132,10 +132,10 @@ fn kitty_resolution_parses_the_x11_window_from_fake_xdotool_output() {
 #[test]
 fn kitty_resolution_distinguishes_no_window_from_malformed_xdotool_data() {
     let no_window = FakeCommands {
-        xdotool_output: Ok("\n".into()),
+        xdotool_output: Ok(CommandOutput::success("\n")),
     };
     let malformed = FakeCommands {
-        xdotool_output: Ok("not-a-window\n".into()),
+        xdotool_output: Ok(CommandOutput::success("not-a-window\n")),
     };
 
     assert_eq!(resolve_x11_window(&no_window, 99), CollectorOutcome::Absent);
@@ -146,32 +146,63 @@ fn kitty_resolution_distinguishes_no_window_from_malformed_xdotool_data() {
 }
 
 #[test]
-fn kitty_command_errors_are_transient_while_an_empty_success_is_definitive_absence() {
-    let command_error = FakeCommands {
-        xdotool_output: Err(AdapterError::Missing),
+fn kitty_resolution_treats_xdotool_exit_one_without_diagnostics_as_no_matching_window() {
+    let no_match = FakeCommands {
+        xdotool_output: Ok(CommandOutput::exited(1, "", "")),
     };
 
-    assert_eq!(
-        resolve_x11_window(&command_error, 99),
-        CollectorOutcome::TransientError
-    );
+    assert_eq!(resolve_x11_window(&no_match, 99), CollectorOutcome::Absent);
+}
+
+#[test]
+fn kitty_resolution_keeps_x11_display_and_authentication_failures_transient() {
+    for stderr in [
+        "Can't open display: :99",
+        "X11 connection rejected because of wrong authentication.",
+        "Authorization required, but no authorization protocol specified",
+        "XAUTHORITY file is not readable",
+    ] {
+        let commands = FakeCommands {
+            xdotool_output: Ok(CommandOutput::exited(1, "", stderr)),
+        };
+
+        assert_eq!(
+            resolve_x11_window(&commands, 99),
+            CollectorOutcome::TransientError,
+            "{stderr}"
+        );
+    }
+}
+
+#[test]
+fn kitty_command_runner_failures_are_transient() {
+    for error in [AdapterError::Missing, AdapterError::Unavailable] {
+        let command_error = FakeCommands {
+            xdotool_output: Err(error),
+        };
+
+        assert_eq!(
+            resolve_x11_window(&command_error, 99),
+            CollectorOutcome::TransientError
+        );
+    }
 }
 
 #[test]
 fn kitty_resolution_fails_closed_when_xdotool_reports_multiple_valid_windows() {
     let commands = FakeCommands {
-        xdotool_output: Ok("7340123\n7340124\n".into()),
+        xdotool_output: Ok(CommandOutput::success("7340123\n7340124\n")),
     };
 
     assert_eq!(resolve_x11_window(&commands, 99), CollectorOutcome::Absent);
 }
 
 struct FakeI3 {
-    tree: Result<String, AdapterError>,
+    tree: Result<CommandOutput, AdapterError>,
 }
 
 impl CommandRunner for FakeI3 {
-    fn run(&self, program: &str, args: &[String]) -> Result<String, AdapterError> {
+    fn run(&self, program: &str, args: &[String]) -> Result<CommandOutput, AdapterError> {
         assert_eq!(program, "i3-msg");
         assert_eq!(args, ["-t", "get_tree"]);
         self.tree.clone()
@@ -181,10 +212,9 @@ impl CommandRunner for FakeI3 {
 #[test]
 fn i3_resolution_finds_the_real_workspace_and_output_for_the_x11_window() {
     let i3 = FakeI3 {
-        tree: Ok(
-            r#"{"type":"root","nodes":[{"type":"output","name":"DP-1","nodes":[{"type":"workspace","num":13,"nodes":[{"type":"con","window":7340123}]}]}]}"#
-                .into(),
-        ),
+        tree: Ok(CommandOutput::success(
+            r#"{"type":"root","nodes":[{"type":"output","name":"DP-1","nodes":[{"type":"workspace","num":13,"nodes":[{"type":"con","window":7340123}]}]}]}"#,
+        )),
     };
 
     assert_eq!(
@@ -196,10 +226,9 @@ fn i3_resolution_finds_the_real_workspace_and_output_for_the_x11_window() {
 #[test]
 fn i3_resolution_ignores_non_window_container_nodes_with_null_window_fields() {
     let i3 = FakeI3 {
-        tree: Ok(
-            r#"{"type":"root","window":null,"nodes":[{"type":"output","name":"DP-1","window":null,"nodes":[{"type":"workspace","num":13,"window":null,"nodes":[{"type":"con","window":7340123}]}]}]}"#
-                .into(),
-        ),
+        tree: Ok(CommandOutput::success(
+            r#"{"type":"root","window":null,"nodes":[{"type":"output","name":"DP-1","window":null,"nodes":[{"type":"workspace","num":13,"window":null,"nodes":[{"type":"con","window":7340123}]}]}]}"#,
+        )),
     };
 
     assert_eq!(
@@ -211,10 +240,9 @@ fn i3_resolution_ignores_non_window_container_nodes_with_null_window_fields() {
 #[test]
 fn i3_resolution_walks_floating_nodes_for_the_window_location() {
     let i3 = FakeI3 {
-        tree: Ok(
-            r#"{"type":"root","nodes":[{"type":"output","name":"HDMI-1","nodes":[{"type":"workspace","num":3,"floating_nodes":[{"type":"floating_con","window":7340123}]}]}]}"#
-                .into(),
-        ),
+        tree: Ok(CommandOutput::success(
+            r#"{"type":"root","nodes":[{"type":"output","name":"HDMI-1","nodes":[{"type":"workspace","num":3,"floating_nodes":[{"type":"floating_con","window":7340123}]}]}]}"#,
+        )),
     };
 
     assert_eq!(
@@ -226,10 +254,9 @@ fn i3_resolution_walks_floating_nodes_for_the_window_location() {
 #[test]
 fn i3_resolution_ignores_scratch_workspace_before_numeric_target() {
     let i3 = FakeI3 {
-        tree: Ok(
-            r#"{"type":"root","nodes":[{"type":"output","name":"__i3","nodes":[{"type":"workspace","name":"__i3_scratch","num":-1,"floating_nodes":[{"type":"floating_con","window":9999999}]},{"type":"workspace","name":"DP-1","num":13,"nodes":[{"type":"con","window":7340123}]}]}]}"#
-                .into(),
-        ),
+        tree: Ok(CommandOutput::success(
+            r#"{"type":"root","nodes":[{"type":"output","name":"__i3","nodes":[{"type":"workspace","name":"__i3_scratch","num":-1,"floating_nodes":[{"type":"floating_con","window":9999999}]},{"type":"workspace","name":"DP-1","num":13,"nodes":[{"type":"con","window":7340123}]}]}]}"#,
+        )),
     };
 
     assert_eq!(
@@ -241,16 +268,14 @@ fn i3_resolution_ignores_scratch_workspace_before_numeric_target() {
 #[test]
 fn i3_resolution_ignores_scratch_workspace_after_numeric_target_and_does_not_project_it() {
     let i3 = FakeI3 {
-        tree: Ok(
-            r#"{"type":"root","nodes":[{"type":"output","name":"DP-1","nodes":[{"type":"workspace","num":13,"nodes":[{"type":"con","window":7340123}]},{"type":"workspace","name":"__i3_scratch","num":-1,"floating_nodes":[{"type":"floating_con","window":9999999}]}]}]}"#
-                .into(),
-        ),
+        tree: Ok(CommandOutput::success(
+            r#"{"type":"root","nodes":[{"type":"output","name":"DP-1","nodes":[{"type":"workspace","num":13,"nodes":[{"type":"con","window":7340123}]},{"type":"workspace","name":"__i3_scratch","num":-1,"floating_nodes":[{"type":"floating_con","window":9999999}]}]}]}"#,
+        )),
     };
     let scratch_target = FakeI3 {
-        tree: Ok(
-            r#"{"type":"root","nodes":[{"type":"output","name":"DP-1","nodes":[{"type":"workspace","num":13,"nodes":[{"type":"con","window":7340123}]},{"type":"workspace","name":"__i3_scratch","num":-1,"floating_nodes":[{"type":"floating_con","window":9999999}]}]}]}"#
-                .into(),
-        ),
+        tree: Ok(CommandOutput::success(
+            r#"{"type":"root","nodes":[{"type":"output","name":"DP-1","nodes":[{"type":"workspace","num":13,"nodes":[{"type":"con","window":7340123}]},{"type":"workspace","name":"__i3_scratch","num":-1,"floating_nodes":[{"type":"floating_con","window":9999999}]}]}]}"#,
+        )),
     };
 
     assert_eq!(
@@ -266,10 +291,9 @@ fn i3_resolution_ignores_scratch_workspace_after_numeric_target_and_does_not_pro
 #[test]
 fn i3_resolution_keeps_unrelated_malformed_internal_branches_from_poisoning_target() {
     let i3 = FakeI3 {
-        tree: Ok(
-            r#"{"type":"root","nodes":[{"type":"output","name":"__i3","nodes":[{"type":"workspace","name":"__i3_scratch","num":"-1","nodes":"internal"},{"type":"workspace","num":13,"nodes":[{"type":"con","window":7340123}]}]}]}"#
-                .into(),
-        ),
+        tree: Ok(CommandOutput::success(
+            r#"{"type":"root","nodes":[{"type":"output","name":"__i3","nodes":[{"type":"workspace","name":"__i3_scratch","num":"-1","nodes":"internal"},{"type":"workspace","num":13,"nodes":[{"type":"con","window":7340123}]}]}]}"#,
+        )),
     };
 
     assert_eq!(
@@ -281,10 +305,9 @@ fn i3_resolution_keeps_unrelated_malformed_internal_branches_from_poisoning_targ
 #[test]
 fn i3_resolution_does_not_project_a_window_under_a_non_numeric_internal_workspace() {
     let i3 = FakeI3 {
-        tree: Ok(
-            r#"{"type":"root","nodes":[{"type":"output","name":"DP-1","nodes":[{"type":"workspace","name":"__i3_scratch","num":"__i3_scratch","floating_nodes":[{"type":"floating_con","window":7340123}]}]}]}"#
-                .into(),
-        ),
+        tree: Ok(CommandOutput::success(
+            r#"{"type":"root","nodes":[{"type":"output","name":"DP-1","nodes":[{"type":"workspace","name":"__i3_scratch","num":"__i3_scratch","floating_nodes":[{"type":"floating_con","window":7340123}]}]}]}"#,
+        )),
     };
 
     assert_eq!(
@@ -296,10 +319,9 @@ fn i3_resolution_does_not_project_a_window_under_a_non_numeric_internal_workspac
 #[test]
 fn i3_resolution_fails_closed_when_the_target_branch_is_malformed() {
     let i3 = FakeI3 {
-        tree: Ok(
-            r#"{"type":"root","nodes":[{"type":"output","name":"DP-1","nodes":[{"type":"workspace","num":13,"nodes":[{"type":"con","window":"7340123"}]}]}]}"#
-                .into(),
-        ),
+        tree: Ok(CommandOutput::success(
+            r#"{"type":"root","nodes":[{"type":"output","name":"DP-1","nodes":[{"type":"workspace","num":13,"nodes":[{"type":"con","window":"7340123"}]}]}]}"#,
+        )),
     };
 
     assert_eq!(
@@ -311,7 +333,7 @@ fn i3_resolution_fails_closed_when_the_target_branch_is_malformed() {
 #[test]
 fn i3_resolution_treats_malformed_json_and_command_failure_as_transient() {
     let malformed = FakeI3 {
-        tree: Ok("not-json".into()),
+        tree: Ok(CommandOutput::success("not-json")),
     };
     let command_failure = FakeI3 {
         tree: Err(AdapterError::Unavailable),
@@ -330,10 +352,9 @@ fn i3_resolution_treats_malformed_json_and_command_failure_as_transient() {
 #[test]
 fn i3_resolution_fails_closed_when_the_tree_contains_duplicate_window_matches() {
     let i3 = FakeI3 {
-        tree: Ok(
-            r#"{"type":"root","nodes":[{"type":"output","name":"DP-1","nodes":[{"type":"workspace","num":3,"nodes":[{"type":"con","window":7340123}]},{"type":"workspace","num":13,"nodes":[{"type":"con","window":7340123}]}]}]}"#
-                .into(),
-        ),
+        tree: Ok(CommandOutput::success(
+            r#"{"type":"root","nodes":[{"type":"output","name":"DP-1","nodes":[{"type":"workspace","num":3,"nodes":[{"type":"con","window":7340123}]},{"type":"workspace","num":13,"nodes":[{"type":"con","window":7340123}]}]}]}"#,
+        )),
     };
 
     assert_eq!(
@@ -368,8 +389,8 @@ fn movement_observation_does_not_replace_a_location_from_an_invalid_report() {
 }
 
 struct FakeDesktop {
-    xdotool_output: Result<String, AdapterError>,
-    i3_tree: Result<String, AdapterError>,
+    xdotool_output: Result<CommandOutput, AdapterError>,
+    i3_tree: Result<CommandOutput, AdapterError>,
 }
 
 fn store_for(binding: &BindingId) -> Store {
@@ -379,7 +400,7 @@ fn store_for(binding: &BindingId) -> Store {
 }
 
 impl CommandRunner for FakeDesktop {
-    fn run(&self, program: &str, _args: &[String]) -> Result<String, AdapterError> {
+    fn run(&self, program: &str, _args: &[String]) -> Result<CommandOutput, AdapterError> {
         match program {
             "xdotool" => self.xdotool_output.clone(),
             "i3-msg" => self.i3_tree.clone(),
@@ -411,11 +432,10 @@ fn liveness_boundary_polls_each_second_refreshes_validated_bindings_and_expires_
         cmdlines: HashMap::from([(10, Ok(b"/usr/bin/opencode\0serve\0".to_vec()))]),
     };
     let desktop = FakeDesktop {
-        xdotool_output: Ok("7340123\n".into()),
-        i3_tree: Ok(
-            r#"{"type":"root","nodes":[{"type":"output","name":"DP-1","nodes":[{"type":"workspace","num":13,"nodes":[{"type":"con","window":7340123}]}]}]}"#
-                .into(),
-        ),
+        xdotool_output: Ok(CommandOutput::success("7340123\n")),
+        i3_tree: Ok(CommandOutput::success(
+            r#"{"type":"root","nodes":[{"type":"output","name":"DP-1","nodes":[{"type":"workspace","num":13,"nodes":[{"type":"con","window":7340123}]}]}]}"#,
+        )),
     };
     let mut reducer = DomainReducer::default();
     let mut store = store_for(&binding);
