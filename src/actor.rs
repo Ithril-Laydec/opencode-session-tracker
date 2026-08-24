@@ -1439,8 +1439,8 @@ mod tests {
     };
 
     const REQUEST_ID: &str = "550e8400-e29b-41d4-a716-446655440000";
-    const PUBLISHER_ID: &str = "550e8400-e29b-41d4-a716-446655440001";
-    const PUBLISHER_GENERATION: &str = "550e8400-e29b-41d4-a716-446655440002";
+    const PUBLISHER_ID: &str = "00000000-0000-4000-8000-000000000001";
+    const PUBLISHER_GENERATION: &str = "00000000-0000-4000-8000-000000000002";
     const BOOT_ID: &str = "550e8400-e29b-41d4-a716-446655440003";
     const HISTORY_PARENT: &str = "ses-history-parent";
     const HISTORY_CHILD: &str = "ses-history-child";

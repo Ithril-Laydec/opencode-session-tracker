@@ -65,7 +65,7 @@ fn event(name: &str, session: &str, sequence: u64) -> serde_json::Value {
     };
     serde_json::json!({
         "v":1,"kind":"event","request_id":"550e8400-e29b-41d4-a716-446655440000",
-        "publisher":{"id":"550e8400-e29b-41d4-a716-446655440001","generation":"550e8400-e29b-41d4-a716-446655440002","seq":sequence},
+        "publisher":{"id":"00000000-0000-4000-8000-000000000001","generation":"00000000-0000-4000-8000-000000000002","seq":sequence},
         "opencode":{"boot_id":"550e8400-e29b-41d4-a716-446655440003","pid":opencode_pid,"starttime_ticks":100},
         "kitty":{"boot_id":"550e8400-e29b-41d4-a716-446655440003","pid":20,"starttime_ticks":200},"session_id":session,"profile":"personal","cwd":"/project",
         "payload":{"name":name,"session_id":session,"payload":payload}
@@ -316,8 +316,8 @@ fn obsolete_hello_and_invalid_publisher_shapes_are_dropped_before_handoff() {
         kind: PublisherKind::Goodbye,
         request_id: "550e8400-e29b-41d4-a716-446655440000".into(),
         publisher: PublisherIdentity {
-            id: "550e8400-e29b-41d4-a716-446655440001".into(),
-            generation: "550e8400-e29b-41d4-a716-446655440002".into(),
+            id: "00000000-0000-4000-8000-000000000001".into(),
+            generation: "00000000-0000-4000-8000-000000000002".into(),
             seq: 3,
         },
         opencode: ProcessDto {

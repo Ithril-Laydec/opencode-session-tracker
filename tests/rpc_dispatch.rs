@@ -193,8 +193,8 @@ fn publisher(kind: PublisherKind, sequence: u64, payload: serde_json::Value) -> 
         kind,
         request_id: "550e8400-e29b-41d4-a716-446655440000".into(),
         publisher: PublisherIdentity {
-            id: "550e8400-e29b-41d4-a716-446655440001".into(),
-            generation: "550e8400-e29b-41d4-a716-446655440002".into(),
+            id: "00000000-0000-4000-8000-000000000001".into(),
+            generation: "00000000-0000-4000-8000-000000000002".into(),
             seq: sequence,
         },
         opencode: ProcessDto {

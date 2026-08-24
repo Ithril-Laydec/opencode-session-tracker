@@ -495,7 +495,7 @@ async fn v3_startup_fails_closed_without_source_then_retries_the_whole_migration
     assert!(status.ok);
     let listing = transact_request(
         &socket_path,
-        "{\"v\":1,\"kind\":\"request\",\"request_id\":\"550e8400-e29b-41d4-a716-446655440001\",\"op\":\"list\",\"args\":{\"project\":null}}\n",
+        "{\"v\":1,\"kind\":\"request\",\"request_id\":\"00000000-0000-4000-8000-000000000001\",\"op\":\"list\",\"args\":{\"project\":null}}\n",
     )
     .await;
     assert!(listing.ok);
@@ -556,8 +556,8 @@ fn publisher(kind: PublisherKind, sequence: u64, payload: serde_json::Value) -> 
         kind,
         request_id: "550e8400-e29b-41d4-a716-446655440000".into(),
         publisher: PublisherIdentity {
-            id: "550e8400-e29b-41d4-a716-446655440001".into(),
-            generation: "550e8400-e29b-41d4-a716-446655440002".into(),
+            id: "00000000-0000-4000-8000-000000000001".into(),
+            generation: "00000000-0000-4000-8000-000000000002".into(),
             seq: sequence,
         },
         opencode: ProcessDto {
