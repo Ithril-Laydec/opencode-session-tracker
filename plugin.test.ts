@@ -5,6 +5,8 @@ import {
   createSessionTrackerPlugin,
   createSessionTrackerHooks,
   OPENCODE_1_18_EVENT_NAMES,
+  SESSION_METADATA_TIMEOUT_MS,
+  STARTUP_METADATA_RETRY_ATTEMPTS,
 } from "./publisher"
 import { RpcResponseError } from "./bin/lib/rpc"
 
@@ -13,10 +15,15 @@ const identity = {
   kitty: null,
 }
 
+function metadata(id: string, parentID?: string) {
+  return { id, ...(parentID ? { parentID } : {}), title: id, directory: "/project", projectID: "project", version: "1.18", time: { created: 1, updated: 2 } }
+}
+
 function publisherFor(sent: any[], send: (line: string) => Promise<unknown> = async () => undefined, queueCapacity?: number) {
   return createSessionObservationPublisher({
     cwd: "/project", identity, queueCapacity,
     transport: { send: async (line) => { sent.push(JSON.parse(line)); return send(line) } },
+    metadataResolver: { resolve: async (id) => metadata(id) },
   })
 }
 
@@ -30,7 +37,7 @@ async function pluginFor(argv: readonly string[], sent: any[], send: (line: stri
     createPublisher: (options) => (publisher = createSessionObservationPublisher(options)),
     createRpcClient: () => ({ request: async <T>() => ({}) as T }),
   })
-  const hooks = await plugin.server({ directory: "/project", client: { tui: {} } } as any)
+  const hooks = await plugin.server({ directory: "/project", client: { tui: {}, session: { get: async ({ path }: any) => ({ data: metadata(path.id) }) } } } as any)
   return { hooks: hooks as any, publisher }
 }
 
@@ -39,16 +46,16 @@ describe("fire-and-forget publisher", () => {
     const sent: any[] = []
     const { publisher } = await pluginFor(["opencode", "--session", sessionId], sent)
     await publisher.flush()
-    expect(sent).toHaveLength(1)
+    expect(sent).toHaveLength(2)
     expect(sent[0]).toMatchObject({ v: 1, kind: "event", session_id: sessionId, publisher: { seq: 1 } })
-    expect(sent[0].payload).toEqual({ name: "session.idle", session_id: sessionId, payload: { sessionID: sessionId } })
+    expect(sent.map(({ payload }) => payload.name)).toEqual(["session.updated", "session.idle"])
   })
 
   test("publishes one synthetic idle event for the short session flag", async () => {
     const sent: any[] = []
     const { publisher } = await pluginFor(["opencode", "-s", "ses_short"], sent)
     await publisher.flush()
-    expect(sent.map(({ session_id }) => session_id)).toEqual(["ses_short"])
+    expect(sent.map(({ session_id }) => session_id)).toEqual(["ses_short", "ses_short"])
   })
 
   test.each(["--session", "-s"])("ignores %s after the option delimiter", async (flag) => {
@@ -71,7 +78,7 @@ describe("fire-and-forget publisher", () => {
     publisher.start()
     publisher.stop()
     await publisher.flush()
-    expect(sent.map(({ kind, publisher }) => [kind, publisher.seq])).toEqual([["event", 1], ["detach", 2]])
+    expect(sent.map(({ kind, publisher }) => [kind, publisher.seq])).toEqual([["detach", 1]])
   })
 
   test("starts nonblocking with one lossy transport attempt", async () => {
@@ -82,7 +89,7 @@ describe("fire-and-forget publisher", () => {
     const started = Date.now()
     const { publisher } = await pluginFor(["opencode", "--session", "ses_pending"], sent, async () => { attempts++; return pending })
     expect(Date.now() - started).toBeLessThan(100)
-    expect(attempts).toBe(1)
+    expect(attempts).toBe(0)
     release()
     await publisher.flush()
   })
@@ -110,7 +117,7 @@ describe("fire-and-forget publisher", () => {
     await publisher.flush()
     await hooks.dispose!()
     await publisher.flush()
-    expect(sent.map(({ kind, session_id, publisher }) => [kind, session_id, publisher.seq])).toEqual([["event", "ses_flow", 1], ["event", "ses_flow", 2], ["detach", "ses_flow", 3]])
+    expect(sent.map(({ kind, session_id, publisher }) => [kind, session_id, publisher.seq])).toEqual([["event", "ses_flow", 1], ["event", "ses_flow", 2], ["event", "ses_flow", 3], ["detach", "ses_flow", 4]])
   })
 
   test("returns from the hook while transport is still pending", async () => {
@@ -122,7 +129,7 @@ describe("fire-and-forget publisher", () => {
     const started = Date.now()
     await hooks.event!({ event: { type: "session.status", properties: { sessionID: "ses_first", status: { type: "busy" } } } } as any)
     expect(Date.now() - started).toBeLessThan(100)
-    expect(sent[0].kind).toBe("event")
+    expect(sent).toEqual([])
     release()
     await publisher.flush()
   })
@@ -133,9 +140,9 @@ describe("fire-and-forget publisher", () => {
     publisher.start()
     publisher.publishEvent({ type: "permission.replied", properties: { sessionID: "ses_one", requestID: "per_one", reply: "reject" } })
     await publisher.flush()
-    expect(sent).toHaveLength(1)
-    expect(sent[0]).toMatchObject({ kind: "event", session_id: "ses_one", publisher: { seq: 1 } })
-    expect(sent[0].payload).toEqual({
+    expect(sent).toHaveLength(2)
+    expect(sent[1]).toMatchObject({ kind: "event", session_id: "ses_one", publisher: { seq: 2 } })
+    expect(sent[1].payload).toEqual({
       name: "permission.replied", session_id: "ses_one",
       payload: { sessionID: "ses_one", requestID: "per_one", reply: "reject" },
     })
@@ -150,12 +157,297 @@ describe("fire-and-forget publisher", () => {
       properties: { info: { sessionID: "ses_new", role: "user", id: "msg_secret" }, content: "secret" },
     })
     await publisher.flush()
-    expect(sent).toHaveLength(1)
-    expect(sent[0].payload).toEqual({
+    expect(sent).toHaveLength(2)
+    expect(sent[1].payload).toEqual({
       name: "session.status", session_id: "ses_new",
       payload: { sessionID: "ses_new", status: { type: "busy" } },
     })
+    expect(JSON.stringify(sent)).not.toContain("secret")
+  })
+
+  test("resolves child metadata before the first message-derived lifecycle event", async () => {
+    const sent: any[] = []
+    const publisher = createSessionObservationPublisher({
+      cwd: "/project", identity,
+      transport: { send: async (line: string) => { sent.push(JSON.parse(line)) } },
+      metadataResolver: {
+        resolve: async () => ({
+          id: "ses_child", parentID: "ses_parent", title: "Child", directory: "/project",
+          projectID: "project", version: "1.18", time: { created: 1, updated: 2 },
+          messages: ["must not cross IPC"],
+        }),
+      },
+    } as any)
+    publisher.start()
+    publisher.publishEvent({
+      type: "message.updated",
+      properties: { info: { sessionID: "ses_child", role: "user" }, content: "secret" },
+    })
+    await publisher.flush()
+
+    expect(sent.map((message) => [message.session_id, message.payload.name])).toEqual([
+      ["ses_child", "session.updated"],
+      ["ses_child", "session.status"],
+    ])
+    expect(sent[0].payload).toEqual({
+      name: "session.updated", session_id: "ses_child",
+      payload: { info: {
+        id: "ses_child", parentID: "ses_parent", title: "Child", directory: "/project",
+        projectID: "project", version: "1.18", time: { created: 1, updated: 2 },
+      } },
+    })
+    expect(JSON.stringify(sent)).not.toContain("secret")
+    expect(JSON.stringify(sent)).not.toContain("must not cross IPC")
+  })
+
+  test("resolves a root before its first lifecycle event without inventing a parent", async () => {
+    const sent: any[] = []
+    const publisher = publisherFor(sent)
+    publisher.start()
+    publisher.publishEvent({ type: "message.updated", properties: { info: { sessionID: "ses_root", role: "user" } } })
+    await publisher.flush()
+    expect(sent[0].payload.payload.info).not.toHaveProperty("parentID")
+    expect(sent.map((message) => message.session_id)).toEqual(["ses_root", "ses_root"])
+  })
+
+  test("fails closed on metadata failure and retries on a later message", async () => {
+    const sent: any[] = []
+    let calls = 0
+    const publisher = createSessionObservationPublisher({
+      cwd: "/project", identity, transport: { send: async (line) => { sent.push(JSON.parse(line)) } },
+      metadataResolver: { resolve: async (id) => {
+        calls++
+        if (calls === 1) throw new Error("unavailable")
+        return metadata(id, "ses_parent")
+      } },
+    })
+    publisher.start()
+    publisher.publishEvent({ type: "message.updated", properties: { info: { sessionID: "ses_retry", role: "user" } } })
+    await publisher.flush()
+    expect(sent).toEqual([])
+    publisher.publishEvent({ type: "message.updated", properties: { info: { sessionID: "ses_retry", role: "assistant", time: { completed: 1 } } } })
+    await publisher.flush()
+    expect(calls).toBe(2)
+    expect(sent.map((message) => message.payload.name)).toEqual(["session.updated", "session.idle"])
+  })
+
+  test("times out metadata lookup without lifecycle leakage and retries", async () => {
+    const sent: any[] = []
+    let calls = 0
+    const publisher = createSessionObservationPublisher({
+      cwd: "/project", identity, transport: { send: async (line) => { sent.push(JSON.parse(line)) } },
+      metadataResolver: { resolve: async (id) => {
+        calls++
+        return calls === 1 ? await new Promise(() => {}) : metadata(id)
+      } },
+    })
+    publisher.start()
+    publisher.publishEvent({ type: "message.updated", properties: { info: { sessionID: "ses_timeout", role: "user" } } })
+    await publisher.flush()
+    expect(sent).toEqual([])
+    expect(calls).toBe(1)
+    publisher.publishEvent({ type: "message.updated", properties: { info: { sessionID: "ses_timeout", role: "user" } } })
+    await publisher.flush()
+    expect(calls).toBe(2)
+    expect(sent.map((message) => message.payload.name)).toEqual(["session.updated", "session.status"])
+    expect(SESSION_METADATA_TIMEOUT_MS).toBeLessThan(1_000)
+  })
+
+  test("retries a known startup session without a later event and stays nonblocking", async () => {
+    const sent: any[] = []
+    const scheduled: (() => void)[] = []
+    let calls = 0
+    const publisher = createSessionObservationPublisher({
+      cwd: "/project", identity, sessionId: "ses_start_retry",
+      transport: { send: async (line) => { sent.push(JSON.parse(line)) } },
+      metadataResolver: { resolve: async (id) => {
+        calls++
+        if (calls === 1) throw new Error("transient")
+        return metadata(id)
+      } },
+      metadataRetryScheduler: (callback) => { scheduled.push(callback); return () => {} },
+    })
+    const started = Date.now()
+    publisher.start()
+    expect(Date.now() - started).toBeLessThan(100)
+    await publisher.flush()
+    expect(sent).toEqual([])
+    expect(scheduled).toHaveLength(1)
+    scheduled[0]()
+    await publisher.flush()
+    expect(calls).toBe(2)
+    expect(sent.map((message) => message.payload.name)).toEqual(["session.updated", "session.idle"])
+  })
+
+  test("cancels a scheduled startup retry on dispose", async () => {
+    const sent: any[] = []
+    let retry!: () => void
+    let cancelled = false
+    const publisher = createSessionObservationPublisher({
+      cwd: "/project", identity, sessionId: "ses_start_cancel",
+      transport: { send: async (line) => { sent.push(JSON.parse(line)) } },
+      metadataResolver: { resolve: async () => { throw new Error("transient") } },
+      metadataRetryScheduler: (callback) => { retry = callback; return () => { cancelled = true } },
+    })
+    publisher.start()
+    await publisher.flush()
+    publisher.stop()
+    retry()
+    await publisher.flush()
+    expect(cancelled).toBe(true)
+    expect(sent.map((message) => message.kind)).toEqual(["detach"])
+  })
+
+  test("caps persistent startup metadata failure at the configured retries", async () => {
+    const sent: any[] = []
+    const scheduled: (() => void)[] = []
+    let calls = 0
+    const publisher = createSessionObservationPublisher({
+      cwd: "/project", identity, sessionId: "ses_start_exhausted",
+      transport: { send: async (line) => { sent.push(JSON.parse(line)) } },
+      metadataResolver: { resolve: async () => { calls++; throw new Error("transient") } },
+      metadataRetryScheduler: (callback) => { scheduled.push(callback); return () => {} },
+    })
+    publisher.start()
+    await publisher.flush()
+    for (let retry = 0; retry < STARTUP_METADATA_RETRY_ATTEMPTS; retry++) {
+      scheduled[retry]()
+      await publisher.flush()
+    }
+    expect(calls).toBe(STARTUP_METADATA_RETRY_ATTEMPTS + 1)
+    expect(scheduled).toHaveLength(STARTUP_METADATA_RETRY_ATTEMPTS)
+    expect(sent).toEqual([])
+  })
+
+  test("publishes startup metadata and idle when the final allowed retry succeeds", async () => {
+    const sent: any[] = []
+    const scheduled: (() => void)[] = []
+    let calls = 0
+    const publisher = createSessionObservationPublisher({
+      cwd: "/project", identity, sessionId: "ses_start_final",
+      transport: { send: async (line) => { sent.push(JSON.parse(line)) } },
+      metadataResolver: { resolve: async (id) => {
+        calls++
+        if (calls <= STARTUP_METADATA_RETRY_ATTEMPTS) throw new Error("transient")
+        return metadata(id, "ses_parent")
+      } },
+      metadataRetryScheduler: (callback) => { scheduled.push(callback); return () => {} },
+    })
+    publisher.start()
+    await publisher.flush()
+    for (const retry of scheduled) {
+      retry()
+      await publisher.flush()
+    }
+    expect(calls).toBe(STARTUP_METADATA_RETRY_ATTEMPTS + 1)
+    expect(sent.map((message) => message.payload.name)).toEqual(["session.updated", "session.idle"])
+    expect(sent[0].payload.payload.info.parentID).toBe("ses_parent")
+  })
+
+  test("deduplicates concurrent lookup and preserves held lifecycle order", async () => {
+    const sent: any[] = []
+    let calls = 0
+    let resolve!: (value: unknown) => void
+    const pending = new Promise<unknown>((done) => { resolve = done })
+    const publisher = createSessionObservationPublisher({
+      cwd: "/project", identity, transport: { send: async (line) => { sent.push(JSON.parse(line)) } },
+      metadataResolver: { resolve: async () => { calls++; return await pending } },
+    })
+    publisher.start()
+    publisher.publishEvent({ type: "message.updated", properties: { info: { sessionID: "ses_concurrent", role: "user" } } })
+    publisher.publishEvent({ type: "message.updated", properties: { info: { sessionID: "ses_concurrent", role: "assistant", time: { completed: 1 } } } })
+    expect(calls).toBe(1)
+    resolve(metadata("ses_concurrent", "ses_parent"))
+    await publisher.flush()
+    expect(sent.map((message) => message.payload.name)).toEqual(["session.updated", "session.status", "session.idle"])
+  })
+
+  test("authoritative metadata wins over an in-flight stale lookup", async () => {
+    const sent: any[] = []
+    let resolve!: (value: unknown) => void
+    const pending = new Promise<unknown>((done) => { resolve = done })
+    const publisher = createSessionObservationPublisher({
+      cwd: "/project", identity, transport: { send: async (line) => { sent.push(JSON.parse(line)) } },
+      metadataResolver: { resolve: async () => await pending },
+    })
+    publisher.start()
+    publisher.publishEvent({ type: "message.updated", properties: { info: { sessionID: "ses_race", role: "user" } } })
+    publisher.publishEvent({ type: "session.updated", properties: { info: metadata("ses_race", "ses_authoritative") } })
+    resolve(metadata("ses_race", "ses_stale"))
+    await publisher.flush()
+    expect(sent.map((message) => message.payload.name)).toEqual(["session.updated", "session.status"])
+    expect(sent[0].payload.payload.info.parentID).toBe("ses_authoritative")
+  })
+
+  test("sanitizes authoritative session events while retaining listing metadata and parent", async () => {
+    const sent: any[] = []
+    const publisher = publisherFor(sent)
+    publisher.start()
+    publisher.publishEvent({ type: "session.updated", properties: {
+      info: { ...metadata("ses_authoritative", "ses_parent"), content: "secret", tokens: { input: 1 }, tools: ["shell"] },
+      extra: "must not cross IPC",
+    } })
+    await publisher.flush()
+    expect(sent[0].payload).toEqual({ name: "session.updated", session_id: "ses_authoritative", payload: { info: metadata("ses_authoritative", "ses_parent") } })
     expect(JSON.stringify(sent[0])).not.toContain("secret")
+    expect(JSON.stringify(sent[0])).not.toContain("tools")
+  })
+
+  test("places metadata before native child status, permission, and question lifecycle frames", async () => {
+    const sent: any[] = []
+    const publisher = publisherFor(sent)
+    publisher.start()
+    publisher.publishEvent({ type: "session.status", properties: { sessionID: "ses_child_status", status: { type: "busy" } } })
+    publisher.publishEvent({ type: "permission.replied", properties: { sessionID: "ses_child_permission", requestID: "per_child", reply: "reject" } })
+    publisher.publishEvent({ type: "question.rejected", properties: { sessionID: "ses_child_question", requestID: "que_child" } })
+    await publisher.flush()
+    expect(sent.map((message) => [message.session_id, message.payload.name])).toEqual([
+      ["ses_child_status", "session.updated"], ["ses_child_status", "session.status"],
+      ["ses_child_permission", "session.updated"], ["ses_child_permission", "permission.replied"],
+      ["ses_child_question", "session.updated"], ["ses_child_question", "question.rejected"],
+    ])
+  })
+
+  test("clears a failed native-event lookup so a later native event retries", async () => {
+    const sent: any[] = []
+    let calls = 0
+    const publisher = createSessionObservationPublisher({
+      cwd: "/project", identity, transport: { send: async (line) => { sent.push(JSON.parse(line)) } },
+      metadataResolver: { resolve: async (id) => {
+        calls++
+        if (calls === 1) throw new Error("transient")
+        return metadata(id, "ses_parent")
+      } },
+    })
+    publisher.start()
+    publisher.publishEvent({ type: "session.status", properties: { sessionID: "ses_native_retry", status: { type: "busy" } } })
+    await publisher.flush()
+    expect(sent).toEqual([])
+    publisher.publishEvent({ type: "session.idle", properties: { sessionID: "ses_native_retry" } })
+    await publisher.flush()
+    expect(calls).toBe(2)
+    expect(sent.map((message) => message.payload.name)).toEqual(["session.updated", "session.idle"])
+  })
+
+  test("bounds held lifecycle frames and aborts metadata work on dispose", async () => {
+    const sent: any[] = []
+    let signal!: AbortSignal
+    const publisher = createSessionObservationPublisher({
+      cwd: "/project", identity, queueCapacity: 2,
+      transport: { send: async (line) => { sent.push(JSON.parse(line)) } },
+      metadataResolver: { resolve: async (_id, currentSignal) => {
+        signal = currentSignal
+        return await new Promise(() => {})
+      } },
+    })
+    publisher.start()
+    for (const id of ["ses_bound_a", "ses_bound_b", "ses_bound_c"]) {
+      publisher.publishEvent({ type: "message.updated", properties: { info: { sessionID: id, role: "user" } } })
+    }
+    expect(publisher.stats().dropped).toBe(1)
+    publisher.stop()
+    expect(signal.aborted).toBe(true)
+    expect(sent.map((message) => message.kind)).toEqual(["detach"])
   })
 
   test("turns only completed assistant message updates into idle events", async () => {
@@ -172,8 +464,8 @@ describe("fire-and-forget publisher", () => {
     ]) publisher.publishEvent({ type: "message.updated", properties: { info } })
     publisher.publishEvent({ type: "message.part.updated", properties: { info: { sessionID: "ses_new", role: "user" } } })
     await publisher.flush()
-    expect(sent).toHaveLength(1)
-    expect(sent[0].payload).toEqual({
+    expect(sent).toHaveLength(2)
+    expect(sent[1].payload).toEqual({
       name: "session.idle", session_id: "ses_new", payload: { sessionID: "ses_new" },
     })
   })
@@ -186,9 +478,9 @@ describe("fire-and-forget publisher", () => {
     publisher.publishEvent({ type: "session.status", properties: { sessionID: "ses_drop", status: { type: "busy" } } })
     publisher.publishEvent({ type: "session.idle", properties: { sessionID: "ses_drop" } })
     await publisher.flush()
-    expect(attempts).toBe(2)
-    expect(sent.map((message) => message.publisher.seq)).toEqual([1, 2])
-    expect(publisher.stats()).toEqual({ attempted: 2, dropped: 0, transportFailures: 1 })
+    expect(attempts).toBe(3)
+    expect(sent.map((message) => message.publisher.seq)).toEqual([1, 2, 3])
+    expect(publisher.stats()).toEqual({ attempted: 3, dropped: 0, transportFailures: 1 })
   })
 
   test("drops on a full queue without blocking", async () => {
@@ -216,8 +508,8 @@ describe("fire-and-forget publisher", () => {
     publisher.start()
     publisher.publishEvent({ type: "session.idle", properties: { sessionID: "ses_stop" } })
     await publisher.flush()
-    expect(sent.map((message) => message.kind)).toEqual(["event", "detach"])
-    expect(sent[1].payload).toEqual({ reason: "generic_dispose" })
+    expect(sent.map((message) => message.kind)).toEqual(["event", "event", "detach"])
+    expect(sent[2].payload).toEqual({ reason: "generic_dispose" })
   })
 
   test("drops queued events immediately on stop while allowing only the in-flight write to finish", async () => {
@@ -233,10 +525,10 @@ describe("fire-and-forget publisher", () => {
     expect(Date.now() - started).toBeLessThan(100)
     release()
     await publisher.flush()
-    expect(sent.map((message) => message.kind)).toEqual(["event", "detach"])
+    expect(sent.map((message) => message.kind)).toEqual(["detach"])
     publisher.publishEvent({ type: "session.idle", properties: { sessionID: "ses_shutdown" } })
     await publisher.flush()
-    expect(sent).toHaveLength(2)
+    expect(sent).toHaveLength(1)
   })
 
   test("detach remains a one-attempt lossy notification", async () => {
@@ -250,9 +542,9 @@ describe("fire-and-forget publisher", () => {
     publisher.stop()
     await publisher.flush()
 
-    expect(attempts).toBe(2)
-    expect(sent.map((message) => message.kind)).toEqual(["event", "detach"])
-    expect(publisher.stats().transportFailures).toBe(2)
+    expect(attempts).toBe(3)
+    expect(sent.map((message) => message.kind)).toEqual(["event", "event", "detach"])
+    expect(publisher.stats().transportFailures).toBe(3)
   })
 
   test("encodes the shared protocol-v1 detach golden frame", async () => {
@@ -262,6 +554,7 @@ describe("fire-and-forget publisher", () => {
       "550e8400-e29b-41d4-a716-446655440002",
       "550e8400-e29b-41d4-a716-446655440003",
       "550e8400-e29b-41d4-a716-446655440004",
+      "550e8400-e29b-41d4-a716-446655440006",
     ]
     const publisher = createSessionObservationPublisher({
       cwd: "/project",
@@ -272,6 +565,7 @@ describe("fire-and-forget publisher", () => {
       },
       randomUuid: () => uuids.shift()!,
       transport: { send: async (line) => { sent.push(JSON.parse(line)) } },
+      metadataResolver: { resolve: async (id) => metadata(id) },
     })
     publisher.start()
     publisher.publishEvent({ type: "session.idle", properties: { sessionID: "ses_golden" } })
@@ -280,7 +574,7 @@ describe("fire-and-forget publisher", () => {
     await publisher.flush()
 
     const golden = JSON.parse(readFileSync(new URL("./tests/fixtures/detach-v1.ndjson", import.meta.url), "utf8"))
-    expect(sent[1]).toEqual(golden)
+    expect(sent[2]).toEqual({ ...golden, request_id: "550e8400-e29b-41d4-a716-446655440006", publisher: { ...golden.publisher, seq: 3 } })
   })
 
   test("preserves the exact ten-event source-backed matrix", async () => {

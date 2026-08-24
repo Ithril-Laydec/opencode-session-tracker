@@ -6,6 +6,9 @@ import { RpcResponseError, UnixReconcilerRpcClient, type ReconcilerRpcClient } f
 
 export const MAX_PUBLISHER_MESSAGE_BYTES = 65_536
 export const PUBLISHER_DEADLINES = { connectMs: 100, writeMs: 100 } as const
+export const SESSION_METADATA_TIMEOUT_MS = 250
+export const STARTUP_METADATA_RETRY_ATTEMPTS = 2
+export const STARTUP_METADATA_RETRY_DELAY_MS = 25
 
 export type ProcessIncarnation = { boot_id: string; pid: number; starttime_ticks: number }
 
@@ -15,11 +18,17 @@ export interface PublisherTransport {
 
 export type PublisherController = { start(): void; publishEvent(event: unknown): void; stop(): void }
 
+export type SessionMetadataResolver = {
+  resolve(sessionId: string, signal: AbortSignal): Promise<unknown>
+}
+export type MetadataRetryScheduler = (callback: () => void, delayMs: number) => () => void
+
 type SessionCommandClient = {
   tui: {
     showToast(input: { body: { message: string; variant: "success" | "info" | "error" } }): Promise<unknown>
     publish(input: { body: { type: "tui.command.execute"; properties: { command: "app.exit" } } }): Promise<unknown>
   }
+  session?: { get(input: { path: { id: string }; signal?: AbortSignal }): Promise<{ data?: unknown }> }
 }
 
 type SessionCommandDependencies = { rpc: ReconcilerRpcClient; client: SessionCommandClient; directory: string }
@@ -133,6 +142,9 @@ export function createSessionTrackerPlugin(
       identity: { opencode, kitty: kitty ?? null },
       transport: createTransport(socket),
       sessionId,
+      metadataResolver: {
+        resolve: async (id, signal) => (await client.session.get({ path: { id }, signal })).data,
+      },
     }), { rpc: createRpcClient(socket), client, directory })
   }
   return { id: "session-tracker", server }
@@ -154,7 +166,6 @@ type PublisherMessage = {
 
 export type PublisherStats = { attempted: number; dropped: number; transportFailures: number }
 export type SessionObservationPublisherOptions = {
-  client?: unknown
   sessionId?: string
   cwd: string
   profile?: string
@@ -162,6 +173,8 @@ export type SessionObservationPublisherOptions = {
   transport: PublisherTransport
   randomUuid?: () => string
   queueCapacity?: number
+  metadataResolver?: SessionMetadataResolver
+  metadataRetryScheduler?: MetadataRetryScheduler
 }
 
 export const OPENCODE_1_18_EVENT_NAMES = [
@@ -169,16 +182,27 @@ export const OPENCODE_1_18_EVENT_NAMES = [
   "permission.asked", "permission.replied", "question.asked", "question.replied", "question.rejected",
 ] as const
 
-function eventHint(event: any): { name: string; sessionId: string; payload: Record<string, unknown> } | undefined {
+type EventHint = { name: string; sessionId: string; payload: Record<string, unknown>; requiresMetadata: boolean; startup?: boolean }
+type SessionInfo = {
+  id: string
+  parentID?: string
+  title: string
+  directory: string
+  projectID: string
+  version: string
+  time: { created: number; updated: number }
+}
+
+function eventHint(event: any): EventHint | undefined {
   if (event?.type === "message.updated") {
     const info = event?.properties?.info
     if (!info || typeof info !== "object" || Array.isArray(info) || !branded(info.sessionID, "ses_")) return
     if (info.role === "user") return {
       name: "session.status", sessionId: info.sessionID,
-      payload: { sessionID: info.sessionID, status: { type: "busy" } },
+      payload: { sessionID: info.sessionID, status: { type: "busy" } }, requiresMetadata: true,
     }
     if (info.role === "assistant" && Number.isSafeInteger(info.time?.completed)) return {
-      name: "session.idle", sessionId: info.sessionID, payload: { sessionID: info.sessionID },
+      name: "session.idle", sessionId: info.sessionID, payload: { sessionID: info.sessionID }, requiresMetadata: true,
     }
     return
   }
@@ -186,10 +210,41 @@ function eventHint(event: any): { name: string; sessionId: string; payload: Reco
   const properties = event?.properties
   const sessionId = stringField(properties?.sessionID ?? properties?.info?.id)
   if (!sessionId || !validEvent(event.type, properties, sessionId)) return
-  const payload = properties
+  const payload = (event.type === "session.created" || event.type === "session.updated" || event.type === "session.deleted")
+    ? sanitizedSessionPayload(properties)
+    : properties
   return sessionId && payload && typeof payload === "object" && !Array.isArray(payload)
-    ? { name: event.type, sessionId, payload }
+    ? { name: event.type, sessionId, payload, requiresMetadata: metadataRole(event.type) === "barrier" }
     : undefined
+}
+
+function metadataRole(name: string): "authoritative" | "deleted" | "barrier" {
+  if (name === "session.created" || name === "session.updated") return "authoritative"
+  if (name === "session.deleted") return "deleted"
+  return "barrier"
+}
+
+function sanitizedSessionPayload(properties: any): { info: SessionInfo } | undefined {
+  const info = sanitizeSessionInfo(properties?.info)
+  return info ? { info } : undefined
+}
+
+function sanitizeSessionInfo(value: any): SessionInfo | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)
+    || !branded(value.id, "ses_")
+    || typeof value.title !== "string" || typeof value.directory !== "string"
+    || typeof value.projectID !== "string" || typeof value.version !== "string"
+    || !Number.isSafeInteger(value.time?.created) || !Number.isSafeInteger(value.time?.updated)
+    || (value.parentID !== undefined && typeof value.parentID !== "string" && value.parentID !== null)) return
+  return {
+    id: value.id,
+    ...(typeof value.parentID === "string" ? { parentID: value.parentID } : {}),
+    title: value.title,
+    directory: value.directory,
+    projectID: value.projectID,
+    version: value.version,
+    time: { created: value.time.created, updated: value.time.updated },
+  }
 }
 
 function branded(value: unknown, prefix: string): value is string {
@@ -245,6 +300,14 @@ export class SessionObservationPublisher {
   private readonly generation: string
   private readonly queueCapacity: number
   private readonly queue: PublisherMessage[] = []
+  // Metadata state is intentionally capped with the publisher queue: hooks can never retain
+  // more session IDs or held lifecycle frames than the existing transport backlog permits.
+  private readonly metadata = new Map<string, SessionInfo>()
+  private readonly metadataInFlight = new Map<string, { controller: AbortController; generation: number }>()
+  private readonly metadataGeneration = new Map<string, number>()
+  private readonly metadataTasks = new Set<Promise<void>>()
+  private readonly metadataRetry = new Map<string, { attempts: number; cancel?: () => void }>()
+  private readonly held = new Map<string, EventHint[]>()
   private readonly statsValue: PublisherStats = { attempted: 0, dropped: 0, transportFailures: 0 }
   private nextSequence = 1
   private started = false
@@ -264,9 +327,10 @@ export class SessionObservationPublisher {
     this.started = true
     if (this.options.sessionId) {
       this.lastSessionId = this.options.sessionId
-      this.enqueue(this.message("event", this.options.sessionId, {
-        name: "session.idle", session_id: this.options.sessionId, payload: { sessionID: this.options.sessionId },
-      }))
+      this.publishHint({
+        name: "session.idle", sessionId: this.options.sessionId,
+        payload: { sessionID: this.options.sessionId }, requiresMetadata: true, startup: true,
+      })
     }
   }
 
@@ -275,6 +339,14 @@ export class SessionObservationPublisher {
     this.started = false
     this.stopped = true
     this.queue.length = 0
+    for (const { controller } of this.metadataInFlight.values()) controller.abort()
+    this.metadataInFlight.clear()
+    for (const { cancel } of this.metadataRetry.values()) cancel?.()
+    this.metadataRetry.clear()
+    this.metadataGeneration.clear()
+    this.metadataTasks.clear()
+    this.metadata.clear()
+    this.held.clear()
     if (this.lastSessionId) {
       // Drop queued events immediately. Detach is nonterminal and may follow
       // an already in-flight write naturally.
@@ -288,17 +360,32 @@ export class SessionObservationPublisher {
     const hint = eventHint(event)
     if (!hint) return
     this.lastSessionId = hint.sessionId
-    this.enqueue(this.message("event", hint.sessionId, {
-      name: hint.name,
-      session_id: hint.sessionId,
-      payload: hint.payload,
-    }))
+    if (metadataRole(hint.name) === "authoritative") {
+      const info = (hint.payload as { info: SessionInfo }).info
+      this.invalidateMetadata(hint.sessionId)
+      this.rememberMetadata(info)
+      this.enqueueHint(hint)
+      this.releaseHeld(hint.sessionId)
+      return
+    }
+    if (metadataRole(hint.name) === "deleted") {
+      const info = (hint.payload as { info: SessionInfo }).info
+      this.invalidateMetadata(hint.sessionId)
+      this.rememberMetadata(info)
+      this.enqueueHint(hint)
+      this.releaseHeld(hint.sessionId)
+      return
+    }
+    this.publishHint(hint)
   }
 
   stats(): PublisherStats { return { ...this.statsValue } }
 
   async flush(): Promise<void> {
-    while (this.drainTask) await this.drainTask
+    while (this.drainTask || this.metadataTasks.size) {
+      await Promise.all([...this.metadataTasks])
+      if (this.drainTask) await this.drainTask
+    }
   }
 
   private message(kind: PublisherKind, sessionId: string, payload: Record<string, unknown>): PublisherMessage {
@@ -323,6 +410,121 @@ export class SessionObservationPublisher {
     }
     this.queue.push(message)
     this.startDrain()
+  }
+
+  private enqueueHint(hint: EventHint): boolean {
+    const before = this.statsValue.dropped
+    this.enqueue(this.message("event", hint.sessionId, {
+      name: hint.name, session_id: hint.sessionId, payload: hint.payload,
+    }))
+    return this.statsValue.dropped === before
+  }
+
+  private publishHint(hint: EventHint): void {
+    if (!hint.requiresMetadata || this.metadata.has(hint.sessionId)) {
+      this.enqueueHint(hint)
+      return
+    }
+    if (this.heldCount() >= this.queueCapacity) { this.statsValue.dropped++; return }
+    const held = this.held.get(hint.sessionId) ?? []
+    held.push(hint)
+    this.held.set(hint.sessionId, held)
+    if (!this.metadataInFlight.has(hint.sessionId) && !this.metadataRetry.has(hint.sessionId)) {
+      const task = this.resolveMetadata(hint.sessionId)
+      this.metadataTasks.add(task)
+      void task.finally(() => this.metadataTasks.delete(task))
+    }
+  }
+
+  private async resolveMetadata(sessionId: string): Promise<void> {
+    const resolver = this.options.metadataResolver
+    if (!resolver || this.stopped) { this.held.delete(sessionId); return }
+    const controller = new AbortController()
+    const generation = this.metadataGeneration.get(sessionId) ?? 0
+    this.metadataInFlight.set(sessionId, { controller, generation })
+    let timeout: ReturnType<typeof setTimeout> | undefined
+    try {
+      const result = await Promise.race([
+        resolver.resolve(sessionId, controller.signal),
+        new Promise<never>((_, reject) => { timeout = setTimeout(() => { controller.abort(); reject(new Error("session metadata timed out")) }, SESSION_METADATA_TIMEOUT_MS) }),
+      ])
+      const info = sanitizeSessionInfo(result)
+      const current = this.metadataInFlight.get(sessionId)
+      if (!info || info.id !== sessionId || this.stopped
+        || current?.controller !== controller || current.generation !== generation
+        || (this.metadataGeneration.get(sessionId) ?? 0) !== generation) return
+      this.rememberMetadata(info)
+      const metadata = { name: "session.updated", sessionId, payload: { info }, requiresMetadata: false } satisfies EventHint
+      if (!this.enqueueHint(metadata)) { this.held.delete(sessionId); return }
+      this.releaseHeld(sessionId)
+    } catch {
+      // Fail closed: a later message notification retries after the in-flight entry clears.
+      if (this.held.get(sessionId)?.some((hint) => hint.startup) && this.scheduleStartupRetry(sessionId)) return
+      this.held.delete(sessionId)
+    } finally {
+      if (timeout) clearTimeout(timeout)
+      if (this.metadataInFlight.get(sessionId)?.controller === controller) this.metadataInFlight.delete(sessionId)
+    }
+  }
+
+  private releaseHeld(sessionId: string): void {
+    const held = this.held.get(sessionId)
+    this.held.delete(sessionId)
+    for (const hint of held ?? []) this.enqueueHint(hint)
+  }
+
+  private rememberMetadata(info: SessionInfo): void {
+    this.metadata.delete(info.id)
+    this.metadata.set(info.id, info)
+    while (this.metadata.size > this.queueCapacity) {
+      const oldest = this.metadata.keys().next().value
+      if (oldest === undefined) break
+      this.metadata.delete(oldest)
+      this.held.delete(oldest)
+    }
+  }
+
+  private invalidateMetadata(sessionId: string): void {
+    this.metadataGeneration.set(sessionId, (this.metadataGeneration.get(sessionId) ?? 0) + 1)
+    const inFlight = this.metadataInFlight.get(sessionId)
+    if (inFlight) inFlight.controller.abort()
+    this.metadataInFlight.delete(sessionId)
+    const retry = this.metadataRetry.get(sessionId)
+    retry?.cancel?.()
+    this.metadataRetry.delete(sessionId)
+  }
+
+  private scheduleStartupRetry(sessionId: string): boolean {
+    const prior = this.metadataRetry.get(sessionId)
+    const attempts = (prior?.attempts ?? 0) + 1
+    if (attempts > STARTUP_METADATA_RETRY_ATTEMPTS || this.stopped) {
+      this.metadataRetry.delete(sessionId)
+      return false
+    }
+    prior?.cancel?.()
+    const schedule = this.options.metadataRetryScheduler
+      ?? ((callback, delayMs) => {
+        const timer = setTimeout(callback, delayMs)
+        return () => clearTimeout(timer)
+      })
+    const cancel = schedule(() => {
+      const retry = this.metadataRetry.get(sessionId)
+      if (!retry) return
+      retry.cancel = undefined
+      if (!this.stopped && this.held.has(sessionId) && !this.metadataInFlight.has(sessionId)) {
+        const task = this.resolveMetadata(sessionId)
+        this.metadataTasks.add(task)
+        void task.finally(() => this.metadataTasks.delete(task))
+      }
+    }, STARTUP_METADATA_RETRY_DELAY_MS)
+    this.metadataRetry.set(sessionId, { attempts, cancel })
+    return true
+  }
+
+  private heldCount(): number {
+    let count = 0
+    for (const hints of this.held.values()) count += hints.length
+    return count
   }
 
   private startDrain(): void {

@@ -783,6 +783,59 @@ fn event_reducer_projects_pending_descendants_and_status_changes_for_the_root() 
 }
 
 #[test]
+fn later_authoritative_child_metadata_attaches_an_existing_child_lifecycle_to_its_parent() {
+    let path = database_path("later-child-parent");
+    let mut actor = Actor::new(Store::open(&path, 0).unwrap(), "generation-a");
+    let child = PublisherFixture::default()
+        .with_source("child-publisher", "child-generation")
+        .with_session("ses-child");
+    actor
+        .handle(
+            Command::Publisher(child.event(
+                1,
+                "session.status",
+                "ses-child",
+                json!({"status":"busy"}),
+            )),
+            time(2),
+        )
+        .unwrap();
+    actor
+        .handle(
+            Command::Liveness {
+                binding: child.binding(),
+                outcome: CollectorOutcome::Live(Location::new(4, "DP-1")),
+            },
+            time(2),
+        )
+        .unwrap();
+    actor
+        .handle(
+            Command::Publisher(child.event(
+                2,
+                "session.updated",
+                "ses-child",
+                session_payload("ses-child", Some("ses-root")),
+            )),
+            time(3),
+        )
+        .unwrap();
+
+    drop(actor);
+    let connection = Connection::open(&path).unwrap();
+    let parent: Option<String> = connection
+        .query_row(
+            "SELECT parent_session_id FROM intent_session WHERE session_id='ses-child'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(parent.as_deref(), Some("ses-root"));
+    drop(connection);
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn event_reducer_rejects_duplicate_and_stale_sequences_without_mutating_materialized_state() {
     let mut actor = activate_actor();
     let first = event(2, "session.status", "ses-root", json!({"status": "busy"}));

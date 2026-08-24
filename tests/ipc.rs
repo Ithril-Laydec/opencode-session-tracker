@@ -210,6 +210,19 @@ fn malformed_event_drops_once_without_reserving_and_corrected_sequence_proceeds(
 }
 
 #[test]
+fn child_envelope_requires_the_exact_child_payload_identity() {
+    let child = "ses-child";
+    let valid: PublisherEnvelope =
+        serde_json::from_value(event("session.updated", child, 1)).unwrap();
+    valid.validate().unwrap();
+
+    let mut mismatched = event("session.updated", child, 2);
+    mismatched["payload"]["session_id"] = serde_json::json!("ses-root");
+    let mismatched: PublisherEnvelope = serde_json::from_value(mismatched).unwrap();
+    assert!(mismatched.validate().is_err());
+}
+
+#[test]
 fn detach_and_legacy_goodbye_are_admitted_but_unknown_kinds_are_rejected_before_handoff() {
     let temporary = TempSocket::new();
     let socket = temporary.socket();

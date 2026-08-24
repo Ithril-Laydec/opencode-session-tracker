@@ -921,7 +921,7 @@ async fn wait_for_socket(socket_path: &Path) {
 }
 
 #[test]
-fn production_bridge_submission_records_a_bounded_drop_when_actor_queue_is_full() {
+fn status_sees_accepted_rejected_and_dropped_counters_from_the_publisher_bridge() {
     let (sender, _receiver) = command_channel();
     let metrics = RuntimeMetrics::default();
 
@@ -942,7 +942,8 @@ fn production_bridge_submission_records_a_bounded_drop_when_actor_queue_is_full(
         ),
     );
     assert!(reply.ok);
-    let mut actor = Actor::new_with_metrics(Store::in_memory(0).unwrap(), "generation", metrics);
+    let mut actor =
+        Actor::new_with_metrics(Store::in_memory(0).unwrap(), "generation", metrics.clone());
     let (reply_sender, reply_receiver) = std::sync::mpsc::channel();
     actor
         .handle(
@@ -959,6 +960,59 @@ fn production_bridge_submission_records_a_bounded_drop_when_actor_queue_is_full(
         .unwrap();
     assert_eq!(reply_receiver.recv().unwrap().data["dropped_messages"], 1);
     assert_eq!(sender.submit_request(Command::Tick), QueueResult::QueueFull);
+
+    let (sender, mut receiver) = command_channel();
+    let accepted = publisher(
+        PublisherKind::Event,
+        1,
+        self_contained_event("session.status"),
+    );
+    assert!(dispatch_publisher(&sender, &metrics, accepted).ok);
+    actor
+        .handle(
+            receiver.try_recv().unwrap(),
+            Timestamp {
+                monotonic_seconds: 1,
+                unix_ms: 1,
+            },
+        )
+        .unwrap();
+    let mut rejected = publisher(
+        PublisherKind::Goodbye,
+        2,
+        serde_json::json!({"disable_restore": true}),
+    );
+    rejected.publisher.id = "550e8400-e29b-41d4-a716-446655440010".into();
+    rejected.publisher.generation = "550e8400-e29b-41d4-a716-446655440011".into();
+    assert!(dispatch_publisher(&sender, &metrics, rejected).ok);
+    assert!(matches!(
+        actor.handle(
+            receiver.try_recv().unwrap(),
+            Timestamp {
+                monotonic_seconds: 2,
+                unix_ms: 2,
+            },
+        ),
+        Err(ActorError::StaleSource)
+    ));
+    let (reply_sender, reply_receiver) = std::sync::mpsc::channel();
+    actor
+        .handle(
+            Command::Rpc {
+                request_id: "status-after-bridge".into(),
+                operation: RpcOperation::Status {},
+                reply: reply_sender,
+            },
+            Timestamp {
+                monotonic_seconds: 2,
+                unix_ms: 2,
+            },
+        )
+        .unwrap();
+    let status = reply_receiver.recv().unwrap();
+    assert_eq!(status.data["accepted_messages"], 1);
+    assert_eq!(status.data["rejected_messages"], 1);
+    assert_eq!(status.data["dropped_messages"], 1);
 }
 
 #[test]
