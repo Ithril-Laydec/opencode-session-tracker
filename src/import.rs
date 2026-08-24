@@ -13,6 +13,41 @@ use sha2::{Digest, Sha256};
 
 use crate::store::{Store, StoreError};
 
+#[cfg(test)]
+thread_local! {
+    static TITLE_QUERY_TRACE: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn start_title_query_trace() {
+    TITLE_QUERY_TRACE.with(|trace| {
+        assert!(
+            trace.borrow().is_none(),
+            "title query tracing is already enabled"
+        );
+        *trace.borrow_mut() = Some(Vec::new());
+    });
+}
+
+#[cfg(test)]
+fn take_title_query_trace() -> Vec<String> {
+    TITLE_QUERY_TRACE.with(|trace| {
+        trace
+            .borrow_mut()
+            .take()
+            .expect("title query tracing must be enabled")
+    })
+}
+
+#[cfg(test)]
+fn record_title_query(sql: &str) {
+    TITLE_QUERY_TRACE.with(|trace| {
+        if let Some(queries) = trace.borrow_mut().as_mut() {
+            queries.push(sql.to_owned());
+        }
+    });
+}
+
 pub const LEGACY_IMPORT_MARKER: &str = "legacy-session-tracker-v1";
 pub const CUTOVER_BACKFILL_MARKER: &str = "cutover-backfill-v2";
 #[cfg(test)]
@@ -73,6 +108,35 @@ pub enum OpenCodeSchemaViolation {
 pub enum OpenCodeFieldViolation {
     ExpectedText,
     ExpectedInteger,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TitleSourceFailure {
+    Missing,
+    Busy,
+    InvalidRow,
+    IncompatibleSchema,
+    Unavailable,
+}
+
+impl OpenCodeSourceError {
+    pub fn title_source_failure(&self) -> TitleSourceFailure {
+        match self {
+            Self::MissingDataHome => TitleSourceFailure::Unavailable,
+            Self::Io(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                TitleSourceFailure::Missing
+            }
+            Self::Sqlite(error) => match error.sqlite_error().map(|error| error.code) {
+                Some(ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked) => {
+                    TitleSourceFailure::Busy
+                }
+                _ => TitleSourceFailure::Unavailable,
+            },
+            Self::IncompatibleSchema { .. } => TitleSourceFailure::IncompatibleSchema,
+            Self::InvalidField { .. } => TitleSourceFailure::InvalidRow,
+            Self::Io(_) => TitleSourceFailure::Unavailable,
+        }
+    }
 }
 
 impl From<rusqlite::Error> for OpenCodeSourceError {
@@ -150,9 +214,15 @@ impl OpenCodeSqlitePageReader {
         // Deliberately omit immutable=1: OpenCode writes WAL, which normal
         // read-only connections must see.
         let connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        #[cfg(test)]
+        let mut connection = connection;
         connection.busy_timeout(Duration::from_millis(250))?;
         connection.execute_batch("BEGIN")?;
         validate_opencode_source(&connection)?;
+        #[cfg(test)]
+        if TITLE_QUERY_TRACE.with(|trace| trace.borrow().is_some()) {
+            connection.trace(Some(record_title_query));
+        }
         Ok(Self { connection })
     }
 }
@@ -178,6 +248,46 @@ pub fn read_parent_snapshot(
         cursor = Some(next_cursor);
     }
     Ok(snapshot)
+}
+
+/// Resolves titles from the authoritative OpenCode source in one read-only
+/// transaction. A BTreeSet keeps both bindings and returned associations stable.
+pub fn read_session_titles(
+    path: &Path,
+    session_ids: &BTreeSet<String>,
+) -> Result<BTreeMap<String, String>, OpenCodeSourceError> {
+    if let Err(error) = std::fs::metadata(path) {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            return Err(OpenCodeSourceError::Io(error));
+        }
+    }
+    let reader = OpenCodeSqlitePageReader::open(path)?;
+    reader.read_titles(session_ids)
+}
+
+impl OpenCodeSqlitePageReader {
+    fn read_titles(
+        &self,
+        session_ids: &BTreeSet<String>,
+    ) -> Result<BTreeMap<String, String>, OpenCodeSourceError> {
+        if session_ids.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let placeholders = std::iter::repeat_n("?", session_ids.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let query = format!("SELECT id, title FROM session WHERE id IN ({placeholders})");
+        let mut statement = self.connection.prepare(&query)?;
+        let mut rows = statement.query(rusqlite::params_from_iter(session_ids))?;
+        let mut titles = BTreeMap::new();
+        while let Some(row) = rows.next()? {
+            titles.insert(
+                decode_required_text(row, 0, "id")?,
+                decode_required_text(row, 1, "title")?,
+            );
+        }
+        Ok(titles)
+    }
 }
 
 impl OpenCodePageReader for OpenCodeSqlitePageReader {
@@ -535,6 +645,7 @@ impl ImportError {
                 | StoreError::PriorityConflict
                 | StoreError::InvalidArgument
                 | StoreError::Paging(_)
+                | StoreError::TitleSourceUnavailable
                 | StoreError::AdministrativeRepair(_),
             )
             | Self::InvalidStatus(_) => false,
@@ -1026,11 +1137,11 @@ mod tests {
         import::{
             decode_opencode_session, import_cutover_backfill, import_cutover_backfill_from_paths,
             import_cutover_backfill_with_retry, import_legacy_intent, opencode_database_path,
-            repair_parent_relationships, BackoffSleeper, CutoverOpenCodeSource, ImportError,
-            ImportOutcome, OpenCodeFieldViolation, OpenCodePageCursor, OpenCodePageReader,
-            OpenCodeSchemaViolation, OpenCodeSession, OpenCodeSessionPage, OpenCodeSourceError,
-            OpenCodeSqlitePageReader, CUTOVER_BACKFILL_MARKER, LEGACY_IMPORT_MARKER,
-            PARENT_REPAIR_MARKER,
+            read_session_titles, repair_parent_relationships, BackoffSleeper,
+            CutoverOpenCodeSource, ImportError, ImportOutcome, OpenCodeFieldViolation,
+            OpenCodePageCursor, OpenCodePageReader, OpenCodeSchemaViolation, OpenCodeSession,
+            OpenCodeSessionPage, OpenCodeSourceError, OpenCodeSqlitePageReader,
+            CUTOVER_BACKFILL_MARKER, LEGACY_IMPORT_MARKER, PARENT_REPAIR_MARKER,
         },
         store::Store,
     };
@@ -2577,5 +2688,37 @@ mod tests {
             ]
         );
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn title_resolver_executes_one_title_select_for_multiple_ids() {
+        let path = opencode_path("title-query-count");
+        let source = create_opencode_source(&path);
+        source
+            .execute_batch(
+                "INSERT INTO session VALUES
+                    ('ses-first', NULL, '/first', 'First', 0, 1, 1),
+                    ('ses-second', NULL, '/second', 'Second', 0, 2, 2);",
+            )
+            .unwrap();
+        drop(source);
+
+        super::start_title_query_trace();
+        let titles = read_session_titles(
+            &path,
+            &std::collections::BTreeSet::from(["ses-first".to_owned(), "ses-second".to_owned()]),
+        )
+        .unwrap();
+        let queries = super::take_title_query_trace();
+
+        assert_eq!(titles.len(), 2);
+        assert_eq!(
+            queries
+                .iter()
+                .filter(|query| query.starts_with("SELECT id, title FROM session WHERE id IN"))
+                .count(),
+            1
+        );
+        remove_opencode_fixture(&path);
     }
 }

@@ -29,6 +29,7 @@ pub enum StoreError {
     PriorityConflict,
     InvalidArgument,
     Paging(PagingError),
+    TitleSourceUnavailable,
     AdministrativeRepair(String),
 }
 

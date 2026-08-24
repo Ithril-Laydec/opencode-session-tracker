@@ -174,6 +174,43 @@ ignored-test run selected 0 tests; typecheck, contract tests, package dry-run,
 formatting, clippy, and diff checks completed successfully. This is
 implementation evidence only; the independent final gate remains pending.
 
+## Query-Time Title Projection Correction
+
+**Status:** Authorized rollout completed for the completed task recorded in
+`tasks.md` under Query-Time Title Projection Correction. No periodic title
+reconciliation or title migration was added.
+
+- The daemon resolves title-bearing results through the production read-only
+  source resolver in one unique-ID batch, with the source authoritative over
+  rollback-only `intent_session.title`. An absent source row produces an empty
+  title; unavailable, busy, corrupt, and incompatible sources fail the complete
+  operation with exact `TITLE_SOURCE_UNAVAILABLE` / `OpenCode title source is unavailable`.
+- Initial paged requests resolve titles before storing their immutable snapshot.
+  Cursor continuations return stored titles without rereading the source, even
+  after a later source outage or title change.
+- `tests/title_resolution.rs`, `tests/title_persistence.rs`,
+  `tests/paging.rs`, and `tests/rpc_dispatch.rs` provide hermetic resolver or
+  temporary-OpenCode-database coverage for authority, batch resolution, failure,
+  mutation responses, and snapshot continuation behavior.
+- Rollout gates passed: Bun test, typecheck, contract, and package checks; locked
+  Rust all-target tests, formatting, Clippy, and diff checks; then the parent
+  installer `--prepare-only` path. The installer prepared the reviewed artifact
+  without importing data or starting a service.
+- Before rollout, a mode-`0600` rollback backup was created at
+  `2026-08-24 16:07:35 CEST`. Its backup-derived pre-rollout audit recorded
+  schema `6`, integrity `ok`, 9,147 tracked rows, 9,141 source rows, 2,306
+  title discrepancies, 6 missing source rows, and local-title digest prefix
+  `8557b573f153`.
+- Only `session-reconciler.service` was restarted, at `2026-08-24 16:08:45 CEST`;
+  it is active/running with successful main status. No OpenCode or other service
+  restart is recorded. The title-bearing RPC equality smoke passed without
+  emitting a title or ID.
+- `title-audit.before.json` was reconstructed after restart from that pre-rollout
+  mode-`0600` backup; its file timestamp is not evidence of a pre-restart audit.
+  The backup-derived audit and immediate post-restart audit matched on schema,
+  integrity, all sanitized counts, and digest prefix `8557b573f153`, so no local
+  `intent_session.title` mutation was observed.
+
 ## E7b Architecture Decision #7347 — True Fire-and-Forget
 
 **Status:** Code implementation checks pass, but independent gate #7396 was

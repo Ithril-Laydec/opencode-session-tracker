@@ -12,7 +12,7 @@ The `list`, paged `list`, `list_priority`, `restore_candidates`, and other
 list-like root surfaces MUST return only rows whose durable
 `parent_session_id IS NULL`. This classification MUST NOT depend on title,
 project, activity, status, parent existence, or materialization. Explicit
-session detail may still address a child when supported. The existing `(Untitled)`
+session detail may still address a child when supported. The existing `(untitled)`
 fallback remains valid only for a returned root with an empty title.
 
 #### Scenario: `st -a` hides migrated child rows
@@ -24,6 +24,13 @@ fallback remains valid only for a returned root with an empty title.
 ### Requirement: Complete Command Compatibility
 
 `st` and `sessions-track` MUST preserve every current command, option, output, diagnostic, interaction, and exit behavior while obtaining data only through reconciler interfaces. This includes default, `--current/-c`, `--all/-a`, `--project/-p`, `--list/-l`, `--launch-file`, `--help/-h`; `close|closed|open|reopen|stash <prefix>`; Tab; priority Alt-j/k; Enter/`o`; search, refresh, ANSI/TTY/OSC behavior, launcher/profile behavior, and child exit propagation. `--all` MUST win; existing ordering, headers, rows, separators, empty/“Try --all” messages, prefix diagnostics, help, invalid-command/status diagnostics, and exits MUST remain exact. Help MUST succeed when the daemon is unavailable. A data operation during outage MUST emit `sessions-track: reconciler daemon unavailable` on stderr and exit 1, with `st` propagating it unchanged; it MUST NOT fall back to either SQLite database or stale live state.
+
+When a title-bearing RPC operation fails with `TITLE_SOURCE_UNAVAILABLE`, both
+CLIs MUST emit exactly `OpenCode title source is unavailable` on stderr and exit
+1. They MUST NOT replace it with an outage diagnostic, use a local-title
+fallback, or return partial rows. A cursor continuation consumes its already
+resolved snapshot and therefore remains valid if the title source becomes
+unavailable after its initial page.
 
 #### Scenario: List with a filter
 - GIVEN the reconciler is available

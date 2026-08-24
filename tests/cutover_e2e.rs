@@ -10,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OpenFlags};
 use session_reconciler::migration::migrate;
 
 static NEXT_TEMP_DIR: AtomicUsize = AtomicUsize::new(0);
@@ -43,6 +43,19 @@ impl Drop for TempDir {
 
 fn binary() -> Command {
     Command::new(env!("CARGO_BIN_EXE_session-reconciler"))
+}
+
+struct DaemonChild(Child);
+
+impl Drop for DaemonChild {
+    fn drop(&mut self) {
+        if self.0.try_wait().ok().flatten().is_none() {
+            let _ = Command::new("kill")
+                .args(["-TERM", &self.0.id().to_string()])
+                .status();
+            let _ = self.0.wait();
+        }
+    }
 }
 
 fn create_legacy(path: &Path) {
@@ -81,12 +94,25 @@ fn create_opencode(path: &Path) {
                title TEXT NOT NULL, cost REAL NOT NULL DEFAULT 0,
                time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL
              );
-             INSERT INTO session VALUES (
-               'ses-history', NULL, '/history', 'History', 2.5,
-               1704067200000, 1704067201000
-             );",
+              INSERT INTO session VALUES (
+                'ses-history', NULL, '/history', 'History', 2.5,
+                1704067200000, 1704067201000
+              );
+              INSERT INTO session VALUES (
+                'ses-legacy', NULL, '/legacy', 'Source Legacy', 0,
+                1704067200000, 1704067201000
+              );",
         )
         .unwrap();
+}
+
+fn schema_version(path: &Path) -> i64 {
+    let database = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    database
+        .query_row("SELECT MAX(version) FROM schema_migration", [], |row| {
+            row.get(0)
+        })
+        .unwrap()
 }
 
 fn seed_dead_restore_candidate(path: &Path) {
@@ -181,16 +207,29 @@ fn hermetic_cutover_imports_then_serves_stateful_rpc_from_an_actual_daemon_proce
     assert_eq!(fs::read(&legacy).unwrap(), legacy_before);
     assert_eq!(fs::read(&opencode).unwrap(), opencode_before);
     seed_dead_restore_candidate(&data);
+    assert_eq!(
+        schema_version(&data),
+        6,
+        "the deployed-format database must already be current before daemon startup"
+    );
 
-    let mut daemon = binary()
-        .arg("daemon")
-        .env_clear()
-        .env("SESSION_RECONCILER_RUNTIME_DIR", &runtime)
-        .env("SESSION_RECONCILER_DATA_PATH", &data)
-        .spawn()
-        .unwrap();
+    let mut daemon = DaemonChild(
+        binary()
+            .arg("daemon")
+            .env_clear()
+            .env("SESSION_RECONCILER_RUNTIME_DIR", &runtime)
+            .env("SESSION_RECONCILER_DATA_PATH", &data)
+            .env("SESSION_RECONCILER_OPENCODE_DATA_PATH", &opencode)
+            .spawn()
+            .unwrap(),
+    );
     let socket = runtime.join("reconciler.sock");
     wait_for_socket(&socket);
+    assert_eq!(
+        schema_version(&data),
+        6,
+        "daemon startup must not add a title-feature schema migration"
+    );
 
     let status = rpc(&socket, "status", serde_json::json!({}));
     let listed = rpc(&socket, "list", serde_json::json!({"project": "/legacy"}));
@@ -213,11 +252,13 @@ fn hermetic_cutover_imports_then_serves_stateful_rpc_from_an_actual_daemon_proce
             "second": {"session_id": "ses-swap", "expected_priority": 2},
         }),
     );
-    terminate(&mut daemon);
+    terminate(&mut daemon.0);
 
     assert!(status["generation"].is_string());
     assert_eq!(listed[0]["session_id"], "ses-legacy");
+    assert_eq!(listed[0]["title"], "Source Legacy");
     assert_eq!(restored[0]["session_id"], "ses-legacy");
+    assert_eq!(restored[0]["title"], "Source Legacy");
     assert_eq!(continued, "ses-legacy");
     assert_eq!(priority["priority"], 7);
     assert_eq!(swapped[0]["priority"], 2);

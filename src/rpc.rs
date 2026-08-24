@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -272,6 +274,13 @@ pub struct SessionRow {
     pub workspace: Option<u32>,
 }
 
+impl SessionRow {
+    pub fn with_resolved_title(mut self, titles: &BTreeMap<String, String>) -> Self {
+        self.title = titles.get(&self.session_id).cloned().unwrap_or_default();
+        self
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EffectiveState {
@@ -303,6 +312,13 @@ pub struct RestoreCandidate {
     pub title: String,
     pub preferred_restore_workspace: Option<u32>,
     pub preferred_restore_monitor: Option<String>,
+}
+
+impl RestoreCandidate {
+    pub fn with_resolved_title(mut self, titles: &BTreeMap<String, String>) -> Self {
+        self.title = titles.get(&self.session_id).cloned().unwrap_or_default();
+        self
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

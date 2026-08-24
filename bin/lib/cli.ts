@@ -35,6 +35,7 @@ import {
 import {
   DaemonUnavailableError,
   PagingClientError,
+  RpcResponseError,
   requestVariableCollection,
   type ReconcilerRpcClient,
   type RpcSessionRow,
@@ -132,6 +133,10 @@ async function listRows(
 }
 
 function dataFailure(error: unknown, dependencies: CliDependencies): number | undefined {
+  if (error instanceof RpcResponseError && error.code === "TITLE_SOURCE_UNAVAILABLE") {
+    dependencies.stderr("OpenCode title source is unavailable\n")
+    return 1
+  }
   if (error instanceof DaemonUnavailableError) {
     dependencies.stderr("sessions-track: reconciler daemon unavailable\n")
     return 1
@@ -521,24 +526,16 @@ async function runInteractive(
   }
 
   if (!pending) return 0
-  try {
-    const prepared = await dependencies.rpc.request<{ session_id: string; cwd: string; profile: string }>(
-      "prepare_launch",
-      { session_id: pending.sessionId, cwd: pending.cwd },
-    )
-    dependencies.onLaunch?.({
-      sessionId: prepared.session_id,
-      cwd: prepared.cwd,
-      profile: prepared.profile,
-    })
-    return 0
-  } catch (error) {
-    if (error instanceof DaemonUnavailableError) {
-      dependencies.stderr("sessions-track: reconciler daemon unavailable\n")
-      return 1
-    }
-    throw error
-  }
+  const prepared = await dependencies.rpc.request<{ session_id: string; cwd: string; profile: string }>(
+    "prepare_launch",
+    { session_id: pending.sessionId, cwd: pending.cwd },
+  )
+  dependencies.onLaunch?.({
+    sessionId: prepared.session_id,
+    cwd: prepared.cwd,
+    profile: prepared.profile,
+  })
+  return 0
 }
 
 function commandFrom(args: string[]): string | undefined {
@@ -559,75 +556,63 @@ async function runStatusCommand(
     return 1
   }
 
-  try {
-    const rows = await requestVariableCollection<RpcSessionRow>(dependencies.rpc, "match_prefix", { prefix: sessionIdPrefix })
-    if (rows.length === 0) {
-      dependencies.stderr(`${C.yellow}No session found matching: ${sessionIdPrefix}${C.reset}\n`)
-      return 1
-    }
-    if (rows.length > 1) {
-      let output = `${C.yellow}Multiple sessions match "${sessionIdPrefix}":${C.reset}\n`
-      for (const row of rows) output += `  ${row.session_id.substring(0, 16)}  ${row.title}\n`
-      dependencies.stderr(`${output}${C.dim}Be more specific.${C.reset}\n`)
-      return 1
-    }
-
-    const session = rows[0]
-    await dependencies.rpc.request<RpcSessionRow>("set_status", {
-      session_id: session.session_id,
-      status,
-    })
-    dependencies.stdout(
-      `${statusBadge(status)} ${session.title || "(untitled)"} ${C.dim}${session.session_id.substring(0, 16)}${C.reset}\n`,
-    )
-    return 0
-  } catch (error) {
-    const code = dataFailure(error, dependencies)
-    if (code !== undefined) return code
-    throw error
+  const rows = await requestVariableCollection<RpcSessionRow>(dependencies.rpc, "match_prefix", { prefix: sessionIdPrefix })
+  if (rows.length === 0) {
+    dependencies.stderr(`${C.yellow}No session found matching: ${sessionIdPrefix}${C.reset}\n`)
+    return 1
   }
-}
-
-export async function runCli(args: string[], dependencies: CliDependencies): Promise<number> {
-  if (isHelp(args)) {
-    dependencies.stdout(renderCliHelp())
-    return 0
-  }
-
-  const flags = args.filter((argument) => argument.startsWith("-"))
-  const showAll = flags.includes("--all") || flags.includes("-a")
-  const isCurrent = flags.includes("--current") || flags.includes("-c")
-  const projectIndex = args.findIndex((argument) => argument === "--project" || argument === "-p")
-  const projectFlag = projectIndex === -1 ? null : args[projectIndex + 1] ?? null
-  const filterProject = resolveFilterProject({
-    showAll,
-    projectFlag,
-    isCurrent,
-    cwd: dependencies.cwd(),
-  })
-  const nonInteractive = flags.includes("--list") || flags.includes("-l")
-  const command = commandFrom(args)
-
-  if (command && ["close", "closed", "open", "reopen", "stash"].includes(command)) {
-    return runStatusCommand(command as "close" | "closed" | "open" | "reopen" | "stash", args, dependencies)
-  }
-  if (command) {
-    dependencies.stderr(`${C.yellow}Unknown command: ${command}${C.reset}\n`)
-    dependencies.stderr(`${C.dim}Run st --help for usage.${C.reset}\n`)
+  if (rows.length > 1) {
+    let output = `${C.yellow}Multiple sessions match "${sessionIdPrefix}":${C.reset}\n`
+    for (const row of rows) output += `  ${row.session_id.substring(0, 16)}  ${row.title}\n`
+    dependencies.stderr(`${output}${C.dim}Be more specific.${C.reset}\n`)
     return 1
   }
 
-  if (!nonInteractive) {
-    try {
-      return await runInteractive(dependencies, filterProject)
-    } catch (error) {
-      const code = dataFailure(error, dependencies)
-      if (code !== undefined) return code
-      throw error
-    }
-  }
+  const session = rows[0]
+  await dependencies.rpc.request<RpcSessionRow>("set_status", {
+    session_id: session.session_id,
+    status,
+  })
+  dependencies.stdout(
+    `${statusBadge(status)} ${session.title || "(untitled)"} ${C.dim}${session.session_id.substring(0, 16)}${C.reset}\n`,
+  )
+  return 0
+}
 
+export async function runCli(args: string[], dependencies: CliDependencies): Promise<number> {
   try {
+    if (isHelp(args)) {
+      dependencies.stdout(renderCliHelp())
+      return 0
+    }
+
+    const flags = args.filter((argument) => argument.startsWith("-"))
+    const showAll = flags.includes("--all") || flags.includes("-a")
+    const isCurrent = flags.includes("--current") || flags.includes("-c")
+    const projectIndex = args.findIndex((argument) => argument === "--project" || argument === "-p")
+    const projectFlag = projectIndex === -1 ? null : args[projectIndex + 1] ?? null
+    const filterProject = resolveFilterProject({
+      showAll,
+      projectFlag,
+      isCurrent,
+      cwd: dependencies.cwd(),
+    })
+    const nonInteractive = flags.includes("--list") || flags.includes("-l")
+    const command = commandFrom(args)
+
+    if (command && ["close", "closed", "open", "reopen", "stash"].includes(command)) {
+      return await runStatusCommand(command as "close" | "closed" | "open" | "reopen" | "stash", args, dependencies)
+    }
+    if (command) {
+      dependencies.stderr(`${C.yellow}Unknown command: ${command}${C.reset}\n`)
+      dependencies.stderr(`${C.dim}Run st --help for usage.${C.reset}\n`)
+      return 1
+    }
+
+    if (!nonInteractive) {
+      return await runInteractive(dependencies, filterProject)
+    }
+
     dependencies.stdout(renderList(sortSessionsForDisplay(await listRows(dependencies.rpc, filterProject)), filterProject))
     return 0
   } catch (error) {

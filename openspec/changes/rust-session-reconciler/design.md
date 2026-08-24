@@ -25,6 +25,32 @@ rather than evolves, the mixed legacy ownership model.
 
 Waiting (either pending set) > Busy > Idle > Unknown per node and across each known root/descendant graph. `message.updated` is not semantic; metadata/cost may be used only when already present in a forwarded event. The daemon accepts only newer local publisher sequence numbers; its arrival order is authoritative. Public SDK unions may omit the internal EventV2 question events; the EventV2 bridge forwards them to plugin hooks as raw `{ id, type, properties }` payloads. No periodic repair, timeout/reconfirmation, or inventory replacement compensates for missed events.
 
+### Query-time title resolver
+
+This is a display-only query boundary, not semantic reconciliation. For every
+title-bearing RPC operation, the actor first builds its durable result rows,
+collects their session IDs, deduplicates those IDs, and invokes one bounded
+read-only `opencode.db` resolver transaction for that unique batch. The resolver
+returns source titles keyed by session ID; the actor maps them back to all rows,
+using `""` when a readable compatible source has no matching row. It never reads
+`intent_session.title` for a normal query and never queries per row: N+1 source
+reads are prohibited. The retained local title remains rollback-only data.
+
+The resolver opens the persisted source read-only with a bounded busy timeout,
+validates the expected schema, and returns exactly
+`TITLE_SOURCE_UNAVAILABLE` / `OpenCode title source is unavailable` for an
+absent, busy/timed-out, unreadable, corrupt, or incompatible source. That
+bounded error contains no path, SQLite diagnostic, title, or session data. The
+CLI surfaces the exact message and no partial result is returned.
+
+For a paged operation, only the request that creates its immutable cursor
+snapshot invokes the resolver, once for the snapshot's unique IDs. Continuation
+requests read only the stored resolved DTO snapshot: they retain those titles
+and remain valid if the title source later fails. A new paged operation resolves
+again. No periodic title reconciliation is scheduled. This query-time read
+neither requests nor accepts inventories, changes event-derived semantics,
+creates liveness, or repairs missed events.
+
 ## Superseded Historical Record — Non-Normative (All Remaining Sections)
 
 ```text
@@ -630,6 +656,10 @@ daemon-error toast. BATS uses snapshot fixtures and mocked `i3-msg`, kitty, and
 launchers. Never run i3, kitty, restore, workspace, or other graphical-session
 scripts automatically; a live smoke test requires user approval after automated
 suites pass.
+
+Title-projection tests inject resolvers or use temporary OpenCode databases; they
+cover one unique-ID batch, source authority and failure, and resolved paged
+snapshots without opening an active OpenCode database.
 
 Journald logs lifecycle, migration, socket recovery, and rate-limited error
 classes only. It emits aggregate counters (accepted/dropped/rejected messages,

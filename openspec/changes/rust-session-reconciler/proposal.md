@@ -18,7 +18,13 @@ Replace shared state with Rust ownership for reliable live status, location, and
 - A Tokio systemd-user reconciler as sole SQLite/semantic owner; plugins are observers.
 - Daemon IPC, event-arrival reduction, atomic snapshots, liveness validation, and consumer cutover.
 - **Terminal replacement:** live identity MUST include OpenCode `(boot_id, pid, proc_starttime)`, Kitty `(boot_id, kitty_pid, proc_starttime)`, and session ID; Kitty PID alone is never identity. Dead X immediately leaves Polybar but stays historical; `goodbye` disables X restoration, while unclean loss may retain it. Validated Y in the same Kitty supersedes X: X cannot restore over Y, delayed X cannot alter Y, and Y appears only after binding validation.
-- Import only durable old-DB intent: priority, archive/stash/reopen state, profile, cwd, and restore preferences.
+- Import only durable old-DB intent: priority, archive/stash/reopen state, profile, cwd, and restore preferences. The retained local title is populated and refreshed only as rollback data; it is never normal query/display authority.
+- Title-bearing queries resolve each unique session ID in one read-only batch from
+  persisted OpenCode `opencode.db`, not through periodic reconciliation or local
+  fallback. Missing source rows are empty titles; unavailable, busy, corrupt, or
+  incompatible sources fail the operation with `TITLE_SOURCE_UNAVAILABLE` and
+  `OpenCode title source is unavailable`. Paged snapshots resolve once at
+  creation and continuations retain those titles without rereading the source.
 - At cutover, backfill persisted OpenCode conversations absent from the legacy import: use the earliest legacy-row `created_at` as the deterministic cutoff and include sessions created at or after it. When the legacy DB has no rows or cutoff, historical backfill creates no rows and does not use live-publisher inventories as a cutover source. During normal operation, accepted raw `session.created` and `session.updated` events may materialize available session metadata; they are not historical import authority. Preserve historical/display metadata (ID, title, project/directory/cwd, parent, created/updated times, and cost when available) with safe default intent; backfilled sessions remain inert and are never live, semantically confirmed, restore-eligible, or Polybar-visible merely because they were imported. The legacy DB remains untouched and repeated migration is idempotent.
 
 ### Out of Scope

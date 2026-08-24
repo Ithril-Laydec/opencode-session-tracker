@@ -39,6 +39,17 @@ Use fake Unix daemons and temporary SQLite fixtures. Never start a real daemon,
 OpenCode, i3, Kitty, Polybar, restore, or workspace script as part of automated
 tests.
 
+## Title projection
+
+Daemon title-bearing queries must use the mandatory production resolver to read
+the configured OpenCode database read-only. Resolve each operation's unique
+session IDs in one batch query, never with N+1 row reads, and resolve paged rows
+before creating their snapshots. Keep `intent_session.title` populated only for
+rollback compatibility; it is not a query-time title source or fallback.
+
+Tests must inject hermetic resolvers or use temporary OpenCode databases. Never
+read an active OpenCode database in tests.
+
 ## TypeScript modules
 
 | Area | Rule |

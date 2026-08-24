@@ -20,6 +20,7 @@ use session_reconciler::{
     migration::migrate,
     rpc::ReplyEnvelope,
     service::{run_daemon_until_shutdown_with_liveness, LivenessSource},
+    store::{DisplayMetadata, Store},
 };
 
 static NEXT_TEMP_DIR: AtomicUsize = AtomicUsize::new(0);
@@ -118,6 +119,30 @@ fn seed_restore_candidate(path: &Path) {
             [],
         )
         .unwrap();
+}
+
+fn create_opencode_source(path: &Path, titles: &[(&str, &str)]) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let database = Connection::open(path).unwrap();
+    database
+        .execute_batch(
+            "CREATE TABLE migration(id TEXT PRIMARY KEY, time_completed INTEGER NOT NULL);
+             INSERT INTO migration VALUES ('20260510033149_session_usage', 1);
+             CREATE TABLE session(
+                 id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT NOT NULL,
+                 title TEXT NOT NULL, cost REAL NOT NULL DEFAULT 0,
+                 time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL
+             );",
+        )
+        .unwrap();
+    for (id, title) in titles {
+        database
+            .execute(
+                "INSERT INTO session VALUES (?1, NULL, '/project', ?2, 0, 1, 1)",
+                [id, title],
+            )
+            .unwrap();
+    }
 }
 
 async fn wait_for_socket(socket: &Path) {
@@ -227,6 +252,13 @@ async fn managed_daemon_dispatches_every_rpc_dto_through_the_actor_and_socket() 
     let temporary = TempDir::new();
     let config = config(&temporary);
     seed_restore_candidate(&config.data_path);
+    create_opencode_source(
+        &temporary.path.join("data/opencode.db"),
+        &[
+            ("ses-root", "Source root"),
+            ("ses-restore", "Source restore"),
+        ],
+    );
     let socket = config.runtime_dir.join("reconciler.sock");
     let (shutdown, stopped) = tokio::sync::oneshot::channel();
     let daemon = tokio::spawn(run_daemon_until_shutdown_with_liveness(
@@ -399,6 +431,7 @@ async fn managed_daemon_dispatches_every_rpc_dto_through_the_actor_and_socket() 
         assert!(reply.ok, "{operation}: {reply:?}");
     }
     assert_eq!(replies[0].1.data[0]["session_id"], "ses-root");
+    assert_eq!(replies[0].1.data[0]["title"], "Source root");
     assert_eq!(replies[3].1.data["status"], "closed");
     assert_eq!(replies[4].1.data["status"], "stash");
     assert_eq!(replies[5].1.data["status"], "reopen");
@@ -413,9 +446,259 @@ async fn managed_daemon_dispatches_every_rpc_dto_through_the_actor_and_socket() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn daemon_uses_configured_opencode_titles_for_fresh_and_restored_list_requests() {
+    let temporary = TempDir::new();
+    let config = config(&temporary);
+    seed_restore_candidate(&config.data_path);
+    create_opencode_source(
+        &temporary.path.join("data/opencode.db"),
+        &[
+            ("ses-root", "Fresh source title"),
+            ("ses-restore", "Fresh restore source title"),
+        ],
+    );
+    let socket = config.runtime_dir.join("reconciler.sock");
+
+    let (shutdown, stopped) = tokio::sync::oneshot::channel();
+    let daemon = tokio::spawn(run_daemon_until_shutdown_with_liveness(
+        config.clone(),
+        LiveLiveness,
+        async move {
+            let _ = stopped.await;
+        },
+    ));
+    wait_for_socket(&socket).await;
+    assert!(transact(
+        &socket,
+        serde_json::to_value(publisher(
+            PublisherKind::Event,
+            1,
+            serde_json::json!({"name":"session.created","session_id":"ses-root","payload":{"info":{"id":"ses-root","projectID":"project-1","directory":"/project","parentID":null,"title":"Local title","version":"1.18.1","time":{"created":1,"updated":1}}}}),
+        ))
+        .unwrap(),
+    )
+    .await
+    .ok);
+    let fresh = wait_for_session_detail(&socket).await;
+    assert_eq!(fresh.data["title"], "Fresh source title");
+    let list_page = rpc(
+        &socket,
+        "list_page",
+        serde_json::json!({"project": "/project", "cursor": null, "limit": 1}),
+    )
+    .await;
+    let match_prefix_page = rpc(
+        &socket,
+        "match_prefix_page",
+        serde_json::json!({"prefix": "ses-root", "cursor": null, "limit": 1}),
+    )
+    .await;
+    let list_priority_page = rpc(
+        &socket,
+        "list_priority_page",
+        serde_json::json!({"project": null, "cwd": null, "cursor": null, "limit": 10}),
+    )
+    .await;
+    let restore_candidates_page = rpc(
+        &socket,
+        "restore_candidates_page",
+        serde_json::json!({"cursor": null, "limit": 1}),
+    )
+    .await;
+    for (operation, reply) in [
+        ("list_page", &list_page),
+        ("match_prefix_page", &match_prefix_page),
+        ("list_priority_page", &list_priority_page),
+        ("restore_candidates_page", &restore_candidates_page),
+    ] {
+        assert!(reply.ok, "{operation}: {reply:?}");
+    }
+    assert_eq!(list_page.data["items"][0]["title"], "Fresh source title");
+    assert_eq!(
+        match_prefix_page.data["items"][0]["title"],
+        "Fresh source title"
+    );
+    assert_eq!(
+        list_priority_page.data["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["session_id"] == "ses-root")
+            .unwrap()["title"],
+        "Fresh source title"
+    );
+    assert_eq!(
+        restore_candidates_page.data["items"][0]["title"],
+        "Fresh restore source title"
+    );
+
+    let source = temporary.path.join("data/opencode.db");
+    fs::remove_file(&source).unwrap();
+    let unavailable = rpc(&socket, "list", serde_json::json!({"project": "/project"})).await;
+    assert!(!unavailable.ok);
+    assert_eq!(unavailable.error.unwrap().code, "TITLE_SOURCE_UNAVAILABLE");
+    create_opencode_source(
+        &source,
+        &[
+            ("ses-root", "Restored source title"),
+            ("ses-restore", "Restored restore source title"),
+        ],
+    );
+    shutdown.send(()).unwrap();
+    daemon.await.unwrap().unwrap();
+
+    let (shutdown, stopped) = tokio::sync::oneshot::channel();
+    let daemon = tokio::spawn(run_daemon_until_shutdown_with_liveness(
+        config,
+        LiveLiveness,
+        async move {
+            let _ = stopped.await;
+        },
+    ));
+    wait_for_socket(&socket).await;
+    let restored = rpc(&socket, "list", serde_json::json!({"project": "/project"})).await;
+    assert!(restored.ok, "{restored:?}");
+    assert_eq!(restored.data[0]["title"], "Restored source title");
+    shutdown.send(()).unwrap();
+    daemon.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn daemon_projects_source_title_edges_over_unix_rpc_without_mutating_local_titles() {
+    let temporary = TempDir::new();
+    let config = config(&temporary);
+    let source = temporary.path.join("data/opencode.db");
+    create_opencode_source(&source, &[("ses-root", "Initial source title")]);
+    let mut store = Store::open(&config.data_path, 0).unwrap();
+    store.ensure_session("ses-missing", 0).unwrap();
+    store
+        .refresh_display_metadata(
+            "ses-missing",
+            DisplayMetadata {
+                title: Some("Local missing title"),
+                ..Default::default()
+            },
+            0,
+        )
+        .unwrap();
+    drop(store);
+    let socket = config.runtime_dir.join("reconciler.sock");
+    let (shutdown, stopped) = tokio::sync::oneshot::channel();
+    let daemon = tokio::spawn(run_daemon_until_shutdown_with_liveness(
+        config.clone(),
+        LiveLiveness,
+        async move {
+            let _ = stopped.await;
+        },
+    ));
+    wait_for_socket(&socket).await;
+    assert!(transact(
+        &socket,
+        serde_json::to_value(publisher(
+            PublisherKind::Event,
+            1,
+            serde_json::json!({"name":"session.created","session_id":"ses-root","payload":{"info":{"id":"ses-root","projectID":"project-1","directory":"/project","parentID":null,"title":"Local root title","version":"1.18.1","time":{"created":1,"updated":1}}}}),
+        ))
+        .unwrap(),
+    )
+    .await
+    .ok);
+    wait_for_session_detail(&socket).await;
+
+    let missing = rpc(
+        &socket,
+        "session_detail",
+        serde_json::json!({"session_id": "ses-missing"}),
+    )
+    .await;
+    assert!(missing.ok);
+    assert_eq!(missing.data["title"], "");
+
+    let database = Connection::open(&source).unwrap();
+    database
+        .execute(
+            "UPDATE session SET title = 'Changed source title' WHERE id = 'ses-root'",
+            [],
+        )
+        .unwrap();
+    drop(database);
+    let changed = rpc(
+        &socket,
+        "session_detail",
+        serde_json::json!({"session_id": "ses-root"}),
+    )
+    .await;
+    assert!(changed.ok);
+    assert_eq!(changed.data["title"], "Changed source title");
+
+    let database = Connection::open(&source).unwrap();
+    database
+        .execute("UPDATE session SET title = '' WHERE id = 'ses-root'", [])
+        .unwrap();
+    drop(database);
+    let empty = rpc(
+        &socket,
+        "session_detail",
+        serde_json::json!({"session_id": "ses-root"}),
+    )
+    .await;
+    assert!(empty.ok);
+    assert_eq!(empty.data["title"], "");
+
+    let database = Connection::open(&source).unwrap();
+    database
+        .execute("DELETE FROM session WHERE id = 'ses-root'", [])
+        .unwrap();
+    drop(database);
+    let deleted = rpc(
+        &socket,
+        "session_detail",
+        serde_json::json!({"session_id": "ses-root"}),
+    )
+    .await;
+    assert!(deleted.ok);
+    assert_eq!(deleted.data["title"], "");
+
+    let database = Connection::open(&source).unwrap();
+    database
+        .execute_batch(
+            "DROP TABLE session;
+             CREATE TABLE session(
+                 id TEXT PRIMARY KEY, parent_id TEXT, directory TEXT NOT NULL,
+                 title TEXT NOT NULL, time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL
+             );",
+        )
+        .unwrap();
+    drop(database);
+    let incompatible = rpc(
+        &socket,
+        "session_detail",
+        serde_json::json!({"session_id": "ses-root"}),
+    )
+    .await;
+    assert!(!incompatible.ok);
+    assert_eq!(incompatible.error.unwrap().code, "TITLE_SOURCE_UNAVAILABLE");
+
+    shutdown.send(()).unwrap();
+    daemon.await.unwrap().unwrap();
+    assert_eq!(
+        Store::open(&config.data_path, 1_000)
+            .unwrap()
+            .session_detail("ses-root")
+            .unwrap()
+            .title,
+        "Local root title"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn publisher_stays_memory_only_before_liveness_and_projects_after_validation() {
     let temporary = TempDir::new();
     let config = config(&temporary);
+    create_opencode_source(
+        &temporary.path.join("data/opencode.db"),
+        &[("ses-root", "Source root")],
+    );
     let data_path = config.data_path.clone();
     let live = Arc::new(AtomicBool::new(false));
     let socket = config.runtime_dir.join("reconciler.sock");

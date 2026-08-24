@@ -1,5 +1,6 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
+    path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::Sender,
@@ -16,6 +17,7 @@ use crate::{
         ActivationResult, BindingId, BindingState, Color, DeadReason, DomainReducer, Location,
         ObservationResult, ProcessIdentity, PublisherSource,
     },
+    import::read_session_titles,
     ipc::{DetachPayload, DetachReason, GoodbyePayload, PublisherEnvelope, PublisherKind},
     paging::{PageFilters, PageOperation, PageRegistry, PageRows, PagingError},
     rpc::{
@@ -27,6 +29,38 @@ use crate::{
 };
 
 const MAX_PENDING_PUBLISHERS: usize = 1_024;
+
+pub trait SessionTitleResolver: Send {
+    fn resolve(
+        &self,
+        session_ids: &BTreeSet<String>,
+    ) -> Result<BTreeMap<String, String>, TitleResolutionError>;
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TitleResolutionError {
+    Unavailable,
+}
+
+/// Production title source backed by OpenCode's authoritative SQLite database.
+pub struct OpenCodeSessionTitleResolver {
+    path: PathBuf,
+}
+
+impl OpenCodeSessionTitleResolver {
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self { path: path.into() }
+    }
+}
+
+impl SessionTitleResolver for OpenCodeSessionTitleResolver {
+    fn resolve(
+        &self,
+        session_ids: &BTreeSet<String>,
+    ) -> Result<BTreeMap<String, String>, TitleResolutionError> {
+        read_session_titles(&self.path, session_ids).map_err(|_| TitleResolutionError::Unavailable)
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Timestamp {
@@ -177,6 +211,7 @@ pub struct Actor {
     projection_initialized: bool,
     metrics: RuntimeMetrics,
     paging: PageRegistry,
+    title_resolver: Option<Box<dyn SessionTitleResolver>>,
 }
 
 #[derive(Clone)]
@@ -218,6 +253,48 @@ impl Actor {
             projection_initialized: false,
             metrics,
             paging: PageRegistry::default(),
+            title_resolver: None,
+        }
+    }
+
+    pub fn new_with_title_resolver<R>(
+        store: Store,
+        daemon_generation: impl Into<String>,
+        title_resolver: R,
+    ) -> Self
+    where
+        R: SessionTitleResolver + 'static,
+    {
+        Self::new_with_metrics_and_title_resolver(
+            store,
+            daemon_generation,
+            RuntimeMetrics::default(),
+            title_resolver,
+        )
+    }
+
+    pub fn new_with_metrics_and_title_resolver<R>(
+        store: Store,
+        daemon_generation: impl Into<String>,
+        metrics: RuntimeMetrics,
+        title_resolver: R,
+    ) -> Self
+    where
+        R: SessionTitleResolver + 'static,
+    {
+        Self {
+            store,
+            reducer: DomainReducer::default(),
+            daemon_generation: daemon_generation.into(),
+            bindings: Vec::new(),
+            pending: Vec::new(),
+            projectable_publishers: Vec::new(),
+            dirty_roots: Vec::new(),
+            root_slots: BTreeMap::new(),
+            projection_initialized: false,
+            metrics,
+            paging: PageRegistry::default(),
+            title_resolver: Some(Box::new(title_resolver)),
         }
     }
 
@@ -254,7 +331,22 @@ impl Actor {
             projection_initialized: false,
             metrics,
             paging: PageRegistry::default(),
+            title_resolver: None,
         })
+    }
+
+    pub fn restore_with_metrics_and_title_resolver<R>(
+        store: Store,
+        daemon_generation: impl Into<String>,
+        metrics: RuntimeMetrics,
+        title_resolver: R,
+    ) -> Result<Self, ActorError>
+    where
+        R: SessionTitleResolver + 'static,
+    {
+        let mut actor = Self::restore_with_metrics(store, daemon_generation, metrics)?;
+        actor.title_resolver = Some(Box::new(title_resolver));
+        Ok(actor)
     }
 
     pub fn handle(&mut self, command: Command, now: Timestamp) -> Result<(), ActorError> {
@@ -433,7 +525,10 @@ impl Actor {
         now: Timestamp,
     ) -> Result<Value, StoreError> {
         match operation {
-            RpcOperation::List { project } => to_json(self.store.list(project.as_deref())?),
+            RpcOperation::List { project } => {
+                let rows = self.store.list(project.as_deref())?;
+                to_json(self.resolve_session_row_titles(rows)?)
+            }
             RpcOperation::ListPage {
                 project,
                 cursor,
@@ -448,8 +543,12 @@ impl Actor {
                 limit,
                 now,
                 move |store| store.list(project.as_deref()).map(PageRows::SessionRows),
+                true,
             ),
-            RpcOperation::MatchPrefix { prefix } => to_json(self.store.match_prefix(&prefix)?),
+            RpcOperation::MatchPrefix { prefix } => {
+                let rows = self.store.match_prefix(&prefix)?;
+                to_json(self.resolve_session_row_titles(rows)?)
+            }
             RpcOperation::MatchPrefixPage {
                 prefix,
                 cursor,
@@ -464,17 +563,22 @@ impl Actor {
                 limit,
                 now,
                 move |store| store.match_prefix(&prefix).map(PageRows::SessionRows),
+                true,
             ),
             RpcOperation::SessionDetail { session_id } => {
-                to_json(self.store.session_detail(&session_id)?)
+                let row = self.store.session_detail(&session_id)?;
+                to_json(self.resolve_one_session_row_title(row)?)
             }
             RpcOperation::SetStatus { session_id, status } => {
-                to_json(self.store.set_status(&session_id, &status, now.unix_ms)?)
+                let row = self.store.set_status(&session_id, &status, now.unix_ms)?;
+                to_json(self.resolve_one_session_row_title(row)?)
             }
-            RpcOperation::ListPriority { project, cwd } => to_json(
-                self.store
-                    .list_priority(project.as_deref(), cwd.as_deref())?,
-            ),
+            RpcOperation::ListPriority { project, cwd } => {
+                let rows = self
+                    .store
+                    .list_priority(project.as_deref(), cwd.as_deref())?;
+                to_json(self.resolve_session_row_titles(rows)?)
+            }
             RpcOperation::ListPriorityPage {
                 project,
                 cwd,
@@ -495,22 +599,29 @@ impl Actor {
                         .list_priority(project.as_deref(), cwd.as_deref())
                         .map(PageRows::SessionRows)
                 },
+                true,
             ),
             RpcOperation::SetPriority {
                 session_id,
                 priority,
-            } => to_json(
-                self.store
-                    .set_priority(&session_id, priority, now.unix_ms)?,
-            ),
+            } => {
+                let row = self
+                    .store
+                    .set_priority(&session_id, priority, now.unix_ms)?;
+                to_json(self.resolve_one_session_row_title(row)?)
+            }
             RpcOperation::SwapPriority { first, second } => {
-                to_json(self.store.swap_priority(&first, &second, now.unix_ms)?)
+                let rows = self.store.swap_priority(&first, &second, now.unix_ms)?;
+                to_json(self.resolve_session_row_titles(rows)?)
             }
             RpcOperation::PrepareLaunch { session_id, cwd } => {
                 to_json(self.store.prepare_launch(&session_id, &cwd, now.unix_ms)?)
             }
             RpcOperation::ContinueForCwd { cwd } => to_json(self.store.continue_for_cwd(&cwd)?),
-            RpcOperation::RestoreCandidates {} => to_json(self.store.restore_candidates()?),
+            RpcOperation::RestoreCandidates {} => {
+                let candidates = self.store.restore_candidates()?;
+                to_json(self.resolve_restore_candidate_titles(candidates)?)
+            }
             RpcOperation::RestoreCandidatesPage { cursor, limit } => self.page(
                 request_id,
                 PageOperation::RestoreCandidates,
@@ -519,6 +630,7 @@ impl Actor {
                 limit,
                 now,
                 |store| store.restore_candidates().map(PageRows::RestoreCandidates),
+                true,
             ),
             RpcOperation::JumpCandidate { focused_mark } => {
                 to_json(self.store.jump_candidate(focused_mark.as_deref())?)
@@ -536,6 +648,7 @@ impl Actor {
                         .active_kitty_targets()
                         .map(PageRows::ActiveKittyTargets)
                 },
+                false,
             ),
             RpcOperation::RepairRootBackfillTimestampsV1 { confirmation } => {
                 // Same-UID RPC callers can already read/write this database; this exact
@@ -566,6 +679,70 @@ impl Actor {
         }
     }
 
+    fn resolve_session_row_titles(
+        &self,
+        rows: Vec<crate::rpc::SessionRow>,
+    ) -> Result<Vec<crate::rpc::SessionRow>, StoreError> {
+        let Some(resolver) = &self.title_resolver else {
+            return Ok(rows);
+        };
+        let session_ids = rows
+            .iter()
+            .map(|row| row.session_id.clone())
+            .collect::<BTreeSet<_>>();
+        let titles = resolver
+            .resolve(&session_ids)
+            .map_err(|_| StoreError::TitleSourceUnavailable)?;
+        Ok(rows
+            .into_iter()
+            .map(|row| row.with_resolved_title(&titles))
+            .collect())
+    }
+
+    fn resolve_one_session_row_title(
+        &self,
+        row: crate::rpc::SessionRow,
+    ) -> Result<crate::rpc::SessionRow, StoreError> {
+        let row = self
+            .resolve_session_row_titles(vec![row])?
+            .into_iter()
+            .next()
+            .expect("single session row remains present");
+        Ok(row)
+    }
+
+    fn resolve_restore_candidate_titles(
+        &self,
+        candidates: Vec<crate::rpc::RestoreCandidate>,
+    ) -> Result<Vec<crate::rpc::RestoreCandidate>, StoreError> {
+        let Some(resolver) = &self.title_resolver else {
+            return Ok(candidates);
+        };
+        let session_ids = candidates
+            .iter()
+            .map(|candidate| candidate.session_id.clone())
+            .collect::<BTreeSet<_>>();
+        let titles = resolver
+            .resolve(&session_ids)
+            .map_err(|_| StoreError::TitleSourceUnavailable)?;
+        Ok(candidates
+            .into_iter()
+            .map(|candidate| candidate.with_resolved_title(&titles))
+            .collect())
+    }
+
+    fn resolve_page_titles(&self, rows: PageRows) -> Result<PageRows, StoreError> {
+        Ok(match rows {
+            PageRows::SessionRows(rows) => {
+                PageRows::SessionRows(self.resolve_session_row_titles(rows)?)
+            }
+            PageRows::RestoreCandidates(candidates) => {
+                PageRows::RestoreCandidates(self.resolve_restore_candidate_titles(candidates)?)
+            }
+            PageRows::ActiveKittyTargets(targets) => PageRows::ActiveKittyTargets(targets),
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn page<F>(
         &mut self,
@@ -576,6 +753,7 @@ impl Actor {
         limit: Option<u16>,
         now: Timestamp,
         rows: F,
+        resolve_titles: bool,
     ) -> Result<Value, StoreError>
     where
         F: FnOnce(&Store) -> Result<PageRows, StoreError>,
@@ -597,14 +775,15 @@ impl Actor {
                 (snapshot, offset)
             }
             None => {
+                let rows = rows(&self.store)?;
+                let rows = if resolve_titles {
+                    self.resolve_page_titles(rows)?
+                } else {
+                    rows
+                };
                 let cursor = self
                     .paging
-                    .insert(
-                        operation,
-                        filters.clone(),
-                        rows(&self.store)?,
-                        now.monotonic_seconds,
-                    )
+                    .insert(operation, filters.clone(), rows, now.monotonic_seconds)
                     .map_err(StoreError::Paging)?;
                 let snapshot = self
                     .paging
@@ -993,6 +1172,11 @@ fn rpc_error_reply(request_id: String, error: StoreError) -> ReplyEnvelope {
             ReplyEnvelope::rejected(request_id, "INVALID_ARGUMENT", "invalid request argument")
         }
         StoreError::Paging(error) => paging_error_reply(request_id, error),
+        StoreError::TitleSourceUnavailable => ReplyEnvelope::rejected(
+            request_id,
+            "TITLE_SOURCE_UNAVAILABLE",
+            "OpenCode title source is unavailable",
+        ),
         StoreError::Sql(_) => ReplyEnvelope::rejected(
             request_id,
             "CONFLICT",

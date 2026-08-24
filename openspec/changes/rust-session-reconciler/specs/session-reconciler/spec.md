@@ -48,17 +48,98 @@ edge is hidden, including titled children and children whose parent is absent.
 
 ### Requirement: Durable Intent and Historical Metadata
 
-The reconciler MUST solely write its database and projection, separate durable intent from observations, and retain intent after liveness loss. Import MUST preserve exact durable fields: priority, archive/stash/reopen state, profile, cwd, and restore workspace/monitor preferences. It MAY also import historical `title` and `project` solely for CLI listing/filtering; accepted raw `session.created` or `session.updated` metadata MAY refresh them. `title` and `project` MUST NOT establish liveness, semantics, or restore eligibility. It MUST NOT import legacy tracker `terminal_open`, timestamps, semantic state, live facts, or window/PID data.
+The reconciler MUST solely write its database and projection, separate durable intent from observations, and retain intent after liveness loss. Import MUST preserve exact durable fields: priority, archive/stash/reopen state, profile, cwd, and restore workspace/monitor preferences. It MAY also retain local `project` metadata. The `intent_session.title` schema column, its import population, and its refresh from accepted raw `session.created` or `session.updated` events remain unchanged solely for rollback compatibility. Local `title` is non-authoritative and MUST NOT supply a title in a normal title-bearing query result. `title` and `project` MUST NOT establish liveness, semantics, or restore eligibility. It MUST NOT import legacy tracker `terminal_open`, timestamps, semantic state, live facts, or window/PID data.
 
 #### Scenario: Import a legacy record
 - GIVEN a legacy record includes intent, title/project, and live observations
 - WHEN the reconciler imports it
-- THEN it retains only allowed intent and listing metadata and creates no live, semantic, or restore-eligible binding
+- THEN it retains allowed intent and local project metadata, retains its local
+  title solely for rollback, and creates no live, semantic, or restore-eligible
+  binding
 
 #### Scenario: Refresh listing metadata
 - GIVEN an accepted raw session-created or session-updated event reports a new title and project
 - WHEN the daemon reduces that event
-- THEN listing/filtering metadata updates without changing liveness, semantics, or restore eligibility
+- THEN it retains the local title only for rollback compatibility, without
+  reading or using it as fallback in a normal title-bearing query result
+
+### Requirement: Persisted OpenCode Title Authority
+
+Every displayed session title returned by a title-bearing query operation MUST
+be resolved from the read-only persisted OpenCode `opencode.db` session source
+when that query result is built. The retained local `intent_session.title`
+column is non-authoritative and MUST be excluded from normal title-bearing
+query results; they MUST NOT read it or use it as fallback. This requirement
+MUST NOT be implemented by periodic title reconciliation. It applies only at
+query or initial paged-snapshot creation time and applies to `list`, `list_page`,
+`match_prefix`, `match_prefix_page`, `session_detail`, `list_priority`,
+`list_priority_page`, `set_status`, `set_priority`, `swap_priority`,
+`restore_candidates`, and `restore_candidates_page` responses, including every
+`SessionRow` and `RestoreCandidate` nested in them.
+
+For one title-bearing operation, the reconciler MUST collect the operation's
+session IDs, deduplicate them, and resolve all unique IDs in one bounded
+read-only source query/transaction. It MUST map that one result back to every
+requested row; it MUST NOT issue one source query per row or otherwise perform
+N+1 source reads. A source row absent from that batch is an empty title.
+
+When the source is readable and compatible but contains no row for a requested
+session ID, the reconciler MUST project that session's title as the empty string.
+It MUST NOT fall back to `intent_session.title`; existing consumer rendering
+continues to display the empty title as `(untitled)`.
+
+If `opencode.db` is absent, busy or timed out, unreadable or corrupt, or
+schema-incompatible, the entire title-bearing operation MUST fail explicitly.
+It MUST NOT use `intent_session.title` as a fallback or return a partial
+response. It MUST return the stable RPC error code `TITLE_SOURCE_UNAVAILABLE`
+with the exact message `OpenCode title source is unavailable`. The error MUST be
+bounded and non-sensitive, exposing no database path, title, session data, or
+raw SQLite error.
+
+Before constructing a paged cursor snapshot for `list_page`,
+`match_prefix_page`, `list_priority_page`, or `restore_candidates_page`, the
+reconciler MUST resolve the snapshot's unique session IDs in one batch. This
+initial snapshot creation is the only paged request that reads the title source;
+cursor continuations MUST read only the stored snapshot and MUST succeed with
+its resolved titles if the source later becomes unavailable. The resolved title
+values are immutable for every page served by that cursor, even if
+`opencode.db` changes. A new operation and its new cursor snapshot MUST resolve
+the current source titles.
+
+#### Scenario: Prefer the source title over retained local metadata
+- GIVEN `intent_session.title` differs from the persisted OpenCode title for a
+  session
+- WHEN the reconciler builds a normal title-bearing query result
+- THEN it displays the title resolved from the persisted OpenCode source, not
+  the retained local column
+
+#### Scenario: Project an empty title for an absent source row
+- GIVEN a readable, compatible persisted OpenCode source has no row for a
+  requested session ID
+- WHEN the reconciler builds a normal title-bearing query result
+- THEN it projects an empty title, does not use `intent_session.title`, and the
+  consumer renders `(untitled)`
+
+#### Scenario: Fail a title-bearing operation when the source is unavailable
+- GIVEN `opencode.db` is absent, busy, timed out, unreadable, corrupt, or
+  schema-incompatible
+- WHEN the reconciler builds a title-bearing query result
+- THEN the entire operation fails with RPC code `TITLE_SOURCE_UNAVAILABLE` and
+  message `OpenCode title source is unavailable`, without a local-title fallback
+  or partial response
+
+#### Scenario: Keep titles stable within a paged cursor
+- GIVEN a paged title-bearing operation has resolved source titles into its
+  cursor snapshot
+- WHEN `opencode.db` changes a title before a later cursor page is requested
+- THEN every page of that cursor retains the resolved title, while a new
+  operation resolves the current source title
+
+#### Scenario: Continue a snapshot during a later source outage
+- GIVEN a paged operation has created a cursor snapshot with its titles
+- WHEN `opencode.db` becomes unavailable before a continuation request
+- THEN the continuation reads no title source, returns its stored titles, and
+  does not return `TITLE_SOURCE_UNAVAILABLE`
 
 ### Requirement: Atomic Unique Live Bindings
 

@@ -17,7 +17,7 @@ use tokio::{
 };
 
 use crate::{
-    actor::{Actor, ActorError, Command, RuntimeMetrics, Timestamp},
+    actor::{Actor, ActorError, Command, OpenCodeSessionTitleResolver, RuntimeMetrics, Timestamp},
     collectors::{
         proc::{AdapterError, LinuxProc},
         CollectorOutcome, CommandOutput, CommandRunner, LivenessCollector,
@@ -543,20 +543,30 @@ where
                 .map(|parent| parent.join("opencode.db"))
         });
     let store = if Store::requires_parent_repair(&config.data_path).map_err(ServiceError::Store)? {
-        let opencode_path = opencode_path.ok_or_else(|| {
+        let opencode_path = opencode_path.as_ref().ok_or_else(|| {
             ServiceError::Import(crate::import::ImportError::OpenCode(
                 crate::import::OpenCodeSourceError::MissingDataHome,
             ))
         })?;
-        let parent_snapshot = read_parent_snapshot(&opencode_path)
+        let parent_snapshot = read_parent_snapshot(opencode_path)
             .map_err(|error| ServiceError::Import(crate::import::ImportError::OpenCode(error)))?;
         Store::open_with_parent_snapshot(&config.data_path, clock.now().unix_ms, &parent_snapshot)
             .map_err(ServiceError::Store)?
     } else {
         Store::open(&config.data_path, clock.now().unix_ms).map_err(ServiceError::Store)?
     };
-    let actor = Actor::restore_with_metrics(store, fresh_generation(), metrics.clone())
-        .map_err(ServiceError::Actor)?;
+    let opencode_path = opencode_path.ok_or_else(|| {
+        ServiceError::Import(crate::import::ImportError::OpenCode(
+            crate::import::OpenCodeSourceError::MissingDataHome,
+        ))
+    })?;
+    let actor = Actor::restore_with_metrics_and_title_resolver(
+        store,
+        fresh_generation(),
+        metrics.clone(),
+        OpenCodeSessionTitleResolver::new(opencode_path),
+    )
+    .map_err(ServiceError::Actor)?;
     let (sender, receiver) = command_channel();
     let ipc = IpcServer::bind(IpcConfig::for_runtime(&config.runtime_dir))
         .map_err(ServiceError::Listener)?;

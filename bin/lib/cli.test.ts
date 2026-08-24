@@ -282,6 +282,21 @@ describe("sessions-track daemon list", () => {
     expect(stderr).toEqual(["sessions-track: reconciler daemon unavailable\n"])
   })
 
+  test("only normalizes the title-source RPC response error", async () => {
+    const error = new RpcResponseError("UNRELATED_FAILURE", "unexpected reconciler failure")
+    try {
+      await runCli(["--list"], {
+        rpc: { request: async () => { throw error } },
+        cwd: () => "/current",
+        stdout: () => {},
+        stderr: () => {},
+      })
+      throw new Error("runCli unexpectedly resolved")
+    } catch (caught) {
+      expect(caught).toBe(error)
+    }
+  })
+
   test("keeps the legacy fallback bounded and reports oversized rows or responses as actionable failures", async () => {
     const calls: string[] = []
     const rpc: ReconcilerRpcClient = {

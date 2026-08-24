@@ -106,6 +106,17 @@ fn create_parent_source(path: &Path) -> Connection {
     db
 }
 
+fn create_title_source(path: &Path) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let database = create_parent_source(path);
+    database
+        .execute(
+            "INSERT INTO session VALUES ('ses-root',NULL,'/project','Source title',0,5,6)",
+            [],
+        )
+        .unwrap();
+}
+
 fn create_locked_parent_source(path: &Path) -> Connection {
     let db = Connection::open(path).unwrap();
     db.execute_batch(
@@ -471,6 +482,7 @@ async fn v3_startup_fails_closed_without_source_then_retries_the_whole_migration
     );
     drop(db);
     fs::remove_file(&source_path).unwrap();
+    create_title_source(&source_path);
 
     let (shutdown, daemon) = start_managed_daemon_with_liveness(config.clone(), AbsentLiveness);
     let socket_path = config.runtime_dir.join("reconciler.sock");
@@ -872,6 +884,7 @@ async fn wait_for_rejected_count(socket_path: &Path, expected: u64) -> ReplyEnve
 }
 
 fn managed_config(runtime: &TempDir) -> Config {
+    create_title_source(&runtime.path().join("data/opencode.db"));
     Config {
         runtime_dir: runtime.path().join("runtime"),
         snapshot_path: runtime.path().join("runtime/polybar-snapshot.json"),

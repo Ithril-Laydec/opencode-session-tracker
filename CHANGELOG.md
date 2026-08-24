@@ -23,6 +23,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   publisher and `sessions-track`/`st` are daemon RPC consumers. The Rust daemon
   exclusively owns session state, SQLite writes, historical backfill, and snapshot
   projection.
+- **Source-authoritative titles**: Title-bearing queries now resolve titles from
+  OpenCode at query time, fixing historical `(untitled)` rows when their source
+  row exists. Missing or deleted source rows remain `(untitled)`; unavailable,
+  busy, corrupt, or incompatible sources fail explicitly. Paged snapshots retain
+  their initial resolved titles, while the local title column remains rollback-only.
 - **Historical safety**: Read-only legacy/OpenCode backfill preserves durable intent
   and historical metadata without promoting imported rows to live state.
 - **Installation remains explicit**: This package does not automatically install,

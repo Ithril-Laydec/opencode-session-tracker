@@ -34,6 +34,19 @@ async function close(server: Server): Promise<void> {
   })
 }
 
+function pagingCapability(): Record<string, unknown> {
+  return {
+    capabilities: {
+      paging_v1: {
+        operations: ["list_page", "match_prefix_page", "list_priority_page", "restore_candidates_page", "active_kitty_targets_page"],
+        default_limit: 100,
+        max_limit: 250,
+        max_reply_bytes: 65_536,
+      },
+    },
+  }
+}
+
 async function runCommand(
   cmd: string[],
   cwd: string,
@@ -163,6 +176,84 @@ describe("sessions-track executable", () => {
     expect(exitCode).toBe(1)
     expect(stdout).toBe("")
     expect(stderr).toBe("sessions-track: reconciler daemon unavailable\n")
+  })
+
+  test("normalizes a title-source failure from a paginated listing without stdout", async () => {
+    const runtimeDirectory = await temporaryDirectory()
+    const socketPath = join(runtimeDirectory, "reconciler.sock")
+    const server = createServer((socket) => {
+      socket.setEncoding("utf8")
+      socket.once("data", (line: string) => {
+        const request = JSON.parse(line) as { request_id: string; op: string }
+        const reply = request.op === "status"
+          ? { v: 1, kind: "reply", request_id: request.request_id, ok: true, data: pagingCapability() }
+          : {
+              v: 1,
+              kind: "reply",
+              request_id: request.request_id,
+              ok: false,
+              data: {},
+              error: { code: "TITLE_SOURCE_UNAVAILABLE", message: "source database cannot be read" },
+            }
+        socket.end(`${JSON.stringify(reply)}\n`)
+      })
+    })
+    await listen(server, socketPath)
+
+    try {
+      const result = await runCommand(
+        [process.execPath, "bin/sessions-track", "--list"],
+        projectRoot,
+        { ...process.env, SESSION_RECONCILER_RUNTIME_DIR: runtimeDirectory },
+      )
+
+      expect(result.exitCode).toBe(1)
+      expect(result.stdout).toBe("")
+      expect(result.stderr).toBe("OpenCode title source is unavailable\n")
+    } finally {
+      await close(server)
+    }
+  })
+
+  test("st preserves the normalized title-source failure for a mutating command", async () => {
+    const runtimeDirectory = await temporaryDirectory()
+    const socketPath = join(runtimeDirectory, "reconciler.sock")
+    const server = createServer((socket) => {
+      socket.setEncoding("utf8")
+      socket.once("data", (line: string) => {
+        const request = JSON.parse(line) as { request_id: string; op: string }
+        const reply = request.op === "status"
+          ? { v: 1, kind: "reply", request_id: request.request_id, ok: true, data: { capabilities: {} } }
+          : {
+              v: 1,
+              kind: "reply",
+              request_id: request.request_id,
+              ok: false,
+              data: {},
+              error: { code: "TITLE_SOURCE_UNAVAILABLE", message: "source database cannot be read" },
+            }
+        socket.end(`${JSON.stringify(reply)}\n`)
+      })
+    })
+    await listen(server, socketPath)
+
+    try {
+      const result = await runCommand(
+        ["script", "-qec", "bash bin/st close ses_target", "/dev/null"],
+        projectRoot,
+        {
+          ...process.env,
+          PATH: `${join(projectRoot, "bin")}:${process.env.PATH ?? ""}`,
+          SESSION_RECONCILER_RUNTIME_DIR: runtimeDirectory,
+        },
+      )
+
+      expect(result.exitCode).toBe(1)
+      expect(result.stderr).toBe("")
+      expect(result.stdout.replace(/\r/g, "")).toBe("OpenCode title source is unavailable\n")
+    } finally {
+      await close(server)
+    }
   })
 
   test("package contract includes runtime modules and resolves packed entrypoints from an isolated tree", async () => {

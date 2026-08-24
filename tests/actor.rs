@@ -1,17 +1,21 @@
 use std::{
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::PathBuf,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
 };
 
 use rusqlite::Connection;
 use serde_json::json;
 use session_reconciler::{
-    actor::{Actor, Command, Timestamp},
+    actor::{Actor, Command, SessionTitleResolver, Timestamp},
     collectors::CollectorOutcome,
     domain::{BindingId, Color, Location, ProcessIdentity, DETACH_GRACE_MS},
     ipc::{ProcessDto, PublisherEnvelope, PublisherIdentity, PublisherKind},
-    rpc::EffectiveState,
+    rpc::{EffectiveState, IntentStatus, PriorityExpectation, ReplyEnvelope, RpcOperation},
     snapshot::Slot,
     store::Store,
 };
@@ -3111,4 +3115,812 @@ fn projection_revision_changes_only_for_material_slots_and_survives_timestamp_on
     assert_eq!(removed.revision, 2);
     assert!(removed.slots.is_empty());
     assert_eq!(actor.persisted_revision().unwrap(), 2);
+}
+
+struct RecordingTitleResolver {
+    expected_ids: BTreeSet<String>,
+    titles: BTreeMap<String, String>,
+    calls: Arc<AtomicUsize>,
+}
+
+impl SessionTitleResolver for RecordingTitleResolver {
+    fn resolve(
+        &self,
+        session_ids: &BTreeSet<String>,
+    ) -> Result<BTreeMap<String, String>, session_reconciler::actor::TitleResolutionError> {
+        assert_eq!(session_ids, &self.expected_ids);
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        Ok(self.titles.clone())
+    }
+}
+
+struct DetailTitleResolver {
+    calls: Arc<AtomicUsize>,
+}
+
+impl SessionTitleResolver for DetailTitleResolver {
+    fn resolve(
+        &self,
+        session_ids: &BTreeSet<String>,
+    ) -> Result<BTreeMap<String, String>, session_reconciler::actor::TitleResolutionError> {
+        assert_eq!(session_ids.len(), 1);
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        if session_ids.contains("ses-root") {
+            Ok(BTreeMap::from([(
+                "ses-root".to_owned(),
+                "Authoritative source title".to_owned(),
+            )]))
+        } else {
+            Ok(BTreeMap::new())
+        }
+    }
+}
+
+struct FailingTitleResolver;
+
+impl SessionTitleResolver for FailingTitleResolver {
+    fn resolve(
+        &self,
+        _: &BTreeSet<String>,
+    ) -> Result<BTreeMap<String, String>, session_reconciler::actor::TitleResolutionError> {
+        Err(session_reconciler::actor::TitleResolutionError::Unavailable)
+    }
+}
+
+fn title_source_unavailable_reply(actor: &mut Actor, operation: RpcOperation) -> ReplyEnvelope {
+    let (reply_sender, reply_receiver) = std::sync::mpsc::channel();
+    actor
+        .handle(
+            Command::Rpc {
+                request_id: REQUEST_ID.into(),
+                operation,
+                reply: reply_sender,
+            },
+            time(1),
+        )
+        .unwrap();
+    reply_receiver.recv().unwrap()
+}
+
+fn assert_title_source_unavailable(reply: ReplyEnvelope) {
+    assert!(!reply.ok);
+    assert_eq!(reply.data, json!({}));
+    assert_eq!(
+        reply.error,
+        Some(session_reconciler::rpc::ReplyError {
+            code: "TITLE_SOURCE_UNAVAILABLE".into(),
+            message: "OpenCode title source is unavailable".into(),
+        })
+    );
+}
+
+#[test]
+fn title_source_failure_rejects_nonpaged_and_mutation_title_responses() {
+    let mut store = Store::in_memory(0).unwrap();
+    store.ensure_session("ses-root", 0).unwrap();
+    store
+        .refresh_display_metadata(
+            "ses-root",
+            session_reconciler::store::DisplayMetadata {
+                title: Some("Local cached title"),
+                ..Default::default()
+            },
+            0,
+        )
+        .unwrap();
+    let mut actor = Actor::new_with_title_resolver(store, "generation-a", FailingTitleResolver);
+
+    assert_title_source_unavailable(title_source_unavailable_reply(
+        &mut actor,
+        RpcOperation::List { project: None },
+    ));
+    assert_title_source_unavailable(title_source_unavailable_reply(
+        &mut actor,
+        RpcOperation::SetStatus {
+            session_id: "ses-root".into(),
+            status: IntentStatus::Reopen,
+        },
+    ));
+}
+
+#[test]
+fn title_source_failure_rejects_restore_candidates_without_local_fallback() {
+    let mut actor = Actor::new_with_title_resolver(
+        Store::in_memory(0).unwrap(),
+        "generation-a",
+        FailingTitleResolver,
+    );
+    let fixture = PublisherFixture::default();
+    actor
+        .handle(
+            Command::Publisher(fixture.event(
+                1,
+                "session.created",
+                "ses-root",
+                session_payload("ses-root", None),
+            )),
+            time(0),
+        )
+        .unwrap();
+    actor
+        .handle(
+            Command::Liveness {
+                binding: fixture.binding(),
+                outcome: CollectorOutcome::Live(Location::new(3, "DP-1")),
+            },
+            time(1),
+        )
+        .unwrap();
+    actor
+        .handle(
+            Command::Liveness {
+                binding: fixture.binding(),
+                outcome: CollectorOutcome::Absent,
+            },
+            time(2),
+        )
+        .unwrap();
+
+    assert_title_source_unavailable(title_source_unavailable_reply(
+        &mut actor,
+        RpcOperation::RestoreCandidates {},
+    ));
+}
+
+#[test]
+fn list_rpc_returns_the_source_title_without_mutating_the_durable_local_title() {
+    let path = database_path("rpc-source-title");
+    let mut store = Store::open(&path, 0).unwrap();
+    store.ensure_session("ses-root", 0).unwrap();
+    store
+        .refresh_display_metadata(
+            "ses-root",
+            session_reconciler::store::DisplayMetadata {
+                title: Some("Local cached title"),
+                ..Default::default()
+            },
+            0,
+        )
+        .unwrap();
+    store.ensure_session("ses-missing", 0).unwrap();
+    store
+        .refresh_display_metadata(
+            "ses-missing",
+            session_reconciler::store::DisplayMetadata {
+                title: Some("Another local cached title"),
+                ..Default::default()
+            },
+            0,
+        )
+        .unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut actor = Actor::new_with_title_resolver(
+        store,
+        "generation-a",
+        RecordingTitleResolver {
+            expected_ids: BTreeSet::from(["ses-root".to_owned(), "ses-missing".to_owned()]),
+            titles: BTreeMap::from([(
+                "ses-root".to_owned(),
+                "Authoritative source title".to_owned(),
+            )]),
+            calls: Arc::clone(&calls),
+        },
+    );
+    let (reply_sender, reply_receiver) = std::sync::mpsc::channel();
+
+    actor
+        .handle(
+            Command::Rpc {
+                request_id: REQUEST_ID.into(),
+                operation: RpcOperation::List { project: None },
+                reply: reply_sender,
+            },
+            time(1),
+        )
+        .unwrap();
+
+    let reply = reply_receiver.recv().unwrap();
+    let rows = reply.data.as_array().unwrap();
+    assert_eq!(
+        rows.iter()
+            .find(|row| row["session_id"] == "ses-root")
+            .unwrap()["title"],
+        "Authoritative source title"
+    );
+    assert_eq!(
+        rows.iter()
+            .find(|row| row["session_id"] == "ses-missing")
+            .unwrap()["title"],
+        ""
+    );
+    assert_eq!(
+        Store::open(&path, 1_000)
+            .unwrap()
+            .list(None)
+            .unwrap()
+            .into_iter()
+            .find(|row| row.session_id == "ses-root")
+            .unwrap()
+            .title,
+        "Local cached title"
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    drop(actor);
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn match_prefix_rpc_resolves_titles_in_one_batch_without_mutating_local_titles() {
+    let path = database_path("match-prefix-source-title");
+    let mut store = Store::open(&path, 0).unwrap();
+    for (session_id, title) in [
+        ("ses-root", "Local cached title"),
+        ("ses-missing", "Another local cached title"),
+    ] {
+        store.ensure_session(session_id, 0).unwrap();
+        store
+            .refresh_display_metadata(
+                session_id,
+                session_reconciler::store::DisplayMetadata {
+                    title: Some(title),
+                    ..Default::default()
+                },
+                0,
+            )
+            .unwrap();
+    }
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut actor = Actor::new_with_title_resolver(
+        store,
+        "generation-a",
+        RecordingTitleResolver {
+            expected_ids: BTreeSet::from(["ses-root".to_owned(), "ses-missing".to_owned()]),
+            titles: BTreeMap::from([(
+                "ses-root".to_owned(),
+                "Authoritative source title".to_owned(),
+            )]),
+            calls: Arc::clone(&calls),
+        },
+    );
+    let (reply_sender, reply_receiver) = std::sync::mpsc::channel();
+
+    actor
+        .handle(
+            Command::Rpc {
+                request_id: REQUEST_ID.into(),
+                operation: RpcOperation::MatchPrefix {
+                    prefix: "ses-".into(),
+                },
+                reply: reply_sender,
+            },
+            time(1),
+        )
+        .unwrap();
+
+    let reply = reply_receiver.recv().unwrap();
+    let rows = reply.data.as_array().unwrap();
+    assert_eq!(
+        rows.iter()
+            .find(|row| row["session_id"] == "ses-root")
+            .unwrap()["title"],
+        "Authoritative source title"
+    );
+    assert_eq!(
+        rows.iter()
+            .find(|row| row["session_id"] == "ses-missing")
+            .unwrap()["title"],
+        ""
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        Store::open(&path, 1_000)
+            .unwrap()
+            .session_detail("ses-root")
+            .unwrap()
+            .title,
+        "Local cached title"
+    );
+    drop(actor);
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn list_priority_rpc_resolves_titles_in_one_batch_without_mutating_local_titles() {
+    let path = database_path("list-priority-source-title");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut actor = Actor::new_with_title_resolver(
+        Store::open(&path, 0).unwrap(),
+        "generation-a",
+        RecordingTitleResolver {
+            expected_ids: BTreeSet::from(["ses-root".to_owned(), "ses-missing".to_owned()]),
+            titles: BTreeMap::from([(
+                "ses-root".to_owned(),
+                "Authoritative source title".to_owned(),
+            )]),
+            calls: Arc::clone(&calls),
+        },
+    );
+    let missing = PublisherFixture::default()
+        .with_source("missing-publisher", "missing-generation")
+        .with_session("ses-missing")
+        .with_processes(11, 101, 21, 201);
+    for (fixture, session_id, location) in [
+        (
+            PublisherFixture::default(),
+            "ses-root",
+            Location::new(3, "DP-1"),
+        ),
+        (missing.clone(), "ses-missing", Location::new(4, "DP-1")),
+    ] {
+        actor
+            .handle(
+                Command::Publisher(fixture.event(
+                    1,
+                    "session.created",
+                    session_id,
+                    session_payload(session_id, None),
+                )),
+                time(0),
+            )
+            .unwrap();
+        actor
+            .handle(
+                Command::Liveness {
+                    binding: fixture.binding(),
+                    outcome: CollectorOutcome::Live(location),
+                },
+                time(1),
+            )
+            .unwrap();
+    }
+    let (reply_sender, reply_receiver) = std::sync::mpsc::channel();
+
+    actor
+        .handle(
+            Command::Rpc {
+                request_id: REQUEST_ID.into(),
+                operation: RpcOperation::ListPriority {
+                    project: None,
+                    cwd: None,
+                },
+                reply: reply_sender,
+            },
+            time(2),
+        )
+        .unwrap();
+
+    let reply = reply_receiver.recv().unwrap();
+    let rows = reply.data.as_array().unwrap();
+    assert_eq!(
+        rows.iter()
+            .find(|row| row["session_id"] == "ses-root")
+            .unwrap()["title"],
+        "Authoritative source title"
+    );
+    assert_eq!(
+        rows.iter()
+            .find(|row| row["session_id"] == "ses-missing")
+            .unwrap()["title"],
+        ""
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        Store::open(&path, 2_000)
+            .unwrap()
+            .list_priority(None, None)
+            .unwrap()
+            .into_iter()
+            .find(|row| row.session_id == "ses-root")
+            .unwrap()
+            .title,
+        "ses-root"
+    );
+    drop(actor);
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn session_detail_rpc_resolves_titles_in_one_batch_without_mutating_local_titles() {
+    let path = database_path("session-detail-source-title");
+    let mut store = Store::open(&path, 0).unwrap();
+    for (session_id, title) in [
+        ("ses-root", "Local cached title"),
+        ("ses-missing", "Another local cached title"),
+    ] {
+        store.ensure_session(session_id, 0).unwrap();
+        store
+            .refresh_display_metadata(
+                session_id,
+                session_reconciler::store::DisplayMetadata {
+                    title: Some(title),
+                    ..Default::default()
+                },
+                0,
+            )
+            .unwrap();
+    }
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut actor = Actor::new_with_title_resolver(
+        store,
+        "generation-a",
+        DetailTitleResolver {
+            calls: Arc::clone(&calls),
+        },
+    );
+
+    for (session_id, expected_title) in [
+        ("ses-root", "Authoritative source title"),
+        ("ses-missing", ""),
+    ] {
+        let (reply_sender, reply_receiver) = std::sync::mpsc::channel();
+        actor
+            .handle(
+                Command::Rpc {
+                    request_id: REQUEST_ID.into(),
+                    operation: RpcOperation::SessionDetail {
+                        session_id: session_id.into(),
+                    },
+                    reply: reply_sender,
+                },
+                time(1),
+            )
+            .unwrap();
+        assert_eq!(reply_receiver.recv().unwrap().data["title"], expected_title);
+    }
+
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        Store::open(&path, 1_000)
+            .unwrap()
+            .session_detail("ses-root")
+            .unwrap()
+            .title,
+        "Local cached title"
+    );
+    drop(actor);
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn restore_candidates_rpc_resolves_titles_in_one_batch_without_mutating_local_titles() {
+    let path = database_path("restore-candidates-source-title");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut actor = Actor::new_with_title_resolver(
+        Store::open(&path, 0).unwrap(),
+        "generation-a",
+        RecordingTitleResolver {
+            expected_ids: BTreeSet::from(["ses-root".to_owned(), "ses-missing".to_owned()]),
+            titles: BTreeMap::from([(
+                "ses-root".to_owned(),
+                "Authoritative source title".to_owned(),
+            )]),
+            calls: Arc::clone(&calls),
+        },
+    );
+    let missing = PublisherFixture::default()
+        .with_source("missing-publisher", "missing-generation")
+        .with_session("ses-missing")
+        .with_processes(11, 101, 21, 201);
+    for (fixture, session_id, location) in [
+        (
+            PublisherFixture::default(),
+            "ses-root",
+            Location::new(3, "DP-1"),
+        ),
+        (missing, "ses-missing", Location::new(4, "DP-1")),
+    ] {
+        actor
+            .handle(
+                Command::Publisher(fixture.event(
+                    1,
+                    "session.created",
+                    session_id,
+                    session_payload(session_id, None),
+                )),
+                time(0),
+            )
+            .unwrap();
+        actor
+            .handle(
+                Command::Liveness {
+                    binding: fixture.binding(),
+                    outcome: CollectorOutcome::Live(location),
+                },
+                time(1),
+            )
+            .unwrap();
+        actor
+            .handle(
+                Command::Liveness {
+                    binding: fixture.binding(),
+                    outcome: CollectorOutcome::Absent,
+                },
+                time(2),
+            )
+            .unwrap();
+    }
+    let (reply_sender, reply_receiver) = std::sync::mpsc::channel();
+
+    actor
+        .handle(
+            Command::Rpc {
+                request_id: REQUEST_ID.into(),
+                operation: RpcOperation::RestoreCandidates {},
+                reply: reply_sender,
+            },
+            time(3),
+        )
+        .unwrap();
+
+    let reply = reply_receiver.recv().unwrap();
+    let rows = reply.data.as_array().unwrap();
+    assert_eq!(
+        rows.iter()
+            .find(|row| row["session_id"] == "ses-root")
+            .unwrap()["title"],
+        "Authoritative source title"
+    );
+    assert_eq!(
+        rows.iter()
+            .find(|row| row["session_id"] == "ses-missing")
+            .unwrap()["title"],
+        ""
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        Store::open(&path, 3_000)
+            .unwrap()
+            .restore_candidates()
+            .unwrap()
+            .into_iter()
+            .find(|row| row.session_id == "ses-root")
+            .unwrap()
+            .title,
+        "ses-root"
+    );
+    drop(actor);
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn set_status_rpc_resolves_titles_in_one_batch_without_mutating_local_titles() {
+    let path = database_path("set-status-source-title");
+    let mut store = Store::open(&path, 0).unwrap();
+    for (session_id, title) in [
+        ("ses-root", "Local cached title"),
+        ("ses-missing", "Another local cached title"),
+    ] {
+        store.ensure_session(session_id, 0).unwrap();
+        store
+            .refresh_display_metadata(
+                session_id,
+                session_reconciler::store::DisplayMetadata {
+                    title: Some(title),
+                    ..Default::default()
+                },
+                0,
+            )
+            .unwrap();
+    }
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut actor = Actor::new_with_title_resolver(
+        store,
+        "generation-a",
+        DetailTitleResolver {
+            calls: Arc::clone(&calls),
+        },
+    );
+
+    for (session_id, expected_title) in [
+        ("ses-root", "Authoritative source title"),
+        ("ses-missing", ""),
+    ] {
+        let (reply_sender, reply_receiver) = std::sync::mpsc::channel();
+        actor
+            .handle(
+                Command::Rpc {
+                    request_id: REQUEST_ID.into(),
+                    operation: RpcOperation::SetStatus {
+                        session_id: session_id.into(),
+                        status: IntentStatus::Reopen,
+                    },
+                    reply: reply_sender,
+                },
+                time(1),
+            )
+            .unwrap();
+        assert_eq!(reply_receiver.recv().unwrap().data["title"], expected_title);
+    }
+
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        Store::open(&path, 1_000)
+            .unwrap()
+            .session_detail("ses-root")
+            .unwrap()
+            .title,
+        "Local cached title"
+    );
+    drop(actor);
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn set_priority_rpc_resolves_titles_in_one_batch_without_mutating_local_titles() {
+    let path = database_path("set-priority-source-title");
+    let mut store = Store::open(&path, 0).unwrap();
+    for (session_id, title) in [
+        ("ses-root", "Local cached title"),
+        ("ses-missing", "Another local cached title"),
+    ] {
+        store.ensure_session(session_id, 0).unwrap();
+        store
+            .refresh_display_metadata(
+                session_id,
+                session_reconciler::store::DisplayMetadata {
+                    title: Some(title),
+                    ..Default::default()
+                },
+                0,
+            )
+            .unwrap();
+    }
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut actor = Actor::new_with_title_resolver(
+        store,
+        "generation-a",
+        DetailTitleResolver {
+            calls: Arc::clone(&calls),
+        },
+    );
+
+    for (session_id, expected_title, priority) in [
+        ("ses-root", "Authoritative source title", 1),
+        ("ses-missing", "", 2),
+    ] {
+        let (reply_sender, reply_receiver) = std::sync::mpsc::channel();
+        actor
+            .handle(
+                Command::Rpc {
+                    request_id: REQUEST_ID.into(),
+                    operation: RpcOperation::SetPriority {
+                        session_id: session_id.into(),
+                        priority,
+                    },
+                    reply: reply_sender,
+                },
+                time(1),
+            )
+            .unwrap();
+        assert_eq!(reply_receiver.recv().unwrap().data["title"], expected_title);
+    }
+
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        Store::open(&path, 1_000)
+            .unwrap()
+            .session_detail("ses-root")
+            .unwrap()
+            .title,
+        "Local cached title"
+    );
+    drop(actor);
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn swap_priority_rpc_resolves_titles_in_one_batch_without_mutating_local_titles() {
+    let path = database_path("swap-priority-source-title");
+    let mut store = Store::open(&path, 0).unwrap();
+    for (session_id, title, priority) in [
+        ("ses-root", "Local cached title", 1),
+        ("ses-missing", "Another local cached title", 2),
+    ] {
+        store.ensure_session(session_id, 0).unwrap();
+        store
+            .refresh_display_metadata(
+                session_id,
+                session_reconciler::store::DisplayMetadata {
+                    title: Some(title),
+                    ..Default::default()
+                },
+                0,
+            )
+            .unwrap();
+        store.set_priority(session_id, priority, 0).unwrap();
+    }
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut actor = Actor::new_with_title_resolver(
+        store,
+        "generation-a",
+        RecordingTitleResolver {
+            expected_ids: BTreeSet::from(["ses-root".to_owned(), "ses-missing".to_owned()]),
+            titles: BTreeMap::from([(
+                "ses-root".to_owned(),
+                "Authoritative source title".to_owned(),
+            )]),
+            calls: Arc::clone(&calls),
+        },
+    );
+    let (reply_sender, reply_receiver) = std::sync::mpsc::channel();
+
+    actor
+        .handle(
+            Command::Rpc {
+                request_id: REQUEST_ID.into(),
+                operation: RpcOperation::SwapPriority {
+                    first: PriorityExpectation {
+                        session_id: "ses-root".into(),
+                        expected_priority: 1,
+                    },
+                    second: PriorityExpectation {
+                        session_id: "ses-missing".into(),
+                        expected_priority: 2,
+                    },
+                },
+                reply: reply_sender,
+            },
+            time(1),
+        )
+        .unwrap();
+
+    let reply = reply_receiver.recv().unwrap();
+    let rows = reply.data.as_array().unwrap();
+    assert_eq!(
+        rows.iter()
+            .find(|row| row["session_id"] == "ses-root")
+            .unwrap()["title"],
+        "Authoritative source title"
+    );
+    assert_eq!(
+        rows.iter()
+            .find(|row| row["session_id"] == "ses-missing")
+            .unwrap()["title"],
+        ""
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        Store::open(&path, 1_000)
+            .unwrap()
+            .session_detail("ses-root")
+            .unwrap()
+            .title,
+        "Local cached title"
+    );
+    drop(actor);
+    fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn default_constructor_list_rpc_preserves_the_local_title() {
+    let mut store = Store::in_memory(0).unwrap();
+    store.ensure_session("ses-root", 0).unwrap();
+    store
+        .refresh_display_metadata(
+            "ses-root",
+            session_reconciler::store::DisplayMetadata {
+                title: Some("Local cached title"),
+                ..Default::default()
+            },
+            0,
+        )
+        .unwrap();
+    let mut actor = Actor::new(store, "generation-a");
+    let (reply_sender, reply_receiver) = std::sync::mpsc::channel();
+
+    actor
+        .handle(
+            Command::Rpc {
+                request_id: REQUEST_ID.into(),
+                operation: RpcOperation::List { project: None },
+                reply: reply_sender,
+            },
+            time(1),
+        )
+        .unwrap();
+
+    assert_eq!(
+        reply_receiver.recv().unwrap().data[0]["title"],
+        "Local cached title"
+    );
 }

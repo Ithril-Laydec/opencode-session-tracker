@@ -207,6 +207,17 @@ Chain strategy: none
 - [x] 5.9 **P5 corrective:** RED parent installer/unit and end-to-end cutover BATS/Rust integration tests; GREEN import while OpenCode is quiesced before daemon/restore service actions, with import failure preventing service actions and an isolated legacy/OpenCode/import/daemon/RPC flow.
 - [x] 5.10 **P5 final gitlink:** After 5.8–5.9 and the full relevant Rust/Bun/BATS checks passed, this final nested evidence is ready for the immediately following separate parent commit containing only the corrected gitlink.
 
+## Query-Time Title Projection Correction
+
+- [x] Resolve every title-bearing result through the mandatory read-only
+  OpenCode source resolver, once per unique-ID batch; retain and populate the
+  local title only for rollback. Missing source rows project empty titles;
+  unavailable, busy, corrupt, or incompatible sources return exact
+  `TITLE_SOURCE_UNAVAILABLE` / `OpenCode title source is unavailable` without a
+  fallback. Initial paged requests resolve before snapshot creation, while
+  cursor continuations use the stored titles. Hermetic resolver and temporary
+  source-database coverage proves the contract without an active database.
+
 ## Corrective Strict-TDD Units (After P5; Before Manual Cutover)
 
 `C1` and `C2` may proceed independently; then `C3a` → `C3b` → (`C4` and `C5` in parallel) → `C6` → `C7` → manual Cutover. Commit C3 as two local review batches (`C3a`, then `C3b`); every other C unit is one green local commit with its tests.

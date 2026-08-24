@@ -1,12 +1,12 @@
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{Read, Write},
     net::Shutdown,
     os::unix::net::UnixStream,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc, Mutex, OnceLock,
     },
     thread,
@@ -15,19 +15,54 @@ use std::{
 
 use rusqlite::{params, Connection};
 use session_reconciler::{
-    actor::{Actor, Command, Timestamp},
+    actor::{Actor, Command, RuntimeMetrics, SessionTitleResolver, Timestamp},
     ipc::{IpcConfig, IpcServer},
     migration::migrate,
     paging::{PageFilters, PageOperation, PageRegistry, PageRows, PagingError, MAX_SNAPSHOT_BYTES},
     rpc::{
-        IntentStatus, ReplyEnvelope, RpcOperation, RpcRequest, SessionRow, DEFAULT_PAGE_LIMIT,
-        MAX_PAGE_LIMIT, MAX_REPLY_BYTES,
+        IntentStatus, PriorityExpectation, ReplyEnvelope, RpcOperation, RpcRequest, SessionRow,
+        DEFAULT_PAGE_LIMIT, MAX_PAGE_LIMIT, MAX_REPLY_BYTES,
     },
     store::Store,
 };
 
 static NEXT_TEMP_DIR: AtomicUsize = AtomicUsize::new(0);
 static SOCKET_TEST_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+struct MutableTitleResolver {
+    titles: Arc<Mutex<BTreeMap<String, String>>>,
+    calls: Arc<AtomicUsize>,
+    unavailable: Arc<AtomicBool>,
+}
+
+impl SessionTitleResolver for MutableTitleResolver {
+    fn resolve(
+        &self,
+        session_ids: &BTreeSet<String>,
+    ) -> Result<BTreeMap<String, String>, session_reconciler::actor::TitleResolutionError> {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        if self.unavailable.load(Ordering::Relaxed) {
+            return Err(session_reconciler::actor::TitleResolutionError::Unavailable);
+        }
+        let titles = self.titles.lock().unwrap();
+        Ok(session_ids
+            .iter()
+            .filter_map(|session_id| {
+                titles
+                    .get(session_id)
+                    .map(|title| (session_id.clone(), title.clone()))
+            })
+            .collect())
+    }
+}
+
+fn assert_title_source_unavailable(reply: ReplyEnvelope) {
+    assert!(!reply.ok);
+    assert_eq!(reply.data, serde_json::json!({}));
+    let error = reply.error.unwrap();
+    assert_eq!(error.code, "TITLE_SOURCE_UNAVAILABLE");
+    assert_eq!(error.message, "OpenCode title source is unavailable");
+}
 
 fn socket_test_lock() -> &'static Mutex<()> {
     SOCKET_TEST_LOCK.get_or_init(|| Mutex::new(()))
@@ -71,6 +106,285 @@ fn row(id: &str, title: &str) -> SessionRow {
         effective_state: None,
         workspace: None,
     }
+}
+
+#[test]
+fn list_page_cursor_stays_frozen_while_a_new_snapshot_observes_a_fresh_source_title() {
+    let mut store = Store::in_memory(0).unwrap();
+    for (session_id, title) in [
+        ("ses-root", "Local root title"),
+        ("ses-missing", "Local missing title"),
+    ] {
+        store.ensure_session(session_id, 0).unwrap();
+        store
+            .refresh_display_metadata(
+                session_id,
+                session_reconciler::store::DisplayMetadata {
+                    title: Some(title),
+                    ..Default::default()
+                },
+                0,
+            )
+            .unwrap();
+    }
+    let titles = Arc::new(Mutex::new(BTreeMap::from([(
+        "ses-root".to_owned(),
+        "Authoritative source title".to_owned(),
+    )])));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let unavailable = Arc::new(AtomicBool::new(false));
+    let mut actor = Actor::new_with_title_resolver(
+        store,
+        "paging-generation",
+        MutableTitleResolver {
+            titles: Arc::clone(&titles),
+            calls: Arc::clone(&calls),
+            unavailable,
+        },
+    );
+    let (first_sender, first_receiver) = std::sync::mpsc::channel();
+    actor
+        .handle(
+            Command::Rpc {
+                request_id: "first".into(),
+                operation: RpcOperation::ListPage {
+                    project: None,
+                    cursor: None,
+                    limit: Some(1),
+                },
+                reply: first_sender,
+            },
+            Timestamp {
+                monotonic_seconds: 0,
+                unix_ms: 0,
+            },
+        )
+        .unwrap();
+    let first = first_receiver.recv().unwrap();
+    assert_eq!(first.data["items"][0]["session_id"], "ses-missing");
+    assert_eq!(first.data["items"][0]["title"], "");
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    let cursor = first.data["next_cursor"].as_str().unwrap().to_owned();
+
+    *titles.lock().unwrap() = BTreeMap::from([
+        ("ses-root".to_owned(), "Changed source title".to_owned()),
+        ("ses-missing".to_owned(), "Now sourced title".to_owned()),
+    ]);
+    let (next_sender, next_receiver) = std::sync::mpsc::channel();
+    actor
+        .handle(
+            Command::Rpc {
+                request_id: "next".into(),
+                operation: RpcOperation::ListPage {
+                    project: None,
+                    cursor: Some(cursor),
+                    limit: Some(1),
+                },
+                reply: next_sender,
+            },
+            Timestamp {
+                monotonic_seconds: 1,
+                unix_ms: 1_000,
+            },
+        )
+        .unwrap();
+    let next = next_receiver.recv().unwrap();
+    assert_eq!(next.data["items"][0]["session_id"], "ses-root");
+    assert_eq!(next.data["items"][0]["title"], "Authoritative source title");
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+    let (fresh_sender, fresh_receiver) = std::sync::mpsc::channel();
+    actor
+        .handle(
+            Command::Rpc {
+                request_id: "fresh".into(),
+                operation: RpcOperation::ListPage {
+                    project: None,
+                    cursor: None,
+                    limit: Some(1),
+                },
+                reply: fresh_sender,
+            },
+            Timestamp {
+                monotonic_seconds: 2,
+                unix_ms: 2_000,
+            },
+        )
+        .unwrap();
+    let fresh = fresh_receiver.recv().unwrap();
+    assert_eq!(fresh.data["items"][0]["session_id"], "ses-missing");
+    assert_eq!(fresh.data["items"][0]["title"], "Now sourced title");
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn match_prefix_page_resolves_before_snapshot_and_cursor_pages_keep_frozen_titles() {
+    let mut store = Store::in_memory(0).unwrap();
+    for (session_id, title) in [
+        ("ses-root", "Local root title"),
+        ("ses-missing", "Local missing title"),
+    ] {
+        store.ensure_session(session_id, 0).unwrap();
+        store
+            .refresh_display_metadata(
+                session_id,
+                session_reconciler::store::DisplayMetadata {
+                    title: Some(title),
+                    ..Default::default()
+                },
+                0,
+            )
+            .unwrap();
+    }
+    let titles = Arc::new(Mutex::new(BTreeMap::from([(
+        "ses-root".to_owned(),
+        "Authoritative source title".to_owned(),
+    )])));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let unavailable = Arc::new(AtomicBool::new(false));
+    let mut actor = Actor::new_with_title_resolver(
+        store,
+        "paging-generation",
+        MutableTitleResolver {
+            titles: Arc::clone(&titles),
+            calls: Arc::clone(&calls),
+            unavailable,
+        },
+    );
+    let (first_sender, first_receiver) = std::sync::mpsc::channel();
+    actor
+        .handle(
+            Command::Rpc {
+                request_id: "first".into(),
+                operation: RpcOperation::MatchPrefixPage {
+                    prefix: "ses-".into(),
+                    cursor: None,
+                    limit: Some(1),
+                },
+                reply: first_sender,
+            },
+            Timestamp {
+                monotonic_seconds: 0,
+                unix_ms: 0,
+            },
+        )
+        .unwrap();
+    let first = first_receiver.recv().unwrap();
+    assert_eq!(first.data["items"][0]["title"], "");
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    let cursor = first.data["next_cursor"].as_str().unwrap().to_owned();
+
+    *titles.lock().unwrap() =
+        BTreeMap::from([("ses-root".to_owned(), "Changed source title".to_owned())]);
+    let (next_sender, next_receiver) = std::sync::mpsc::channel();
+    actor
+        .handle(
+            Command::Rpc {
+                request_id: "next".into(),
+                operation: RpcOperation::MatchPrefixPage {
+                    prefix: "ses-".into(),
+                    cursor: Some(cursor),
+                    limit: Some(1),
+                },
+                reply: next_sender,
+            },
+            Timestamp {
+                monotonic_seconds: 1,
+                unix_ms: 1_000,
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        next_receiver.recv().unwrap().data["items"][0]["title"],
+        "Authoritative source title"
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn page_continuation_keeps_its_snapshot_when_title_resolution_later_fails() {
+    let mut store = Store::in_memory(0).unwrap();
+    for session_id in ["ses-first", "ses-second"] {
+        store.ensure_session(session_id, 0).unwrap();
+    }
+    let unavailable = Arc::new(AtomicBool::new(false));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut actor = Actor::new_with_title_resolver(
+        store,
+        "paging-generation",
+        MutableTitleResolver {
+            titles: Arc::new(Mutex::new(BTreeMap::from([
+                ("ses-first".to_owned(), "First source title".to_owned()),
+                ("ses-second".to_owned(), "Second source title".to_owned()),
+            ]))),
+            calls: Arc::clone(&calls),
+            unavailable: Arc::clone(&unavailable),
+        },
+    );
+    let (first_sender, first_receiver) = std::sync::mpsc::channel();
+    actor
+        .handle(
+            Command::Rpc {
+                request_id: "first".into(),
+                operation: RpcOperation::ListPage {
+                    project: None,
+                    cursor: None,
+                    limit: Some(1),
+                },
+                reply: first_sender,
+            },
+            Timestamp {
+                monotonic_seconds: 0,
+                unix_ms: 0,
+            },
+        )
+        .unwrap();
+    let first = first_receiver.recv().unwrap();
+    let cursor = first.data["next_cursor"].as_str().unwrap().to_owned();
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+    unavailable.store(true, Ordering::Relaxed);
+    let (next_sender, next_receiver) = std::sync::mpsc::channel();
+    actor
+        .handle(
+            Command::Rpc {
+                request_id: "next".into(),
+                operation: RpcOperation::ListPage {
+                    project: None,
+                    cursor: Some(cursor),
+                    limit: Some(1),
+                },
+                reply: next_sender,
+            },
+            Timestamp {
+                monotonic_seconds: 1,
+                unix_ms: 1_000,
+            },
+        )
+        .unwrap();
+    assert!(next_receiver.recv().unwrap().ok);
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+    let (fresh_sender, fresh_receiver) = std::sync::mpsc::channel();
+    actor
+        .handle(
+            Command::Rpc {
+                request_id: "fresh".into(),
+                operation: RpcOperation::ListPage {
+                    project: None,
+                    cursor: None,
+                    limit: Some(1),
+                },
+                reply: fresh_sender,
+            },
+            Timestamp {
+                monotonic_seconds: 2,
+                unix_ms: 2_000,
+            },
+        )
+        .unwrap();
+    assert_title_source_unavailable(fresh_receiver.recv().unwrap());
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
 }
 
 #[test]
@@ -343,6 +657,524 @@ fn seed_paging_database(path: &Path) {
         )
         .unwrap();
     transaction.commit().unwrap();
+}
+
+fn seed_title_projection_comparison_database(path: &Path) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut database = Connection::open(path).unwrap();
+    migrate(&mut database, 0).unwrap();
+    let transaction = database.transaction().unwrap();
+    for (index, session_id, status, priority, cwd, updated_unix_ms, semantic_status) in [
+        (
+            1_i64,
+            "ses-alpha",
+            "open",
+            2_i64,
+            "/project",
+            10_i64,
+            "idle",
+        ),
+        (2, "ses-beta", "reopen", 5, "/project", 20, "busy"),
+        (3, "ses-closed", "closed", 99, "/project", 30, "idle"),
+        (4, "ses-other-cwd", "open", 100, "/other", 40, "idle"),
+    ] {
+        let publisher = format!("title-publisher-{index}");
+        transaction
+            .execute(
+                "INSERT INTO intent_session(
+                    session_id, status, priority, profile, cwd, title, project,
+                    created_unix_ms, updated_unix_ms
+                 ) VALUES (?1, ?2, ?3, 'personal', ?4, ?1, '/project', 1, ?5)",
+                params![session_id, status, priority, cwd, updated_unix_ms],
+            )
+            .unwrap();
+        transaction
+            .execute(
+                "INSERT INTO publisher_source VALUES (?1, 'generation', 1)",
+                [&publisher],
+            )
+            .unwrap();
+        transaction
+            .execute(
+                "INSERT INTO opencode_incarnation VALUES ('title-boot', ?1, ?1, 'opencode')",
+                [index],
+            )
+            .unwrap();
+        transaction
+            .execute(
+                "INSERT INTO kitty_incarnation VALUES ('title-boot', ?1, ?2, 'kitty')",
+                params![index + 100, index],
+            )
+            .unwrap();
+        transaction
+            .execute(
+                "INSERT INTO binding(
+                    session_id, op_boot_id, op_pid, op_starttime_ticks,
+                    kitty_boot_id, kitty_pid, kitty_starttime_ticks,
+                    publisher_id, publisher_generation, association_generation,
+                    state, restore_eligible, event_seq, workspace
+                 ) VALUES (?1, 'title-boot', ?2, ?2, 'title-boot', ?3, ?2,
+                    ?4, 'generation', ?2, 'active', 0, 1, ?2)",
+                params![session_id, index, index + 100, publisher],
+            )
+            .unwrap();
+        transaction
+            .execute(
+                "INSERT INTO materialized_session(
+                    publisher_id, publisher_generation, session_id, parent_session_id, status,
+                    pending_permission, pending_question, event_seq
+                 ) VALUES (?1, 'generation', ?2, NULL, ?3, 0, 0, 1)",
+                params![publisher, session_id, semantic_status],
+            )
+            .unwrap();
+    }
+    transaction.commit().unwrap();
+}
+
+fn rpc_reply(actor: &mut Actor, request_id: &str, operation: RpcOperation) -> ReplyEnvelope {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    actor
+        .handle(
+            Command::Rpc {
+                request_id: request_id.into(),
+                operation,
+                reply: sender,
+            },
+            Timestamp {
+                monotonic_seconds: 1,
+                unix_ms: 1_000,
+            },
+        )
+        .unwrap();
+    receiver.recv().unwrap()
+}
+
+fn response_rows(data: &serde_json::Value) -> Vec<(String, String)> {
+    let rows = data
+        .get("items")
+        .and_then(serde_json::Value::as_array)
+        .or_else(|| data.as_array())
+        .unwrap();
+    rows.iter()
+        .map(|row| {
+            (
+                row["session_id"].as_str().unwrap().to_owned(),
+                row["title"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+fn normalize_title_projection(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Array(values) => {
+            for value in values {
+                normalize_title_projection(value);
+            }
+        }
+        serde_json::Value::Object(values) => {
+            for (key, value) in values {
+                if key == "title" {
+                    *value = serde_json::Value::String("<title>".into());
+                } else if key == "next_cursor" && value.is_string() {
+                    *value = serde_json::Value::String("<cursor>".into());
+                } else {
+                    normalize_title_projection(value);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn assert_title_only_projection_difference(
+    rollback: ReplyEnvelope,
+    resolved: ReplyEnvelope,
+    source_titles: &BTreeMap<String, String>,
+) {
+    assert!(rollback.ok, "rollback: {rollback:?}");
+    assert!(resolved.ok, "resolved: {resolved:?}");
+    let rollback_rows = response_rows(&rollback.data);
+    let resolved_rows = response_rows(&resolved.data);
+    assert_eq!(
+        rollback_rows
+            .iter()
+            .map(|(session_id, _)| session_id)
+            .collect::<Vec<_>>(),
+        resolved_rows
+            .iter()
+            .map(|(session_id, _)| session_id)
+            .collect::<Vec<_>>()
+    );
+    for (session_id, title) in resolved_rows {
+        assert_eq!(title, source_titles[&session_id]);
+    }
+    let mut rollback_data = rollback.data;
+    let mut resolved_data = resolved.data;
+    normalize_title_projection(&mut rollback_data);
+    normalize_title_projection(&mut resolved_data);
+    assert_eq!(rollback_data, resolved_data);
+}
+
+fn assert_page_title_projection_parity(
+    rollback: &mut Actor,
+    resolved: &mut Actor,
+    source_titles: &BTreeMap<String, String>,
+    first: RpcOperation,
+    continuation: impl Fn(String) -> RpcOperation,
+    expected_ids: &[&str],
+) {
+    let rollback_first = rpc_reply(rollback, "rollback-first", first.clone());
+    let resolved_first = rpc_reply(resolved, "resolved-first", first);
+    assert_title_only_projection_difference(
+        rollback_first.clone(),
+        resolved_first.clone(),
+        source_titles,
+    );
+    let rollback_cursor = rollback_first.data["next_cursor"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let resolved_cursor = resolved_first.data["next_cursor"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let rollback_second = rpc_reply(rollback, "rollback-second", continuation(rollback_cursor));
+    let resolved_second = rpc_reply(resolved, "resolved-second", continuation(resolved_cursor));
+    assert_title_only_projection_difference(
+        rollback_second.clone(),
+        resolved_second.clone(),
+        source_titles,
+    );
+    assert_eq!(
+        response_rows(&rollback_first.data)
+            .into_iter()
+            .chain(response_rows(&rollback_second.data))
+            .map(|(session_id, _)| session_id)
+            .collect::<Vec<_>>(),
+        expected_ids
+    );
+}
+
+#[test]
+fn source_title_resolution_preserves_selection_order_filters_and_paging_against_rollback_actor() {
+    let temporary = TempDir::new();
+    let database_path = temporary.path.join("data/reconciler.db");
+    seed_title_projection_comparison_database(&database_path);
+    let source_titles = BTreeMap::from([
+        ("ses-alpha".to_owned(), "Source alpha".to_owned()),
+        ("ses-beta".to_owned(), "Source beta".to_owned()),
+        ("ses-closed".to_owned(), "Source closed".to_owned()),
+        ("ses-other-cwd".to_owned(), "Source other cwd".to_owned()),
+    ]);
+    let mut rollback = Actor::restore(Store::open(&database_path, 0).unwrap(), "rollback").unwrap();
+    let mut resolved = Actor::restore_with_metrics_and_title_resolver(
+        Store::open(&database_path, 0).unwrap(),
+        "resolved",
+        RuntimeMetrics::default(),
+        MutableTitleResolver {
+            titles: Arc::new(Mutex::new(source_titles.clone())),
+            calls: Arc::new(AtomicUsize::new(0)),
+            unavailable: Arc::new(AtomicBool::new(false)),
+        },
+    )
+    .unwrap();
+
+    for operation in [
+        RpcOperation::List {
+            project: Some("/project".into()),
+        },
+        RpcOperation::MatchPrefix {
+            prefix: "ses-".into(),
+        },
+        RpcOperation::ListPriority {
+            project: Some("/project".into()),
+            cwd: Some("/project".into()),
+        },
+    ] {
+        let rollback_reply = rpc_reply(&mut rollback, "rollback-rows", operation.clone());
+        let resolved_reply = rpc_reply(&mut resolved, "resolved-rows", operation);
+        assert_title_only_projection_difference(rollback_reply, resolved_reply, &source_titles);
+    }
+
+    assert_page_title_projection_parity(
+        &mut rollback,
+        &mut resolved,
+        &source_titles,
+        RpcOperation::ListPage {
+            project: Some("/project".into()),
+            cursor: None,
+            limit: Some(2),
+        },
+        |cursor| RpcOperation::ListPage {
+            project: Some("/project".into()),
+            cursor: Some(cursor),
+            limit: Some(2),
+        },
+        &["ses-other-cwd", "ses-closed", "ses-beta", "ses-alpha"],
+    );
+    assert_page_title_projection_parity(
+        &mut rollback,
+        &mut resolved,
+        &source_titles,
+        RpcOperation::MatchPrefixPage {
+            prefix: "ses-".into(),
+            cursor: None,
+            limit: Some(2),
+        },
+        |cursor| RpcOperation::MatchPrefixPage {
+            prefix: "ses-".into(),
+            cursor: Some(cursor),
+            limit: Some(2),
+        },
+        &["ses-other-cwd", "ses-closed", "ses-beta", "ses-alpha"],
+    );
+    assert_page_title_projection_parity(
+        &mut rollback,
+        &mut resolved,
+        &source_titles,
+        RpcOperation::ListPriorityPage {
+            project: Some("/project".into()),
+            cwd: Some("/project".into()),
+            cursor: None,
+            limit: Some(1),
+        },
+        |cursor| RpcOperation::ListPriorityPage {
+            project: Some("/project".into()),
+            cwd: Some("/project".into()),
+            cursor: Some(cursor),
+            limit: Some(1),
+        },
+        &["ses-beta", "ses-alpha"],
+    );
+}
+
+fn seed_title_leak_detection_database(path: &Path) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut database = Connection::open(path).unwrap();
+    migrate(&mut database, 0).unwrap();
+    let transaction = database.transaction().unwrap();
+    for (index, session_id, priority) in [(1_i64, "ses-source", 1_i64), (2, "ses-missing", 2)] {
+        let publisher = format!("leak-publisher-{index}");
+        transaction
+            .execute(
+                "INSERT INTO intent_session(
+                    session_id, status, priority, profile, cwd, title, project,
+                    created_unix_ms, updated_unix_ms
+                 ) VALUES (?1, 'open', ?2, 'personal', '/project', ?3, '/project', 1, ?2)",
+                params![session_id, priority, format!("LOCAL-{session_id}")],
+            )
+            .unwrap();
+        transaction
+            .execute(
+                "INSERT INTO publisher_source VALUES (?1, 'generation', 1)",
+                [&publisher],
+            )
+            .unwrap();
+        transaction
+            .execute(
+                "INSERT INTO opencode_incarnation VALUES ('leak-boot', ?1, ?1, 'opencode')",
+                [index],
+            )
+            .unwrap();
+        transaction
+            .execute(
+                "INSERT INTO kitty_incarnation VALUES ('leak-boot', ?1, ?2, 'kitty')",
+                params![index + 100, index],
+            )
+            .unwrap();
+        transaction
+            .execute(
+                "INSERT INTO binding(
+                    session_id, op_boot_id, op_pid, op_starttime_ticks,
+                    kitty_boot_id, kitty_pid, kitty_starttime_ticks,
+                    publisher_id, publisher_generation, association_generation,
+                    state, restore_eligible, event_seq, workspace
+                 ) VALUES (?1, 'leak-boot', ?2, ?2, 'leak-boot', ?3, ?2,
+                    ?4, 'generation', ?2, 'active', 0, 1, ?2)",
+                params![session_id, index, index + 100, publisher],
+            )
+            .unwrap();
+        transaction
+            .execute(
+                "INSERT INTO materialized_session(
+                    publisher_id, publisher_generation, session_id, parent_session_id, status,
+                    pending_permission, pending_question, event_seq
+                 ) VALUES (?1, 'generation', ?2, NULL, 'idle', 0, 0, 1)",
+                params![publisher, session_id],
+            )
+            .unwrap();
+    }
+    transaction
+        .execute_batch(
+            "INSERT INTO intent_session(
+                session_id, status, priority, profile, cwd, title, project, restore_eligible,
+                created_unix_ms, updated_unix_ms
+             ) VALUES (
+                'ses-restore', 'open', 0, 'personal', '/restore', 'LOCAL-ses-restore',
+                '/restore', 1, 1, 1
+             );
+             INSERT INTO publisher_source VALUES ('leak-restore', 'generation', 1);
+             INSERT INTO opencode_incarnation VALUES ('leak-boot', 3, 3, 'opencode');
+             INSERT INTO kitty_incarnation VALUES ('leak-boot', 103, 3, 'kitty');
+             INSERT INTO binding(
+                session_id, op_boot_id, op_pid, op_starttime_ticks,
+                kitty_boot_id, kitty_pid, kitty_starttime_ticks,
+                publisher_id, publisher_generation, association_generation,
+                state, restore_eligible, event_seq, dead_at_unix_ms, dead_reason
+             ) VALUES (
+                'ses-restore', 'leak-boot', 3, 3, 'leak-boot', 103, 3,
+                'leak-restore', 'generation', 3, 'dead', 1, 1, 1, 'collector_absent'
+             );",
+        )
+        .unwrap();
+    transaction.commit().unwrap();
+}
+
+fn assert_no_local_title(value: &serde_json::Value, seen_titles: &mut Vec<String>) {
+    match value {
+        serde_json::Value::Array(values) => {
+            for value in values {
+                assert_no_local_title(value, seen_titles);
+            }
+        }
+        serde_json::Value::Object(values) => {
+            for (key, value) in values {
+                if key == "title" {
+                    let title = value.as_str().unwrap().to_owned();
+                    assert!(
+                        !title.starts_with("LOCAL-"),
+                        "response leaked local title {title:?}"
+                    );
+                    seen_titles.push(title);
+                } else {
+                    assert_no_local_title(value, seen_titles);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+#[test]
+fn every_title_bearing_rpc_operation_uses_source_titles_without_local_leaks() {
+    let temporary = TempDir::new();
+    let database_path = temporary.path.join("data/reconciler.db");
+    seed_title_leak_detection_database(&database_path);
+    let titles = Arc::new(Mutex::new(BTreeMap::from([
+        ("ses-source".to_owned(), "SOURCE-ses-source".to_owned()),
+        ("ses-restore".to_owned(), "SOURCE-ses-restore".to_owned()),
+    ])));
+    let mut actor = Actor::new_with_title_resolver(
+        Store::open(&database_path, 0).unwrap(),
+        "title-leak-detection",
+        MutableTitleResolver {
+            titles: Arc::clone(&titles),
+            calls: Arc::new(AtomicUsize::new(0)),
+            unavailable: Arc::new(AtomicBool::new(false)),
+        },
+    );
+    // Normative title-bearing inventory; keep this aligned with the `RpcOperation`
+    // inventory in `src/rpc.rs` and `openspec/.../specs/session-reconciler/spec.md`.
+    let operations = [
+        (
+            "list",
+            RpcOperation::List {
+                project: Some("/project".into()),
+            },
+        ),
+        (
+            "list_page",
+            RpcOperation::ListPage {
+                project: Some("/project".into()),
+                cursor: None,
+                limit: Some(1),
+            },
+        ),
+        (
+            "match_prefix",
+            RpcOperation::MatchPrefix {
+                prefix: "ses-".into(),
+            },
+        ),
+        (
+            "match_prefix_page",
+            RpcOperation::MatchPrefixPage {
+                prefix: "ses-".into(),
+                cursor: None,
+                limit: Some(1),
+            },
+        ),
+        (
+            "session_detail",
+            RpcOperation::SessionDetail {
+                session_id: "ses-source".into(),
+            },
+        ),
+        (
+            "list_priority",
+            RpcOperation::ListPriority {
+                project: Some("/project".into()),
+                cwd: Some("/project".into()),
+            },
+        ),
+        (
+            "list_priority_page",
+            RpcOperation::ListPriorityPage {
+                project: Some("/project".into()),
+                cwd: Some("/project".into()),
+                cursor: None,
+                limit: Some(1),
+            },
+        ),
+        (
+            "set_status",
+            RpcOperation::SetStatus {
+                session_id: "ses-source".into(),
+                status: IntentStatus::Reopen,
+            },
+        ),
+        (
+            "set_priority",
+            RpcOperation::SetPriority {
+                session_id: "ses-source".into(),
+                priority: 3,
+            },
+        ),
+        (
+            "swap_priority",
+            RpcOperation::SwapPriority {
+                first: PriorityExpectation {
+                    session_id: "ses-source".into(),
+                    expected_priority: 3,
+                },
+                second: PriorityExpectation {
+                    session_id: "ses-missing".into(),
+                    expected_priority: 2,
+                },
+            },
+        ),
+        ("restore_candidates", RpcOperation::RestoreCandidates {}),
+        (
+            "restore_candidates_page",
+            RpcOperation::RestoreCandidatesPage {
+                cursor: None,
+                limit: Some(10),
+            },
+        ),
+    ];
+
+    let mut seen_titles = Vec::new();
+    for (operation_name, operation) in operations {
+        let reply = rpc_reply(&mut actor, operation_name, operation);
+        assert!(reply.ok, "{operation_name}: {reply:?}");
+        assert_no_local_title(&reply.data, &mut seen_titles);
+    }
+    assert!(seen_titles.iter().any(|title| title == "SOURCE-ses-source"));
+    assert!(seen_titles
+        .iter()
+        .any(|title| title == "SOURCE-ses-restore"));
+    assert!(seen_titles.iter().any(String::is_empty));
 }
 
 fn seed_migrated_root_page_database(path: &Path) {

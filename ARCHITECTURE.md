@@ -18,6 +18,19 @@ confirms the new durable intent. The CLI renders daemon RPC rows and submits RPC
 commands. Neither path reads or writes tracker SQLite state, creates a trigger
 file, derives a legacy wait state, or owns terminal-open state.
 
+## Title projection boundary
+
+For every title-bearing daemon query, the production title resolver is mandatory:
+it projects titles at query time from the configured OpenCode database through a
+read-only batch lookup. OpenCode is authoritative, so the query collects unique
+session IDs and resolves them in one source query rather than issuing N+1
+per-row reads.
+
+Paged queries resolve titles before creating their immutable snapshot; cursor
+continuations return that resolved snapshot. `intent_session.title` remains
+populated for rollback compatibility, but is not part of normal title
+projection and cannot be used as a fallback.
+
 ## TypeScript runtime graph
 
 | Module | Role |
@@ -86,12 +99,13 @@ accepted limitation, not a signal to send terminal Goodbye as a fallback.
 
 Daemon installation, service enablement, and runtime cutover are not automatic
 package behavior. Rollout is daemon-first because an old daemon rejects the new
-`detach` kind before mutation; publishers must be upgraded only after the v5
-daemon is healthy. Schema v5 is one-way: before import can open an existing v4
+`detach` kind before mutation; publishers must be upgraded only after the v6
+daemon is healthy. Schema v6 is one-way: before import can open an existing v4
 database, the parent installer creates and verifies a mode-0600 SQLite-backup-API
 artifact. Import failure restores that v4 database before any service action;
 completed rollback requires services quiesced and `--restore-v4-db` before an old
-binary may start. The parent installer owns build/install/enable/start actions.
+binary may start. This v6 baseline predates query-time title projection, which
+added no migration. The parent installer owns build/install/enable/start actions.
 No process action occurs as part of package tests or migration code.
 
 ## Verification
@@ -103,6 +117,8 @@ No process action occurs as part of package tests or migration code.
   and packed entrypoints.
 - The legacy-removal contract rejects tracker writer artifacts and direct runtime
   references while preserving the publisher/RPC package graph.
-- Rust tests cover the reducer, schema-v5 lifecycle migration, validated handoff,
+- Rust tests cover the reducer, schema-v6 lifecycle migration, validated handoff,
   grace deadlines, liveness death, read-only historical backfill, atomic
-  retry/rollback, and inert historical records.
+  retry/rollback, inert historical records, and title projection through injected
+  resolvers or temporary OpenCode databases. Tests never use an active OpenCode
+  database.
